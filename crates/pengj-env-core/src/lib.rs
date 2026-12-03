@@ -11,6 +11,7 @@ pub mod log_rotator;
 pub mod platform;
 pub mod runtime;
 pub mod supervisor;
+pub mod updater;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
