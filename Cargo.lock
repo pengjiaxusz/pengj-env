@@ -974,6 +974,7 @@ dependencies = [
 name = "pengj-env-core"
 version = "0.6.0"
 dependencies = [
+ "pengj-updater",
  "serde",
  "serde_json",
  "tempfile",
@@ -995,6 +996,11 @@ dependencies = [
  "unbound-ui",
  "winresource",
 ]
+
+[[package]]
+name = "pengj-updater"
+version = "0.1.0"
+source = "git+https://github.com/pengjiaxusz/pengj-updater.git?rev=597c813a16a483843f040a59c7568f39fb0b8e4d#597c813a16a483843f040a59c7568f39fb0b8e4d"
 
 [[package]]
 name = "phf"
