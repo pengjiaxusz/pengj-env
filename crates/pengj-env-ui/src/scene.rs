@@ -1288,7 +1288,7 @@ mod tests {
         let mut state = UiState::default();
         reduce(
             &mut state,
-            UiAction::ApplyStatus(AggregatedStatus {
+            UiAction::ApplyStatus(Box::new(AggregatedStatus {
                 agent_connection: if offline {
                     ScopeConnectionState::Offline
                 } else {
@@ -1332,7 +1332,7 @@ mod tests {
                     agent_endpoint: String::from("unix:///tmp/agent.sock"),
                     service_endpoint: String::from("unix:///tmp/service.sock"),
                 },
-            }),
+            })),
         );
         reduce(
             &mut state,

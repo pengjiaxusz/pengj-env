@@ -168,7 +168,7 @@ pub enum UiAction {
     SetLogsErrorsOnly(bool),
     SetLogLimit(usize),
     SetBootstrapSystemScope(bool),
-    ApplyStatus(AggregatedStatus),
+    ApplyStatus(Box<AggregatedStatus>),
     ApplyLogs { task: String, lines: Vec<String> },
     SetValidationSummary(String),
     SetBootstrapPreview(BootstrapPreviewView),
@@ -234,6 +234,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             state.pending_confirm = None;
         }
         UiAction::ApplyStatus(status) => {
+            let status = *status;
             state.agent_connection = status.agent_connection;
             state.service_connection = status.service_connection;
             state.offline_fallback = status.offline_fallback;
@@ -391,7 +392,10 @@ mod tests {
         let mut state = UiState::default();
         assert!(!state.controls_enabled());
 
-        reduce(&mut state, UiAction::ApplyStatus(sample_status(false)));
+        reduce(
+            &mut state,
+            UiAction::ApplyStatus(Box::new(sample_status(false))),
+        );
         assert!(state.controls_enabled());
         assert_eq!(state.selected_task.as_deref(), Some("example-daemon"));
         assert_eq!(state.attention_count(), 1);
@@ -437,7 +441,10 @@ mod tests {
         reduce(&mut state, UiAction::ToggleTheme);
         assert_eq!(state.theme, ThemeMode::Light);
 
-        reduce(&mut state, UiAction::ApplyStatus(sample_status(true)));
+        reduce(
+            &mut state,
+            UiAction::ApplyStatus(Box::new(sample_status(true))),
+        );
         assert!(!state.controls_enabled());
     }
 }

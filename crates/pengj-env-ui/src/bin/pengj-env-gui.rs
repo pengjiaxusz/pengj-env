@@ -171,7 +171,7 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
         theme: args.theme,
         ..UiState::default()
     };
-    reduce(&mut state, UiAction::ApplyStatus(status));
+    reduce(&mut state, UiAction::ApplyStatus(Box::new(status)));
 
     if let Some(selected) = state.selected_task.clone()
         && let Some(task) = state.tasks.iter().find(|t| t.name == selected)

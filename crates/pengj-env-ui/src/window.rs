@@ -49,7 +49,7 @@ impl Default for WindowHostConfig {
 /// 后台工作线程发回 UI 线程的非阻塞增量更新。
 enum WorkerUpdate {
     StatusAndLogs {
-        status: AggregatedStatus,
+        status: Box<AggregatedStatus>,
         logs: Option<(String, Vec<String>)>,
     },
     Logs {
@@ -461,7 +461,10 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         .ok()
                         .map(|lines| (name.clone(), lines))
                 });
-                let _ = updates_tx.send(WorkerUpdate::StatusAndLogs { status, logs });
+                let _ = updates_tx.send(WorkerUpdate::StatusAndLogs {
+                    status: Box::new(status),
+                    logs,
+                });
                 wake.wake();
             };
 
@@ -900,7 +903,10 @@ mod tests {
     fn async_worker_marks_startup_ready_and_dispatches_all_cli_actions() {
         let client = MockClient::new();
         let mut initial = UiState::default();
-        reduce(&mut initial, UiAction::ApplyStatus(client.fetch_status()));
+        reduce(
+            &mut initial,
+            UiAction::ApplyStatus(Box::new(client.fetch_status())),
+        );
 
         let mut app = PengjEnvDesktopApp::new(client, initial, Duration::from_millis(50));
         let wake = WakeHandle::new();
