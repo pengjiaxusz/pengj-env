@@ -1,0 +1,738 @@
+//! 只读声明式配置引擎（M1）。
+//!
+//! 负责加载主 `config.toml`、`config.d/*.toml` 分片与可选 `local.toml`，
+//! 执行跨平台变量展开、主机/系统/画像过滤以及 DAG 依赖拓扑排序与环检测。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::{
+    CoreError, LogConfig, ManagedTask, PlatformKind, PrivilegeLevel, ReadinessProbe, RestartPolicy,
+    RuntimeScope, TaskKind, current_platform,
+};
+
+/// 配置加载上下文（可由测试注入，彻底解耦真实环境变量与主机名）。
+#[derive(Debug, Clone)]
+pub struct LoadContext {
+    pub platform: PlatformKind,
+    pub hostname: String,
+    pub env_vars: BTreeMap<String, String>,
+    pub extra_profiles: Vec<String>,
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub home_dir: PathBuf,
+}
+
+impl LoadContext {
+    /// 从当前进程运行环境构造默认加载上下文。
+    pub fn from_host(config_dir: PathBuf, data_dir: PathBuf) -> Self {
+        let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+        let home_dir = env_vars
+            .get("HOME")
+            .or_else(|| env_vars.get("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let hostname = env_vars
+            .get("COMPUTERNAME")
+            .or_else(|| env_vars.get("HOSTNAME"))
+            .cloned()
+            .unwrap_or_else(|| String::from("localhost"));
+        let extra_profiles = env_vars
+            .get("PENGJ_ENV_PROFILE")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            platform: current_platform(),
+            hostname,
+            env_vars,
+            extra_profiles,
+            config_dir,
+            data_dir,
+            home_dir,
+        }
+    }
+
+    /// 构造用于变量展开的完整字典（内置变量可被显式环境变量覆盖）。
+    fn expansion_vars(&self) -> BTreeMap<String, String> {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            String::from("HOME"),
+            self.home_dir.to_string_lossy().into_owned(),
+        );
+        vars.insert(
+            String::from("CONFIG_DIR"),
+            self.config_dir.to_string_lossy().into_owned(),
+        );
+        vars.insert(
+            String::from("DATA_DIR"),
+            self.data_dir.to_string_lossy().into_owned(),
+        );
+        for (k, v) in &self.env_vars {
+            vars.insert(k.clone(), v.clone());
+        }
+        vars
+    }
+}
+
+/// 全局运行时安全与行为选项。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RuntimeSettings {
+    /// 启用后，`ElevationBroker` 仅接受来自仅管理员可写目录的提权任务声明。
+    pub strict_elevated_acl: bool,
+}
+
+/// 本机画像文件 `local.toml`（不参与跨机同步）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LocalProfileConfig {
+    pub profiles: Vec<String>,
+    pub exclude_tasks: Vec<String>,
+    pub vars: BTreeMap<String, String>,
+}
+
+/// 单个 TOML 配置文件（主文件或 `config.d/*.toml` 分片）的原始结构。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawConfigFile {
+    pub runtime: RuntimeSettings,
+    pub tasks: Vec<RawTaskSpec>,
+}
+
+/// 原始 TOML 中的任务声明。
+#[derive(Debug, Clone, Deserialize)]
+struct RawTaskSpec {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub kind: TaskKind,
+    #[serde(default)]
+    pub scope: RuntimeScope,
+    #[serde(default)]
+    pub privilege: PrivilegeLevel,
+    #[serde(default)]
+    pub delay: Option<String>,
+    #[serde(default)]
+    pub after: Vec<String>,
+    #[serde(default)]
+    pub ready_tcp: Option<String>,
+    #[serde(default)]
+    pub ready_timeout: Option<String>,
+    #[serde(default)]
+    pub if_not_running: Option<bool>,
+    #[serde(default)]
+    pub os: Vec<PlatformKind>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    #[serde(default)]
+    pub restart: Option<RawRestartPolicy>,
+    #[serde(default)]
+    pub log: Option<RawLogConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawRestartPolicy {
+    pub initial_backoff: Option<String>,
+    pub max_backoff: Option<String>,
+    pub stable_window: Option<String>,
+    pub max_consecutive_failures: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawLogConfig {
+    pub max_mb: Option<u64>,
+    pub max_files: Option<usize>,
+}
+
+/// 完成合并、变量展开、条件过滤与拓扑排序后的只读生效配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub runtime: RuntimeSettings,
+    pub active_profiles: BTreeSet<String>,
+    /// 已按 DAG 依赖拓扑序排好的本机生效任务列表。
+    pub tasks: Vec<ManagedTask>,
+}
+
+impl LoadedConfig {
+    /// 按名称查找生效任务。
+    pub fn find_task(&self, name: &str) -> Option<&ManagedTask> {
+        self.tasks.iter().find(|t| t.name == name)
+    }
+}
+
+/// 从指定配置目录加载主配置、`config.d/*.toml` 分片与可选 `local.toml`。
+pub fn load_from_dir(ctx: &LoadContext) -> Result<LoadedConfig, CoreError> {
+    load_from_dirs(ctx, None)
+}
+
+/// 支持同时从用户配置目录与可选系统仅管理员可写目录加载配置。
+pub fn load_from_dirs(
+    ctx: &LoadContext,
+    system_only_dir: Option<&Path>,
+) -> Result<LoadedConfig, CoreError> {
+    let local_profile = load_local_profile(&ctx.config_dir.join("local.toml"))?;
+
+    let mut active_profiles: BTreeSet<String> = local_profile.profiles.iter().cloned().collect();
+    for p in &ctx.extra_profiles {
+        active_profiles.insert(p.clone());
+    }
+    let excluded: BTreeSet<String> = local_profile.exclude_tasks.iter().cloned().collect();
+
+    let mut vars = ctx.expansion_vars();
+    for (k, v) in &local_profile.vars {
+        vars.insert(k.clone(), v.clone());
+    }
+
+    let mut files: Vec<(PathBuf, bool)> = Vec::new();
+    let main_config = ctx.config_dir.join("config.toml");
+    if main_config.exists() {
+        files.push((main_config, false));
+    }
+    collect_fragments(&ctx.config_dir.join("config.d"), false, &mut files)?;
+    if let Some(sys_dir) = system_only_dir {
+        let sys_main = sys_dir.join("config.toml");
+        if sys_main.exists() {
+            files.push((sys_main, true));
+        }
+        collect_fragments(&sys_dir.join("config.d"), true, &mut files)?;
+    }
+
+    let mut runtime = RuntimeSettings::default();
+    let mut seen_names: HashMap<String, PathBuf> = HashMap::new();
+    let mut filtered_tasks: Vec<ManagedTask> = Vec::new();
+
+    for (path, is_system_only) in files {
+        let content = fs::read_to_string(&path)?;
+        let raw: RawConfigFile =
+            toml::from_str(&content).map_err(|source| CoreError::TomlParse {
+                path: path.clone(),
+                source,
+            })?;
+        if raw.runtime.strict_elevated_acl {
+            runtime.strict_elevated_acl = true;
+        }
+
+        for spec in raw.tasks {
+            if let Some(first) = seen_names.get(&spec.name) {
+                return Err(CoreError::DuplicateTask {
+                    name: spec.name,
+                    first: first.clone(),
+                    second: path,
+                });
+            }
+            seen_names.insert(spec.name.clone(), path.clone());
+
+            if excluded.contains(&spec.name) {
+                continue;
+            }
+            if !matches_filters(&spec, ctx, &active_profiles) {
+                continue;
+            }
+
+            let task = build_managed_task(spec, &vars, path.clone(), is_system_only)?;
+            filtered_tasks.push(task);
+        }
+    }
+
+    let sorted_tasks = topological_sort(filtered_tasks)?;
+    Ok(LoadedConfig {
+        runtime,
+        active_profiles,
+        tasks: sorted_tasks,
+    })
+}
+
+fn load_local_profile(path: &Path) -> Result<LocalProfileConfig, CoreError> {
+    if !path.exists() {
+        return Ok(LocalProfileConfig::default());
+    }
+    let content = fs::read_to_string(path)?;
+    toml::from_str(&content).map_err(|source| CoreError::TomlParse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn collect_fragments(
+    dir: &Path,
+    is_system_only: bool,
+    out: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), CoreError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            entries.push(path);
+        }
+    }
+    // 按文件名排序保证合并顺序完全确定
+    entries.sort();
+    for path in entries {
+        out.push((path, is_system_only));
+    }
+    Ok(())
+}
+
+fn matches_filters(
+    spec: &RawTaskSpec,
+    ctx: &LoadContext,
+    active_profiles: &BTreeSet<String>,
+) -> bool {
+    if !spec.os.is_empty() && !spec.os.contains(&ctx.platform) {
+        return false;
+    }
+    if !spec.hosts.is_empty()
+        && !spec
+            .hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&ctx.hostname))
+    {
+        return false;
+    }
+    if !spec.profiles.is_empty() && !spec.profiles.iter().any(|p| active_profiles.contains(p)) {
+        return false;
+    }
+    true
+}
+
+fn build_managed_task(
+    spec: RawTaskSpec,
+    vars: &BTreeMap<String, String>,
+    source_path: PathBuf,
+    from_system_only_dir: bool,
+) -> Result<ManagedTask, CoreError> {
+    let command = expand_vars(&spec.command, vars)?;
+    let mut args = Vec::with_capacity(spec.args.len());
+    for arg in spec.args {
+        args.push(expand_vars(&arg, vars)?);
+    }
+    let workdir = match spec.workdir {
+        Some(dir) => Some(PathBuf::from(expand_vars(&dir, vars)?)),
+        None => None,
+    };
+    let mut env = BTreeMap::new();
+    for (k, v) in spec.env {
+        env.insert(k, expand_vars(&v, vars)?);
+    }
+
+    let delay_ms = match spec.delay {
+        Some(raw) => parse_duration_ms(&raw)?,
+        None => 0,
+    };
+
+    let readiness = match spec.ready_tcp {
+        Some(addr) => {
+            let timeout_ms = match spec.ready_timeout {
+                Some(raw) => parse_duration_ms(&raw)?,
+                None => 10_000,
+            };
+            Some(ReadinessProbe::Tcp {
+                addr: expand_vars(&addr, vars)?,
+                timeout_ms,
+            })
+        }
+        None => None,
+    };
+
+    let mut restart_policy = RestartPolicy::default();
+    if let Some(raw) = spec.restart {
+        if let Some(v) = raw.initial_backoff {
+            restart_policy.initial_backoff_ms = parse_duration_ms(&v)?;
+        }
+        if let Some(v) = raw.max_backoff {
+            restart_policy.max_backoff_ms = parse_duration_ms(&v)?;
+        }
+        if let Some(v) = raw.stable_window {
+            restart_policy.stable_window_ms = parse_duration_ms(&v)?;
+        }
+        if let Some(v) = raw.max_consecutive_failures {
+            restart_policy.max_consecutive_failures = v;
+        }
+    }
+
+    let mut log_config = LogConfig::default();
+    if let Some(raw) = spec.log {
+        if let Some(mb) = raw.max_mb {
+            log_config.max_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(files) = raw.max_files {
+            log_config.max_files = files;
+        }
+    }
+
+    Ok(ManagedTask {
+        name: spec.name,
+        command,
+        args,
+        workdir,
+        env,
+        kind: spec.kind,
+        scope: spec.scope,
+        privilege: spec.privilege,
+        delay_ms,
+        after: spec.after,
+        readiness,
+        if_not_running: spec.if_not_running.unwrap_or(spec.kind == TaskKind::GuiApp),
+        restart_policy,
+        log_config,
+        source_path: Some(source_path),
+        from_system_only_dir,
+    })
+}
+
+/// 展开 `${VAR}` 与 `%VAR%` 两种变量占位符，支持嵌套展开并限制最大递归深度。
+pub fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> Result<String, CoreError> {
+    const MAX_DEPTH: usize = 8;
+    let mut current = input.to_string();
+
+    for _ in 0..MAX_DEPTH {
+        let next = expand_once(&current, vars);
+        if next == current {
+            return Ok(current);
+        }
+        current = next;
+    }
+
+    if expand_once(&current, vars) != current {
+        return Err(CoreError::VariableExpansionDepth {
+            input: input.to_string(),
+        });
+    }
+    Ok(current)
+}
+
+fn expand_once(input: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        // 识别 `${VAR}` 语法
+        if chars[i] == '$'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '{'
+            && let Some(end) = chars[i + 2..].iter().position(|&c| c == '}')
+        {
+            let key: String = chars[i + 2..i + 2 + end].iter().collect();
+            if let Some(val) = lookup_var(&key, vars) {
+                out.push_str(val);
+                i = i + 2 + end + 1;
+                continue;
+            }
+        }
+        // 识别 `%VAR%` 语法（兼容 Windows 路径习惯）
+        if chars[i] == '%'
+            && let Some(end) = chars[i + 1..].iter().position(|&c| c == '%')
+            && end > 0
+        {
+            let key: String = chars[i + 1..i + 1 + end].iter().collect();
+            if let Some(val) = lookup_var(&key, vars) {
+                out.push_str(val);
+                i = i + 1 + end + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn lookup_var<'a>(key: &str, vars: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    if let Some(v) = vars.get(key) {
+        return Some(v.as_str());
+    }
+    // 兼容 Windows 环境变量大小写不敏感习惯
+    vars.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+/// 解析简明时长字符串（支持 `ms`、`s`、`m` 后缀）。
+pub fn parse_duration_ms(raw: &str) -> Result<u64, CoreError> {
+    let trimmed = raw.trim();
+    if let Some(num) = trimmed.strip_suffix("ms") {
+        let value: u64 = num.trim().parse().map_err(|_| CoreError::InvalidDuration {
+            value: raw.to_string(),
+            reason: String::from("expected unsigned integer before ms"),
+        })?;
+        return Ok(value);
+    }
+    if let Some(num) = trimmed.strip_suffix('s') {
+        let value: u64 = num.trim().parse().map_err(|_| CoreError::InvalidDuration {
+            value: raw.to_string(),
+            reason: String::from("expected unsigned integer before s"),
+        })?;
+        return Ok(value.saturating_mul(1_000));
+    }
+    if let Some(num) = trimmed.strip_suffix('m') {
+        let value: u64 = num.trim().parse().map_err(|_| CoreError::InvalidDuration {
+            value: raw.to_string(),
+            reason: String::from("expected unsigned integer before m"),
+        })?;
+        return Ok(value.saturating_mul(60_000));
+    }
+    Err(CoreError::InvalidDuration {
+        value: raw.to_string(),
+        reason: String::from("expected suffix ms, s, or m"),
+    })
+}
+
+/// 按 Kahn 算法对任务依赖图进行稳定拓扑排序，并检测未知依赖或环依赖。
+pub fn topological_sort(tasks: Vec<ManagedTask>) -> Result<Vec<ManagedTask>, CoreError> {
+    let mut index_by_name: HashMap<String, usize> = HashMap::with_capacity(tasks.len());
+    for (idx, task) in tasks.iter().enumerate() {
+        index_by_name.insert(task.name.clone(), idx);
+    }
+
+    let mut indegree = vec![0usize; tasks.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); tasks.len()];
+
+    for (idx, task) in tasks.iter().enumerate() {
+        for dep in &task.after {
+            let Some(&dep_idx) = index_by_name.get(dep) else {
+                return Err(CoreError::UnknownDependency {
+                    task: task.name.clone(),
+                    dependency: dep.clone(),
+                });
+            };
+            dependents[dep_idx].push(idx);
+            indegree[idx] += 1;
+        }
+    }
+
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for (idx, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(idx);
+        }
+    }
+
+    let mut order: Vec<usize> = Vec::with_capacity(tasks.len());
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        for &v in &dependents[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+
+    if order.len() != tasks.len() {
+        let remaining: Vec<String> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| indegree[*idx] > 0)
+            .map(|(_, t)| t.name.clone())
+            .collect();
+        return Err(CoreError::DependencyCycle {
+            cycle: remaining.join(" -> "),
+        });
+    }
+
+    let mut slots: Vec<Option<ManagedTask>> = tasks.into_iter().map(Some).collect();
+    let mut sorted = Vec::with_capacity(order.len());
+    for idx in order {
+        if let Some(task) = slots[idx].take() {
+            sorted.push(task);
+        }
+    }
+    Ok(sorted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn test_ctx(dir: &Path, platform: PlatformKind, hostname: &str) -> LoadContext {
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert(String::from("APP_ROOT"), String::from("/opt/apps"));
+        LoadContext {
+            platform,
+            hostname: hostname.to_string(),
+            env_vars,
+            extra_profiles: Vec::new(),
+            config_dir: dir.to_path_buf(),
+            data_dir: dir.join("data"),
+            home_dir: PathBuf::from("/home/example"),
+        }
+    }
+
+    #[test]
+    fn loads_fragments_expands_vars_filters_and_sorts_dag() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::create_dir_all(tmp.path().join("config.d")).expect("create config.d");
+
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[runtime]
+strict_elevated_acl = true
+
+[[tasks]]
+name = "example-client"
+command = "${APP_ROOT}/client"
+args = ["--home", "%HOME%"]
+kind = "gui_app"
+after = ["example-daemon"]
+delay = "2s"
+"#,
+        )
+        .expect("write config.toml");
+
+        fs::write(
+            tmp.path().join("config.d/10-daemon.toml"),
+            r#"
+[[tasks]]
+name = "example-daemon"
+command = "%APP_ROOT%/daemon"
+kind = "daemon"
+scope = "system"
+ready_tcp = "127.0.0.1:18080"
+ready_timeout = "5s"
+profiles = ["dev"]
+
+[[tasks]]
+name = "windows-only-app"
+command = "C:/Tools/example.exe"
+os = ["windows"]
+"#,
+        )
+        .expect("write fragment");
+
+        fs::write(
+            tmp.path().join("local.toml"),
+            r#"
+profiles = ["dev"]
+"#,
+        )
+        .expect("write local.toml");
+
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "workstation-a");
+        let loaded = load_from_dir(&ctx).expect("load config");
+
+        assert!(loaded.runtime.strict_elevated_acl);
+        assert_eq!(loaded.tasks.len(), 2);
+        // 拓扑排序应确保前置依赖 example-daemon 排在 example-client 之前
+        assert_eq!(loaded.tasks[0].name, "example-daemon");
+        assert_eq!(loaded.tasks[1].name, "example-client");
+        assert_eq!(loaded.tasks[0].command, "/opt/apps/daemon");
+        assert_eq!(loaded.tasks[1].args, vec!["--home", "/home/example"]);
+        assert_eq!(loaded.tasks[1].delay_ms, 2_000);
+        assert_eq!(
+            loaded.tasks[0].readiness,
+            Some(ReadinessProbe::Tcp {
+                addr: String::from("127.0.0.1:18080"),
+                timeout_ms: 5_000,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_task_names_across_fragments() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::create_dir_all(tmp.path().join("config.d")).expect("create config.d");
+
+        fs::write(
+            tmp.path().join("config.toml"),
+            "[[tasks]]\nname = \"dup\"\ncommand = \"a\"\n",
+        )
+        .expect("write main");
+        fs::write(
+            tmp.path().join("config.d/01.toml"),
+            "[[tasks]]\nname = \"dup\"\ncommand = \"b\"\n",
+        )
+        .expect("write fragment");
+
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        let err = load_from_dir(&ctx).expect_err("duplicate must fail");
+        assert!(matches!(err, CoreError::DuplicateTask { name, .. } if name == "dup"));
+    }
+
+    #[test]
+    fn detects_dependency_cycles() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "task-a"
+command = "a"
+after = ["task-b"]
+
+[[tasks]]
+name = "task-b"
+command = "b"
+after = ["task-a"]
+"#,
+        )
+        .expect("write cyclic config");
+
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        let err = load_from_dir(&ctx).expect_err("cycle must fail");
+        assert!(matches!(err, CoreError::DependencyCycle { .. }));
+    }
+
+    #[test]
+    fn local_exclude_tasks_omits_specified_task() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "keep-me"
+command = "a"
+
+[[tasks]]
+name = "skip-me"
+command = "b"
+"#,
+        )
+        .expect("write config");
+        fs::write(
+            tmp.path().join("local.toml"),
+            "exclude_tasks = [\"skip-me\"]\n",
+        )
+        .expect("write local");
+
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        let loaded = load_from_dir(&ctx).expect("load config");
+        assert_eq!(loaded.tasks.len(), 1);
+        assert_eq!(loaded.tasks[0].name, "keep-me");
+    }
+
+    #[test]
+    fn detects_variable_expansion_cycles() {
+        let mut vars = BTreeMap::new();
+        vars.insert(String::from("A"), String::from("${B}"));
+        vars.insert(String::from("B"), String::from("${A}"));
+        let err = expand_vars("${A}", &vars).expect_err("recursive expansion must fail");
+        assert!(matches!(err, CoreError::VariableExpansionDepth { .. }));
+    }
+}

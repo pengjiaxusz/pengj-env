@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core cross-platform abstractions and runtime model for pengj-env"
+description = "Core cross-platform configuration engine, supervisor, IPC protocol, and elevation broker for pengj-env"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
