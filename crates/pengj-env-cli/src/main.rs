@@ -24,6 +24,10 @@ use pengj_env_core::ipc::{
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_core::runtime::AgentRuntime;
+use pengj_env_core::updater::{
+    DEFAULT_GITHUB_REPO, SelfUpdateOptions, SelfUpdateReport, SystemArchiveExtractor,
+    SystemReleaseTransport, check_for_update, current_release_target, execute_self_update,
+};
 
 /// 常驻 Agent/Service 主循环的单步调度间隔。
 const AGENT_STEP_INTERVAL: Duration = Duration::from_millis(50);
@@ -94,6 +98,16 @@ enum Command {
     },
     Ui {
         args: Vec<String>,
+    },
+    CheckUpdate {
+        json: bool,
+    },
+    SelfUpdate {
+        version: Option<String>,
+        force: bool,
+        dry_run: bool,
+        restart: bool,
+        ipc: Option<String>,
     },
     Doctor,
 }
@@ -175,6 +189,8 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
         "ui" => Ok(Command::Ui {
             args: rest.iter().map(|s| (*s).to_string()).collect(),
         }),
+        "check-update" => parse_check_update_flags(rest),
+        "self" => parse_self_subcommand(rest),
         "doctor" => Ok(Command::Doctor),
         other => Err(format!("unknown subcommand: {other}")),
     }
@@ -443,6 +459,70 @@ fn parse_bootstrap_flags(args: &[&str]) -> Result<(bool, bool, Option<PathBuf>, 
     Ok((dry_run, system, root, json))
 }
 
+fn parse_check_update_flags(args: &[&str]) -> Result<Command, String> {
+    let mut json = false;
+    for &arg in args {
+        match arg {
+            "--json" => json = true,
+            other => return Err(format!("unknown flag for check-update: {other}")),
+        }
+    }
+    Ok(Command::CheckUpdate { json })
+}
+
+fn parse_self_subcommand(args: &[&str]) -> Result<Command, String> {
+    let Some(&sub) = args.first() else {
+        return Err(String::from("self requires a subcommand: update"));
+    };
+    if sub != "update" {
+        return Err(format!("unknown self subcommand: {sub} (expected: update)"));
+    }
+    let mut version = None;
+    let mut force = false;
+    let mut dry_run = false;
+    let mut restart = false;
+    let mut ipc = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i] {
+            "--version" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--version requires a version or tag"))?;
+                version = Some((*val).to_string());
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--restart" => {
+                restart = true;
+                i += 1;
+            }
+            "--ipc" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                ipc = Some((*val).to_string());
+                i += 2;
+            }
+            other => return Err(format!("unknown flag for self update: {other}")),
+        }
+    }
+    Ok(Command::SelfUpdate {
+        version,
+        force,
+        dry_run,
+        restart,
+        ipc,
+    })
+}
+
 /// 返回命令行帮助文案。
 fn usage() -> &'static str {
     "pengj-env - Cross-platform environment orchestrator\n\
@@ -472,6 +552,9 @@ fn usage() -> &'static str {
        agent [--config <dir>] [--state-dir <dir>] [--ipc <endpoint>]\n\
                                                      Run user-scoped session agent loop with IPC\n\
        ui                                            Launch desktop UI shell (unbound-ui)\n\
+       check-update [--json]                         Check GitHub Releases for a newer version\n\
+       self update [--version <tag>] [--force] [--dry-run] [--restart]\n\
+                                                     Verify SHA-256 and atomically upgrade binaries\n\
        doctor                                        Verify host environment readiness\n\
        version                                       Print version information\n\
        help                                          Print this help message"
@@ -836,6 +919,64 @@ fn execute(command: Command) -> Result<String, String> {
             Ok(format!("agent stopped gracefully (ipc={bound})"))
         }
         Command::Ui { args } => launch_gui_binary(&args),
+        Command::CheckUpdate { json } => {
+            let result = check_for_update(
+                &SystemReleaseTransport,
+                DEFAULT_GITHUB_REPO,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .map_err(|e| e.to_string())?;
+            if json {
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+            } else if result.update_available {
+                Ok(format!(
+                    "update available: {} -> {} ({})\nrun `pengj-env self update` to upgrade",
+                    result.current, result.latest, result.release_url
+                ))
+            } else {
+                Ok(format!(
+                    "pengj-env {} is up to date (latest: {})",
+                    result.current, result.latest
+                ))
+            }
+        }
+        Command::SelfUpdate {
+            version,
+            force,
+            dry_run,
+            restart,
+            ipc,
+        } => {
+            let exe = env::current_exe()
+                .map_err(|e| format!("failed to locate current executable: {e}"))?;
+            let install_dir = exe
+                .parent()
+                .ok_or_else(|| String::from("cannot determine installation directory"))?
+                .to_path_buf();
+            let target = current_release_target().map_err(|e| e.to_string())?;
+            let report = execute_self_update(
+                &SystemReleaseTransport,
+                &SystemArchiveExtractor,
+                target,
+                &SelfUpdateOptions {
+                    repo: String::from(DEFAULT_GITHUB_REPO),
+                    current_version: String::from(env!("CARGO_PKG_VERSION")),
+                    target_version: version,
+                    force,
+                    dry_run,
+                    install_dir,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let agent_endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
+            let service_endpoint = default_ipc_endpoint("service");
+            Ok(finalize_self_update_output(
+                &report,
+                restart,
+                &agent_endpoint,
+                &service_endpoint,
+            ))
+        }
         Command::Doctor => Ok(format!(
             "doctor ok: backend={} config_dir={} state_dir={}",
             backend.name(),
@@ -887,6 +1028,75 @@ fn launch_gui_binary(pass_args: &[String]) -> Result<String, String> {
             stderr
         })
     }
+}
+
+/// 根据自更新报告与后台运行态生成最终输出；默认不打断运行中的 Agent/Service，
+/// 若传入 `--restart` 则向在线的用户态 Agent 发送优雅关闭信号以便拉起新版本。
+fn finalize_self_update_output(
+    report: &SelfUpdateReport,
+    restart: bool,
+    agent_endpoint: &str,
+    service_endpoint: &str,
+) -> String {
+    if report.skipped_up_to_date {
+        return format!(
+            "pengj-env {} is already up to date (target: {})",
+            report.current_version, report.target_tag
+        );
+    }
+    if report.dry_run {
+        return format!(
+            "dry-run: would update pengj-env {} -> {} in {} (asset={}, files={})",
+            report.current_version,
+            report.target_tag,
+            report.install_dir.display(),
+            report.asset_name,
+            report.replaced_files.join(", ")
+        );
+    }
+
+    let mut lines = vec![format!(
+        "updated pengj-env {} -> {} in {} (files={}, sha256={})",
+        report.current_version,
+        report.target_tag,
+        report.install_dir.display(),
+        report.replaced_files.join(", "),
+        report.sha256.as_deref().unwrap_or("<none>")
+    )];
+
+    let agent_online = send_ipc_request(agent_endpoint, &IpcRequest::Status).is_ok();
+    let service_online = send_ipc_request(service_endpoint, &IpcRequest::Status).is_ok();
+
+    if agent_online {
+        if restart {
+            match send_ipc_request(agent_endpoint, &IpcRequest::Shutdown) {
+                Ok(IpcResponse::Ack { .. }) => lines.push(String::from(
+                    "restarted running agent (sent graceful shutdown; supervisor/login session will launch the new binary)",
+                )),
+                Ok(IpcResponse::Error { code, message }) => lines.push(format!(
+                    "warning: failed to restart running agent ({code}: {message})"
+                )),
+                Ok(_) => lines.push(String::from(
+                    "warning: unexpected IPC response while restarting agent",
+                )),
+                Err(err) => lines.push(format!(
+                    "warning: failed to contact running agent for restart: {err}"
+                )),
+            }
+        } else {
+            lines.push(String::from(
+                "note: running user agent detected; restart it to activate the new version (or re-run with --restart)",
+            ));
+        }
+    }
+
+    if service_online {
+        lines.push(String::from(
+            "note: running system service detected; restart the system service with elevated privileges to activate the new version",
+        ));
+    }
+
+    lines.join("\n")
 }
 
 fn main() -> ExitCode {
@@ -1409,5 +1619,88 @@ privilege = "elevated"
 
         let resolved = resolve_gui_binary(Some(&fake_cli));
         assert_eq!(resolved, fake_gui);
+    }
+
+    #[test]
+    fn parses_check_update_and_self_update_flags() {
+        assert_eq!(
+            parse_command(&["check-update"]),
+            Ok(Command::CheckUpdate { json: false })
+        );
+        assert_eq!(
+            parse_command(&["check-update", "--json"]),
+            Ok(Command::CheckUpdate { json: true })
+        );
+        assert_eq!(
+            parse_command(&[
+                "self",
+                "update",
+                "--version",
+                "v0.3.0",
+                "--force",
+                "--dry-run",
+                "--restart",
+                "--ipc",
+                "tcp://127.0.0.1:19999",
+            ]),
+            Ok(Command::SelfUpdate {
+                version: Some(String::from("v0.3.0")),
+                force: true,
+                dry_run: true,
+                restart: true,
+                ipc: Some(String::from("tcp://127.0.0.1:19999")),
+            })
+        );
+        assert!(parse_command(&["self"]).is_err());
+        assert!(parse_command(&["self", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn self_update_finalizer_hints_or_restarts_live_agent_over_ipc() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::write(cfg_dir.join("config.toml"), "").expect("write empty config");
+
+        let ctx = LoadContext::from_host(cfg_dir, state_dir.clone());
+        let handle = AgentRuntime::new(ctx, state_dir)
+            .expect("create agent")
+            .into_handle();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ipc_handle = handle.clone();
+        let ipc_stop = Arc::clone(&stop);
+        let server = spawn_ipc_server(
+            "tcp://127.0.0.1:0",
+            Arc::new(move |req| dispatch_agent_request(&ipc_handle, req, &ipc_stop)),
+            Arc::clone(&stop),
+        )
+        .expect("spawn ipc");
+        let endpoint = server.bound_endpoint().to_string();
+
+        let report = SelfUpdateReport {
+            current_version: String::from("0.2.0"),
+            target_tag: String::from("v0.3.0"),
+            target_version: String::from("0.3.0"),
+            asset_name: String::from("pengj-env-linux-x86_64.tar.gz"),
+            sha256: Some(String::from("deadbeef")),
+            install_dir: tmp.path().to_path_buf(),
+            replaced_files: vec![String::from("pengj-env"), String::from("pengj-env-gui")],
+            skipped_up_to_date: false,
+            dry_run: false,
+        };
+
+        // 默认不打断在线 Agent，仅输出重启提示
+        let hint_out = finalize_self_update_output(&report, false, &endpoint, "tcp://127.0.0.1:1");
+        assert!(hint_out.contains("running user agent detected"));
+        assert!(!stop.load(Ordering::SeqCst));
+
+        // 传入 --restart 时向在线 Agent 发送优雅关闭信号
+        let restart_out =
+            finalize_self_update_output(&report, true, &endpoint, "tcp://127.0.0.1:1");
+        assert!(restart_out.contains("restarted running agent"));
+        assert!(stop.load(Ordering::SeqCst));
+
+        server.join();
     }
 }
