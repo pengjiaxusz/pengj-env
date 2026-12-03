@@ -121,8 +121,8 @@ pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
         shell.desc_mut().footer_menu_items.first_mut()
     {
         let label = theme_footer_label(state.theme);
-        if theme_item.label != label {
-            theme_item.label = label.to_owned();
+        if theme_item.content != label {
+            theme_item.content = label.to_owned();
         }
     }
 }
@@ -705,7 +705,7 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             NavigationViewEvent::SelectionChanged {
-                item_id: Some(NAV_ID_LOGS),
+                selected_item_id: Some(NAV_ID_LOGS),
                 ..
             }
         )));
@@ -720,7 +720,7 @@ mod tests {
         assert!(theme_events.iter().any(|e| matches!(
             e,
             NavigationViewEvent::SelectionChanged {
-                item_id: Some(NAV_ID_THEME),
+                selected_item_id: Some(NAV_ID_THEME),
                 ..
             }
         )));

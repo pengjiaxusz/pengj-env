@@ -85,7 +85,7 @@ enum WorkerCommand {
 /// 构造 `pengj-env` 专属多分辨率应用图标（同时用于任务栏、标题栏与启动画面）。
 #[must_use]
 pub fn load_app_icon() -> Option<AppIcon> {
-    AppIcon::from_png_bytes(&[crate::icon::ICON_256_PNG, crate::icon::ICON_32_PNG])
+    AppIcon::from_png_frames(&[crate::icon::ICON_256_PNG, crate::icon::ICON_32_PNG]).ok()
 }
 
 /// 实现 `unbound_ui::UnboundApp` 的桌面客户端应用。
@@ -394,7 +394,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
             &self.state,
             &mut self.nav_shell,
             ctx.content_rect(),
-            ctx.backdrop_active(),
+            ctx.is_backdrop_active(),
             canvas,
         );
     }
@@ -418,9 +418,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         let mut navigated = false;
         for event in events {
             match event {
-                NavigationViewEvent::SelectionChanged {
-                    item_id: Some(id), ..
-                } => {
+                NavigationViewEvent::ItemInvoked { item_id: id, .. } => {
                     if id == NAV_ID_THEME {
                         self.handle_hit_action(HitAction::ToggleTheme, Some(ctx));
                         navigated = true;
@@ -429,7 +427,18 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         navigated = true;
                     }
                 }
-                NavigationViewEvent::PaneToggled { .. } => {
+                NavigationViewEvent::SelectionChanged {
+                    selected_item_id: Some(id),
+                    ..
+                } => {
+                    if let Some(page) = id_to_nav_page(id) {
+                        self.handle_hit_action(HitAction::Navigate(page), Some(ctx));
+                        navigated = true;
+                    }
+                }
+                NavigationViewEvent::PaneOpening
+                | NavigationViewEvent::PaneClosing
+                | NavigationViewEvent::DisplayModeChanged { .. } => {
                     navigated = true;
                 }
                 _ => {}
@@ -549,7 +558,7 @@ mod tests {
     #[test]
     fn load_app_icon_decodes_embedded_png_frames() {
         let icon = load_app_icon().expect("embedded pengj-env PNG icon must decode");
-        assert!(icon.best_frame(256).width >= 256);
+        assert!(icon.best_frame(256).expect("256px frame").width >= 256);
     }
 
     #[test]
@@ -559,12 +568,11 @@ mod tests {
         reduce(&mut initial, UiAction::ApplyStatus(client.fetch_status()));
 
         let mut app = PengjEnvDesktopApp::new(client, initial, Duration::from_millis(50));
-        let startup = StartupHandle::new();
+        let wake = WakeHandle::new();
+        let startup = StartupHandle::new(wake.clone());
         app.attach_startup(startup.clone());
         assert!(!app.startup_ready());
         assert!(!startup.is_ready());
-
-        let wake = WakeHandle::new();
         app.attach_wakeup(wake);
 
         app.handle_hit_action(HitAction::Navigate(NavPage::Logs), None);
