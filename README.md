@@ -45,7 +45,11 @@ cargo run -p pengj-env-cli -- status
 ## CI 与自动发布
 
 - **提交与质量门禁**（`gate.yml`、`ci.yml`）：自动执行约定式提交校验、代码格式检查、Linux 全量 Clippy 与分区测试，以及 Windows 全量编译检查。
-- **自动发版**（`release.yml`）：基于 `release-please` 读取主干提交自动计算版本号并创建 Release PR；合并后自动触发 Windows（`x86_64` / `arm64`）与 Linux（`x86_64` / `arm64`）矩阵构建并上传压缩包至 GitHub Release。
+- **攒批自动发版**（`release.yml`）：基于 `release-please` 持续把主干上的 `feat` / `fix` 提交攒在同一个 Release PR（分支 `release-please--branches--main`）中，不会每次提交都发版。需要正式发版时，手动在网页端合并或执行：
+  ```bash
+  gh pr merge release-please--branches--main --squash
+  ```
+  合并后即自动打 tag、构建 Windows（`x86_64` / `arm64`）与 Linux（`x86_64` / `arm64`）压缩包上传至 GitHub Release，并同步更新 `Cargo.lock`。
 
 ## 许可证
 

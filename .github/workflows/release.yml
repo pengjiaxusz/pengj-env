@@ -151,24 +151,3 @@ jobs:
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "chore: 同步 Cargo.lock 自版本"
             git push origin HEAD:main
           fi
-
-  auto-merge:
-    needs: release-please
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pull-requests: write
-    steps:
-      - name: 查找并自动合并 Release PR
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
-        run: |
-          PRS=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json number,headRefName --jq '.[] | select(.headRefName == "release-please--branches--main") | .number' 2>/dev/null)
-          if [ -z "$PRS" ]; then
-            echo "没有待合并的 Release PR，跳过"
-            exit 0
-          fi
-          for N in $PRS; do
-            echo "自动合并 Release PR #$N ..."
-            gh pr merge "$N" --repo "$GITHUB_REPOSITORY" --squash --admin || echo "::warning::PR #$N 自动合并失败"
-          done
