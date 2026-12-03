@@ -624,6 +624,8 @@ mod tests {
                 for page in [
                     NavPage::Tasks,
                     NavPage::Logs,
+                    NavPage::Env,
+                    NavPage::Shims,
                     NavPage::Config,
                     NavPage::Bootstrap,
                     NavPage::System,
@@ -631,6 +633,21 @@ mod tests {
                     let mut state = populated_state(offline);
                     state.theme = theme;
                     state.page = page;
+                    state.env_preview = Some(crate::client::EnvSyncPreviewView {
+                        scope: pengj_env_core::env_sync::EnvScope::All,
+                        dry_run: true,
+                        summary: String::from("Env plan (All, Linux): 1 change(s), 0 unchanged"),
+                        change_count: 1,
+                        lines: vec![String::from("[ADD][user] DEMO = /tmp/demo")],
+                        warnings: Vec::new(),
+                    });
+                    state.shims_preview = Some(crate::client::ShimsPreviewView {
+                        dry_run: true,
+                        summary: String::from("Shims preview (Wrapper): +1 ~0 -0 =0 skip=0"),
+                        item_count: 1,
+                        lines: vec![String::from("[CREATE] DemoApp (new discovered app)")],
+                        warnings: Vec::new(),
+                    });
 
                     let report = verify_layout(&state, DEFAULT_VIEWPORT);
                     assert!(

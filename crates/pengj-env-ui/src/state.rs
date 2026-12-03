@@ -469,5 +469,31 @@ mod tests {
             UiAction::ApplyStatus(Box::new(sample_status(true))),
         );
         assert!(!state.controls_enabled());
+
+        reduce(&mut state, UiAction::Navigate(NavPage::Env));
+        assert_eq!(state.page, NavPage::Env);
+        reduce(&mut state, UiAction::SetEnvScope(EnvScope::User));
+        assert_eq!(state.env_scope, EnvScope::User);
+        reduce(
+            &mut state,
+            UiAction::SetPendingConfirm(Some(ConfirmAction::SyncEnv {
+                scope: EnvScope::User,
+            })),
+        );
+        assert!(
+            ConfirmAction::SyncEnv {
+                scope: EnvScope::User
+            }
+            .prompt_label()
+            .contains("environment variables")
+        );
+        reduce(&mut state, UiAction::Navigate(NavPage::Shims));
+        assert_eq!(state.page, NavPage::Shims);
+        assert_eq!(state.pending_confirm, None);
+        assert!(
+            ConfirmAction::SyncShims
+                .prompt_label()
+                .contains("managed shims")
+        );
     }
 }

@@ -1364,4 +1364,76 @@ HKEY_CURRENT_USER:
         let parsed: toml::Value = toml::from_str(&rendered).expect("valid generated toml");
         assert!(parsed.get("env").is_some());
     }
+
+    #[test]
+    fn preserves_unexpanded_refs_and_missing_paths_when_disabled_and_allows_user_scope_unprivileged()
+     {
+        let mut cfg = EnvSyncConfig {
+            prune_missing_path: false,
+            clean_user_shadows: true,
+            ..EnvSyncConfig::default()
+        };
+        cfg.system
+            .vars
+            .insert(String::from("SYS_ONLY"), String::from("1"));
+        cfg.user.expand_values = false;
+        cfg.user
+            .vars
+            .insert(String::from("MY_BIN"), String::from(r"%HOME%\bin"));
+        cfg.user.path = vec![String::from(r"C:\NotYetCreated")];
+
+        let store = FakeEnvStore::new(PlatformKind::Windows, false);
+        // 仅同步 user 作用域时，即使存在 system 变量声明且当前非管理员，也应成功
+        let report = apply_env_sync(&cfg, &BTreeMap::new(), EnvScope::User, false, &store)
+            .expect("user scope sync succeeds without elevation");
+        assert_eq!(report.applied_count, 2);
+        assert_eq!(
+            store
+                .get_var(EnvTargetScope::User, "MY_BIN")
+                .expect("read MY_BIN"),
+            Some((String::from(r"%HOME%\bin"), EnvValueKind::ExpandString))
+        );
+        let (path_val, _) = store
+            .get_var(EnvTargetScope::User, "Path")
+            .expect("read Path")
+            .expect("Path present");
+        assert_eq!(path_val, r"C:\NotYetCreated");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn linux_system_env_store_writes_environment_d_and_shell_env_idempotently() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let existing_bin = tmp.path().join("mybin");
+        std::fs::create_dir_all(&existing_bin).expect("create bin");
+
+        let mut cfg = EnvSyncConfig::default();
+        cfg.user.vars.insert(
+            String::from("PENGJ_DEMO_ROOT"),
+            tmp.path().display().to_string(),
+        );
+        cfg.user.vars.insert(
+            String::from("PENGJ_DEMO_BIN"),
+            String::from("${PENGJ_DEMO_ROOT}/mybin"),
+        );
+        cfg.user.path = vec![String::from("${PENGJ_DEMO_BIN}")];
+
+        let store = SystemEnvStore::with_linux_config_root(tmp.path().join("xdg"));
+        let first = apply_env_sync(&cfg, &BTreeMap::new(), EnvScope::User, false, &store)
+            .expect("first linux env sync succeeds");
+        assert!(first.applied_count >= 2);
+
+        let conf = std::fs::read_to_string(
+            tmp.path()
+                .join("xdg")
+                .join("environment.d")
+                .join("60-pengj-env.conf"),
+        )
+        .expect("read environment.d conf");
+        assert!(conf.contains(&format!("PENGJ_DEMO_BIN={}", existing_bin.display())));
+
+        let sh = std::fs::read_to_string(tmp.path().join("xdg").join("pengj-env").join("env.sh"))
+            .expect("read env.sh");
+        assert!(sh.contains("export PENGJ_DEMO_BIN="));
+    }
 }

@@ -859,4 +859,98 @@ command = "b"
         let err = expand_vars("${A}", &vars).expect_err("recursive expansion must fail");
         assert!(matches!(err, CoreError::VariableExpansionDepth { .. }));
     }
+
+    #[test]
+    fn merges_env_and_shims_fragments_with_os_and_profile_filters() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::create_dir_all(tmp.path().join("config.d")).expect("create config.d");
+
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[env]
+prune_missing_path = true
+
+[env.user.vars]
+BASE_VAR = "base"
+
+[shims]
+roots = ["/apps/common"]
+ignore = ["Temp"]
+"#,
+        )
+        .expect("write config.toml");
+
+        // 仅在 Linux + dev profile 生效的分片
+        fs::write(
+            tmp.path().join("config.d/10-linux.toml"),
+            r#"
+[env]
+os = ["linux"]
+profiles = ["dev"]
+
+[env.user]
+path = ["/opt/dev/bin"]
+[env.user.vars]
+DEV_TOOL = "enabled"
+
+[shims]
+os = ["linux"]
+profiles = ["dev"]
+roots = ["/apps/dev"]
+[shims.pin]
+MyApp = "bin/myapp"
+[shims.extra]
+helper = "/opt/dev/bin/helper"
+"#,
+        )
+        .expect("write linux fragment");
+
+        // 仅在 Windows 生效的分片（在 Linux 上必须被过滤）
+        fs::write(
+            tmp.path().join("config.d/20-windows.toml"),
+            r#"
+[env]
+os = ["windows"]
+prune_missing_path = false
+[env.system.vars]
+WIN_ONLY = "1"
+
+[shims]
+os = ["windows"]
+roots = ['Z:\-']
+"#,
+        )
+        .expect("write windows fragment");
+
+        fs::write(tmp.path().join("local.toml"), "profiles = [\"dev\"]\n")
+            .expect("write local.toml");
+
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "workstation");
+        let loaded = load_from_dir(&ctx).expect("load config");
+
+        assert!(loaded.env.prune_missing_path);
+        assert_eq!(
+            loaded.env.user.vars.get("BASE_VAR").map(String::as_str),
+            Some("base")
+        );
+        assert_eq!(
+            loaded.env.user.vars.get("DEV_TOOL").map(String::as_str),
+            Some("enabled")
+        );
+        assert!(!loaded.env.system.vars.contains_key("WIN_ONLY"));
+        assert_eq!(loaded.env.user.path, vec![String::from("/opt/dev/bin")]);
+        assert_eq!(
+            loaded.shims.roots,
+            vec![String::from("/apps/common"), String::from("/apps/dev")]
+        );
+        assert_eq!(
+            loaded.shims.pin.get("MyApp").map(String::as_str),
+            Some("bin/myapp")
+        );
+        assert_eq!(
+            loaded.shims.extra.get("helper").map(String::as_str),
+            Some("/opt/dev/bin/helper")
+        );
+    }
 }

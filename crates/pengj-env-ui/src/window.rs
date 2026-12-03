@@ -1004,6 +1004,64 @@ mod tests {
                 release_url: String::from("https://example.invalid/releases/v0.6.0"),
             })
         }
+
+        fn preview_env_sync(&self, scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("preview_env:{scope:?}"));
+            Ok(EnvSyncPreviewView {
+                scope,
+                dry_run: true,
+                summary: format!("preview {scope:?}"),
+                change_count: 1,
+                lines: vec![String::from("[ADD][user] FOO = bar")],
+                warnings: Vec::new(),
+            })
+        }
+
+        fn apply_env_sync(&self, scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("apply_env:{scope:?}"));
+            Ok(EnvSyncPreviewView {
+                scope,
+                dry_run: false,
+                summary: format!("applied {scope:?}"),
+                change_count: 1,
+                lines: vec![String::from("[ADD][user] FOO = bar")],
+                warnings: Vec::new(),
+            })
+        }
+
+        fn scan_shims(&self) -> Result<ShimsPreviewView, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(String::from("scan_shims"));
+            Ok(ShimsPreviewView {
+                dry_run: true,
+                summary: String::from("scanned 1 app"),
+                item_count: 1,
+                lines: vec![String::from("Demo -> /tmp/demo (score=70)")],
+                warnings: Vec::new(),
+            })
+        }
+
+        fn sync_shims(&self, dry_run: bool) -> Result<ShimsPreviewView, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("sync_shims:{dry_run}"));
+            Ok(ShimsPreviewView {
+                dry_run,
+                summary: format!("shims dry_run={dry_run}"),
+                item_count: 1,
+                lines: vec![String::from("[CREATE] Demo")],
+                warnings: Vec::new(),
+            })
+        }
     }
 
     #[test]
@@ -1073,5 +1131,37 @@ mod tests {
         assert!(calls.iter().any(|c| c == "check_update"));
         assert!(calls.iter().any(|c| c == "launch_elevated:example-daemon"));
         assert!(calls.iter().any(|c| c == "shutdown:User"));
+
+        // 覆盖 Env 与 Shims 页面导航、预览、扫描与二次确认同步
+        app.handle_hit_action(HitAction::Navigate(NavPage::Env), None);
+        app.handle_hit_action(HitAction::SetEnvScope(EnvScope::User), None);
+        app.handle_hit_action(
+            HitAction::RequestConfirm(ConfirmAction::SyncEnv {
+                scope: EnvScope::User,
+            }),
+            None,
+        );
+        app.handle_hit_action(
+            HitAction::RequestConfirm(ConfirmAction::SyncEnv {
+                scope: EnvScope::User,
+            }),
+            None,
+        );
+        app.handle_hit_action(HitAction::Navigate(NavPage::Shims), None);
+        app.handle_hit_action(HitAction::ScanShims, None);
+        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::SyncShims), None);
+        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::SyncShims), None);
+
+        thread::sleep(Duration::from_millis(160));
+        let _ = app.drain_worker_updates();
+        let calls2 = app.client.calls.lock().expect("lock").clone();
+        assert!(calls2.iter().any(|c| c == "preview_env:All"));
+        assert!(calls2.iter().any(|c| c == "preview_env:User"));
+        assert!(calls2.iter().any(|c| c == "apply_env:User"));
+        assert!(calls2.iter().any(|c| c == "sync_shims:true"));
+        assert!(calls2.iter().any(|c| c == "scan_shims"));
+        assert!(calls2.iter().any(|c| c == "sync_shims:false"));
+        assert!(app.state().env_preview.is_some());
+        assert!(app.state().shims_preview.is_some());
     }
 }

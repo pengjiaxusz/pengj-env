@@ -2229,12 +2229,34 @@ output_dir = "{}"
         assert!(env_plan_out.contains("DEMO_ROOT"));
 
         let shims_dry = execute(Command::ShimsSync {
-            config_dir: Some(cfg_dir),
+            config_dir: Some(cfg_dir.clone()),
             state_dir: Some(tmp.path().join("state")),
             dry_run: true,
             json: false,
         })
         .expect("shims sync dry-run succeeds");
         assert!(shims_dry.contains("shims sync (dry-run)"));
+
+        let shims_scan_json = execute(Command::ShimsScan {
+            config_dir: Some(cfg_dir),
+            explain: true,
+            json: true,
+        })
+        .expect("shims scan json succeeds");
+        let scan_val: serde_json::Value =
+            serde_json::from_str(&shims_scan_json).expect("valid scan json");
+        assert!(scan_val["apps"].is_array());
+
+        let legacy_yaml = tmp.path().join("legacy.yaml");
+        fs::write(
+            &legacy_yaml,
+            "HKEY_CURRENT_USER:\n  REG_SZ:\n    FOO: 'bar'\n",
+        )
+        .expect("write legacy yaml");
+        let imported = execute(Command::EnvImport {
+            yaml_path: legacy_yaml,
+        })
+        .expect("env import succeeds");
+        assert!(imported.contains("FOO = 'bar'"));
     }
 }

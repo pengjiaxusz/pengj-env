@@ -264,4 +264,48 @@ mod tests {
 
         assert_eq!(inspect_pe_bytes(b"not a pe file"), PeMetadata::default());
     }
+
+    #[test]
+    fn parses_pe32_with_rt_icon_and_handles_truncated_buffers_safely() {
+        // 构造最小 PE32 (magic=0x10B) + RT_ICON (3)
+        let mut buf = vec![0u8; 0x400];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_off: usize = 0x80;
+        buf[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE  ");
+        let coff = pe_off + 4;
+        buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        let opt_size: u16 = 0xE0;
+        buf[coff + 16..coff + 18].copy_from_slice(&opt_size.to_le_bytes());
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x10Bu16.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&IMAGE_SUBSYSTEM_WINDOWS_GUI.to_le_bytes());
+        let rsrc_dir = opt + 96 + 2 * 8;
+        buf[rsrc_dir..rsrc_dir + 4].copy_from_slice(&0x3000u32.to_le_bytes());
+        buf[rsrc_dir + 4..rsrc_dir + 8].copy_from_slice(&0x40u32.to_le_bytes());
+        let sec = opt + opt_size as usize;
+        buf[sec..sec + 5].copy_from_slice(b".rsrc");
+        buf[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[sec + 12..sec + 16].copy_from_slice(&0x3000u32.to_le_bytes());
+        buf[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[sec + 20..sec + 24].copy_from_slice(&0x280u32.to_le_bytes());
+        let rsrc = 0x280;
+        buf[rsrc + 14..rsrc + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[rsrc + 16..rsrc + 20].copy_from_slice(&RT_ICON.to_le_bytes());
+
+        assert_eq!(
+            inspect_pe_bytes(&buf),
+            PeMetadata {
+                subsystem: PeSubsystem::WindowsGui,
+                has_icon: true,
+            }
+        );
+
+        // 畸形/截断 PE 头绝不 panic
+        let mut bad_offset = vec![0u8; 0x44];
+        bad_offset[0..2].copy_from_slice(b"MZ");
+        bad_offset[0x3C..0x40].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+        assert_eq!(inspect_pe_bytes(&bad_offset), PeMetadata::default());
+        assert_eq!(inspect_pe_bytes(&buf[..0x90]), PeMetadata::default());
+    }
 }

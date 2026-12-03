@@ -1487,4 +1487,121 @@ mod tests {
         assert!(!sm_dir.join("custom_main.lnk").exists());
         assert!(manual_file.exists());
     }
+
+    #[test]
+    fn skips_start_menu_duplicates_supports_extra_dry_run_and_launcher_type_change() {
+        let tmp = TempDir::new().expect("temp dir");
+        let root = tmp.path().join("Apps");
+        let app_dup = root.join("AlreadyInstalled");
+        let extra_dir = tmp.path().join("Standalone");
+        let shims_dir = root.join("_Shims");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&app_dup).expect("create app_dup");
+        fs::create_dir_all(&extra_dir).expect("create extra_dir");
+
+        let dup_exe = app_dup.join("AlreadyInstalled.exe");
+        let extra_exe = extra_dir.join("cli_tool.exe");
+        fs::write(&dup_exe, build_minimal_pe64(2, true)).expect("write dup_exe");
+        fs::write(&extra_exe, build_minimal_pe64(3, false)).expect("write extra_exe");
+
+        let mut existing = BTreeSet::new();
+        existing.insert(canonical_or_raw(&dup_exe));
+
+        let mut cfg = ShimsConfig {
+            roots: vec![root.to_string_lossy().into_owned()],
+            output_dir: Some(shims_dir.to_string_lossy().into_owned()),
+            launcher_type: Some(LauncherType::Cmd),
+            skip_existing_start_menu: true,
+            sync_start_menu: false,
+            ..ShimsConfig::default()
+        };
+        cfg.extra.insert(
+            String::from("mycli"),
+            extra_exe.to_string_lossy().into_owned(),
+        );
+
+        let backend = FakeShimBackend {
+            platform: PlatformKind::Windows,
+            existing_start_menu: existing,
+            start_menu_dir: None,
+            startup_dir: None,
+        };
+
+        // dry-run 绝不写文件也不写 manifest
+        let dry = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, true, &backend)
+            .expect("dry-run succeeds");
+        assert_eq!(dry.skipped, 1);
+        assert_eq!(dry.created, 1);
+        assert!(!shims_dir.exists());
+        assert!(!manifest_file_path(&state_dir).exists());
+
+        // 真正同步后创建 mycli.cmd 并跳过 AlreadyInstalled
+        let applied = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, false, &backend)
+            .expect("apply succeeds");
+        assert_eq!(applied.skipped, 1);
+        assert_eq!(applied.created, 1);
+        assert!(shims_dir.join("mycli.cmd").exists());
+
+        // 切换 launcher_type 后应移除旧 .cmd 并创建新 .ps1
+        cfg.launcher_type = Some(LauncherType::Ps1);
+        let switched = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, false, &backend)
+            .expect("switch type succeeds");
+        assert_eq!(switched.created, 1);
+        assert_eq!(switched.removed, 1);
+        assert!(!shims_dir.join("mycli.cmd").exists());
+        assert!(shims_dir.join("mycli.ps1").exists());
+    }
+
+    #[test]
+    fn derives_clean_shim_names_and_writes_script_launchers() {
+        assert_eq!(derive_shim_name(Path::new("App_Portable_x64.exe")), "App");
+        assert_eq!(derive_shim_name(Path::new("Editor-64.exe")), "Editor");
+        assert_eq!(derive_shim_name(Path::new("ToolPortable.exe")), "Tool");
+        assert_eq!(derive_shim_name(Path::new("v2.exe")), "v2");
+
+        let tmp = TempDir::new().expect("temp dir");
+        let target = tmp.path().join("bin").join("demo.exe");
+        fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+        fs::write(&target, b"stub").expect("write stub");
+
+        let backend = SystemShimBackend::new();
+        let cmd_path = tmp.path().join("out").join("demo.cmd");
+        let ps1_path = tmp.path().join("out").join("demo.ps1");
+        let vbs_path = tmp.path().join("out").join("demo.vbs");
+        let wrap_path = tmp.path().join("out").join("demo");
+
+        backend
+            .write_launcher(&cmd_path, &target, LauncherType::Cmd, "Demo")
+            .expect("write cmd");
+        backend
+            .write_launcher(&ps1_path, &target, LauncherType::Ps1, "Demo")
+            .expect("write ps1");
+        backend
+            .write_launcher(&vbs_path, &target, LauncherType::Vbs, "Demo")
+            .expect("write vbs");
+        backend
+            .write_launcher(&wrap_path, &target, LauncherType::Wrapper, "Demo")
+            .expect("write wrapper");
+
+        assert!(
+            fs::read_to_string(&cmd_path)
+                .expect("cmd")
+                .contains("start \"\"")
+        );
+        assert!(
+            fs::read_to_string(&ps1_path)
+                .expect("ps1")
+                .contains("Start-Process")
+        );
+        assert!(
+            fs::read_to_string(&vbs_path)
+                .expect("vbs")
+                .contains("WScript.Shell")
+        );
+        assert!(
+            fs::read_to_string(&wrap_path)
+                .expect("wrapper")
+                .contains("#!/usr/bin/env sh")
+        );
+    }
 }
