@@ -1,31 +1,21 @@
-//! 基于 `unbound-platform` 与 `unbound-gpu` 的原生桌面窗口宿主与事件循环（工单 #18）。
+//! 基于 `unbound-ui` 高层入口与异步后台线程的原生桌面窗口宿主。
 //!
-//! 本模块负责创建 Windows（Win32）与 Linux（Wayland / X11）原生窗口、初始化 Vulkan 1.3
-//! 呈现管线与交换链、将鼠标点击事件经 `scene::hit_test` 派发至 `UiState` 与
-//! `ControlPlaneClient`，并在窗口关闭时安全释放所有 GPU 资源后退出进程。
+//! 全部 IPC 状态拉取、日志读取与控制命令派发均在独立后台线程异步执行，
+//! 仅在数据就绪时通过 `WakeHandle::wake()` 唤醒 `FramePacer` 重绘，
+//! 彻底避免在 UI 主线程阻塞导致窗口假死。默认使用 `unbound-ui` 自绘无边框标题栏。
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use pengj_env_core::RuntimeScope;
-use raw_window_handle::HasDisplayHandle;
-use unbound_gpu::surface::{AcquireOutcome, PresentOutcome};
-use unbound_gpu::{
-    Camera, Gpu, GpuConfig, PassLayer, PresentConfig, Renderer, SceneUpload, Surface, Swapchain,
-};
-use unbound_math::Rect;
-use unbound_platform::{
-    ButtonState, Extent, Flow, MouseButton, NativeWindow, PlatformApp, PlatformEvent,
-    PlatformState, PlatformWindow, WindowConfig,
-};
+use unbound_ui::{AppConfig, AppContext, ThemeKind, UiCanvas, UnboundApp, WakeHandle, run_app};
 
-use crate::client::{ControlPlaneClient, ScopeConnectionState};
+use crate::client::{AggregatedStatus, ControlPlaneClient, ScopeConnectionState};
 use crate::layout::DEFAULT_VIEWPORT;
-use crate::scene::{BuiltScene, HitAction, build_scene, build_theme_lut, hit_test};
-use crate::state::{FeedbackBanner, NavPage, UiAction, UiState, reduce};
-
-/// 交换链图像获取超时时间（50 ms）。
-const ACQUIRE_TIMEOUT_NS: u64 = 50_000_000;
+use crate::scene::{HitAction, HitTarget, draw_content, hit_test};
+use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiAction, UiState, reduce};
 
 /// 原生窗口宿主启动参数。
 #[derive(Debug, Clone)]
@@ -42,544 +32,357 @@ impl Default for WindowHostConfig {
             title: String::from("pengj-env"),
             width: DEFAULT_VIEWPORT.size.x as u32,
             height: DEFAULT_VIEWPORT.size.y as u32,
-            refresh_interval: Duration::from_secs(1),
+            refresh_interval: Duration::from_secs(2),
         }
     }
 }
 
-/// 窗口活跃期间持有的 Vulkan 呈现资源（析构时按逆序安全销毁）。
-struct WindowGpuState {
-    renderer: Option<Renderer>,
-    swapchain: Option<Swapchain>,
-    surface: Option<Surface>,
-    present: PresentConfig,
+/// 后台工作线程发回 UI 线程的非阻塞增量更新。
+enum WorkerUpdate {
+    StatusAndLogs {
+        status: AggregatedStatus,
+        logs: Option<(String, Vec<String>)>,
+    },
+    Logs {
+        task: String,
+        lines: Vec<String>,
+    },
+    Feedback(FeedbackBanner),
 }
 
-impl Drop for WindowGpuState {
-    fn drop(&mut self) {
-        if let Some(renderer) = self.renderer.take() {
-            renderer.gpu.wait_idle();
-            if let Some(swapchain) = self.swapchain.take() {
-                swapchain.destroy(&renderer.gpu);
-            }
-            if let Some(surface) = self.surface.take() {
-                surface.destroy(&renderer.gpu);
-            }
-            renderer.destroy();
-        }
-    }
+/// UI 线程发往后台工作线程的异步指令。
+enum WorkerCommand {
+    FetchLogs {
+        task: String,
+        scope: RuntimeScope,
+        limit: usize,
+    },
+    RestartTask {
+        name: String,
+        scope: RuntimeScope,
+        log_limit: usize,
+    },
+    StopTask {
+        name: String,
+        scope: RuntimeScope,
+        log_limit: usize,
+    },
+    Reload {
+        agent_online: bool,
+        service_online: bool,
+        selected_task: Option<String>,
+        log_limit: usize,
+    },
 }
 
-/// 实现 `unbound_platform::PlatformApp` 的桌面客户端应用宿主。
-pub struct DesktopWindowApp<C: ControlPlaneClient> {
-    client: C,
+/// 实现 `unbound_ui::UnboundApp` 的桌面客户端应用。
+pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
+    client: Arc<C>,
     state: UiState,
-    scene: BuiltScene,
-    viewport: Rect,
-    scale_factor: f32,
-    cursor_pos: (f32, f32),
-    scene_generation: u64,
-    scene_dirty: bool,
-    theme_dirty: bool,
-    swapchain_dirty: bool,
-    last_refresh: Instant,
+    hit_targets: Vec<HitTarget>,
     refresh_interval: Duration,
-    gpu: Option<WindowGpuState>,
-    init_error: Arc<Mutex<Option<String>>>,
+    updates_rx: mpsc::Receiver<WorkerUpdate>,
+    updates_tx: mpsc::Sender<WorkerUpdate>,
+    cmd_tx: Option<mpsc::Sender<WorkerCommand>>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
-impl<C: ControlPlaneClient> DesktopWindowApp<C> {
-    /// 构建应用宿主并完成首帧 CPU 场景生成。
+impl<C: ControlPlaneClient + 'static> Drop for PengjEnvDesktopApp<C> {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.cmd_tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
+    /// 构建桌面客户端应用；真实 IPC 轮询将在后台线程非阻塞运行。
     pub fn new(client: C, state: UiState, refresh_interval: Duration) -> Self {
-        let viewport = DEFAULT_VIEWPORT;
-        let scene = build_scene(&state, viewport);
+        let (updates_tx, updates_rx) = mpsc::channel();
         Self {
-            client,
+            client: Arc::new(client),
             state,
-            scene,
-            viewport,
-            scale_factor: 1.0,
-            cursor_pos: (0.0, 0.0),
-            scene_generation: 1,
-            scene_dirty: true,
-            theme_dirty: true,
-            swapchain_dirty: false,
-            last_refresh: Instant::now(),
+            hit_targets: Vec::new(),
             refresh_interval,
-            gpu: None,
-            init_error: Arc::new(Mutex::new(None)),
+            updates_rx,
+            updates_tx,
+            cmd_tx: None,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            worker: None,
         }
     }
 
-    /// 返回当前视图状态只读引用（便于测试与诊断）。
+    /// 只读访问当前视图状态（便于单元测试）。
     pub fn state(&self) -> &UiState {
         &self.state
     }
 
-    /// 返回最近一次 GPU 初始化失败信息（若无错误则为 `None`）。
-    pub fn init_error(&self) -> Option<String> {
-        self.init_error.lock().ok().and_then(|g| g.clone())
-    }
-
-    fn record_init_error(&mut self, msg: String) {
-        if let Ok(mut guard) = self.init_error.lock() {
-            *guard = Some(msg);
+    fn dispatch_worker_command(&self, cmd: WorkerCommand) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(cmd);
         }
     }
 
-    /// 从本机双作用域控制面刷新任务状态与当前选中任务日志。
-    pub fn refresh_from_client(&mut self) {
-        let status = self.client.fetch_status();
-        reduce(&mut self.state, UiAction::ApplyStatus(status));
-        self.refresh_selected_logs();
-        self.last_refresh = Instant::now();
-        self.scene_dirty = true;
-    }
-
-    fn refresh_selected_logs(&mut self) {
-        if let Some(selected) = self.state.selected_task.clone()
-            && let Some(task) = self.state.tasks.iter().find(|t| t.name == selected)
-            && let Ok(lines) = self
-                .client
-                .fetch_logs(&selected, task.scope, self.state.log_limit)
-        {
-            reduce(
-                &mut self.state,
-                UiAction::ApplyLogs {
-                    task: selected,
-                    lines,
-                },
-            );
-        }
-    }
-
-    /// 将命中热区解析出的高层交互动作派发至状态机与控制面客户端。
-    pub fn handle_hit_action(&mut self, action: HitAction) {
+    /// 将内容区命中的交互动作派发至状态机与异步工作线程。
+    pub fn handle_hit_action(&mut self, action: HitAction, ctx: Option<&mut AppContext>) {
         match action {
             HitAction::Navigate(page) => {
                 reduce(&mut self.state, UiAction::Navigate(page));
-                if page == NavPage::Logs {
-                    self.refresh_selected_logs();
+                if page == NavPage::Logs
+                    && let Some(selected) = self.state.selected_task.clone()
+                    && let Some(task) = self.state.tasks.iter().find(|t| t.name == selected)
+                {
+                    self.dispatch_worker_command(WorkerCommand::FetchLogs {
+                        task: selected,
+                        scope: task.scope,
+                        limit: self.state.log_limit,
+                    });
                 }
-                self.scene_dirty = true;
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
             }
             HitAction::ToggleTheme => {
                 reduce(&mut self.state, UiAction::ToggleTheme);
-                self.theme_dirty = true;
-                self.scene_dirty = true;
+                if let Some(c) = ctx {
+                    c.set_theme(match self.state.theme {
+                        ThemeMode::Dark => ThemeKind::Dark,
+                        ThemeMode::Light => ThemeKind::Light,
+                    });
+                }
             }
             HitAction::ReloadAll => {
-                let mut messages = Vec::new();
-                if self.state.agent_connection == ScopeConnectionState::Online {
-                    match self.client.reload(RuntimeScope::User) {
-                        Ok(msg) => messages.push(msg),
-                        Err(err) => {
-                            reduce(
-                                &mut self.state,
-                                UiAction::SetFeedback(FeedbackBanner::Error(err)),
-                            );
-                            self.scene_dirty = true;
-                            return;
-                        }
-                    }
-                }
-                if self.state.service_connection == ScopeConnectionState::Online {
-                    match self.client.reload(RuntimeScope::System) {
-                        Ok(msg) => messages.push(msg),
-                        Err(err) => {
-                            reduce(
-                                &mut self.state,
-                                UiAction::SetFeedback(FeedbackBanner::Error(err)),
-                            );
-                            self.scene_dirty = true;
-                            return;
-                        }
-                    }
-                }
-                if !messages.is_empty() {
-                    reduce(
-                        &mut self.state,
-                        UiAction::SetFeedback(FeedbackBanner::Info(messages.join("; "))),
-                    );
-                }
-                self.refresh_from_client();
+                self.dispatch_worker_command(WorkerCommand::Reload {
+                    agent_online: self.state.agent_connection == ScopeConnectionState::Online,
+                    service_online: self.state.service_connection == ScopeConnectionState::Online,
+                    selected_task: self.state.selected_task.clone(),
+                    log_limit: self.state.log_limit,
+                });
             }
             HitAction::SelectTask(name) => {
-                reduce(&mut self.state, UiAction::SelectTask(Some(name)));
-                self.refresh_selected_logs();
-                self.scene_dirty = true;
+                reduce(&mut self.state, UiAction::SelectTask(Some(name.clone())));
+                if let Some(task) = self.state.tasks.iter().find(|t| t.name == name) {
+                    self.dispatch_worker_command(WorkerCommand::FetchLogs {
+                        task: name,
+                        scope: task.scope,
+                        limit: self.state.log_limit,
+                    });
+                }
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
             }
             HitAction::RestartTask { name, scope } => {
-                match self.client.restart_task(&name, scope) {
-                    Ok(msg) => {
-                        reduce(
-                            &mut self.state,
-                            UiAction::SetFeedback(FeedbackBanner::Info(msg)),
-                        );
-                        self.refresh_from_client();
-                    }
-                    Err(err) => {
-                        reduce(
-                            &mut self.state,
-                            UiAction::SetFeedback(FeedbackBanner::Error(err)),
-                        );
-                        self.scene_dirty = true;
-                    }
-                }
+                self.dispatch_worker_command(WorkerCommand::RestartTask {
+                    name,
+                    scope,
+                    log_limit: self.state.log_limit,
+                });
             }
-            HitAction::StopTask { name, scope } => match self.client.stop_task(&name, scope) {
-                Ok(msg) => {
-                    reduce(
-                        &mut self.state,
-                        UiAction::SetFeedback(FeedbackBanner::Info(msg)),
-                    );
-                    self.refresh_from_client();
-                }
-                Err(err) => {
-                    reduce(
-                        &mut self.state,
-                        UiAction::SetFeedback(FeedbackBanner::Error(err)),
-                    );
-                    self.scene_dirty = true;
-                }
-            },
+            HitAction::StopTask { name, scope } => {
+                self.dispatch_worker_command(WorkerCommand::StopTask {
+                    name,
+                    scope,
+                    log_limit: self.state.log_limit,
+                });
+            }
         }
     }
 
-    fn rebuild_scene_if_needed(&mut self) {
-        if self.scene_dirty {
-            self.scene = build_scene(&self.state, self.viewport);
-            self.scene_generation = self.scene_generation.wrapping_add(1).max(1);
-            self.scene_dirty = false;
+    fn drain_worker_updates(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(update) = self.updates_rx.try_recv() {
+            changed = true;
+            match update {
+                WorkerUpdate::StatusAndLogs { status, logs } => {
+                    reduce(&mut self.state, UiAction::ApplyStatus(status));
+                    if let Some((task, lines)) = logs {
+                        reduce(&mut self.state, UiAction::ApplyLogs { task, lines });
+                    }
+                }
+                WorkerUpdate::Logs { task, lines } => {
+                    reduce(&mut self.state, UiAction::ApplyLogs { task, lines });
+                }
+                WorkerUpdate::Feedback(banner) => {
+                    reduce(&mut self.state, UiAction::SetFeedback(banner));
+                }
+            }
         }
+        changed
     }
 }
 
-impl<C: ControlPlaneClient> PlatformApp for DesktopWindowApp<C> {
-    fn resumed(&mut self, _state: &mut PlatformState, window: &NativeWindow) {
-        if self.gpu.is_some() {
+impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
+    fn title(&self) -> &str {
+        "pengj-env"
+    }
+
+    fn subtitle(&self) -> &str {
+        if self.state.offline_fallback {
+            "Offline Read-Only"
+        } else {
+            "Connected"
+        }
+    }
+
+    fn attach_wakeup(&mut self, wake: WakeHandle) {
+        if self.worker.is_some() {
             return;
         }
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+        self.cmd_tx = Some(cmd_tx);
 
-        let instance_extensions = window
-            .display_handle()
-            .map(|handle| {
-                unbound_gpu::surface_extensions::required_instance_extensions(handle.as_raw())
-            })
-            .map(|exts| exts.into_iter().map(str::to_owned).collect())
-            .unwrap_or_else(|_| vec![String::from("VK_KHR_surface")]);
+        let client = Arc::clone(&self.client);
+        let updates_tx = self.updates_tx.clone();
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let refresh_interval = self.refresh_interval;
+        let initial_selected = Arc::new(Mutex::new(self.state.selected_task.clone()));
+        let initial_limit = self.state.log_limit;
 
-        let gpu_config = GpuConfig {
-            instance_extensions,
-            device_extensions: vec![
-                String::from("VK_KHR_swapchain"),
-                String::from("VK_EXT_swapchain_maintenance1"),
-                String::from("VK_KHR_present_wait"),
-            ],
-            ..Default::default()
-        };
+        let handle = thread::spawn(move || {
+            let push_refresh = |sel: Option<String>, limit: usize| {
+                let status = client.fetch_status();
+                let picked = sel
+                    .filter(|s| status.tasks.iter().any(|t| &t.name == s))
+                    .or_else(|| status.tasks.first().map(|t| t.name.clone()));
+                let logs = picked.as_ref().and_then(|name| {
+                    let task = status.tasks.iter().find(|t| &t.name == name)?;
+                    client
+                        .fetch_logs(name, task.scope, limit)
+                        .ok()
+                        .map(|lines| (name.clone(), lines))
+                });
+                let _ = updates_tx.send(WorkerUpdate::StatusAndLogs { status, logs });
+                wake.wake();
+            };
 
-        let gpu = match Gpu::new(gpu_config) {
-            Ok(gpu) => gpu,
-            Err(err) => {
-                let msg = format!(
-                    "failed to initialize Vulkan device: {err}\n{}",
-                    err.diagnostic_report()
-                );
-                eprintln!("{msg}");
-                self.record_init_error(msg);
-                window.request_close();
-                return;
-            }
-        };
+            // 窗口打开后立即异步拉取首份实时状态
+            let start_sel = initial_selected.lock().ok().and_then(|g| g.clone());
+            push_refresh(start_sel, initial_limit);
 
-        let surface = match window.create_vulkan_surface(&gpu) {
-            Ok(surface) => surface,
-            Err(err) => {
-                let msg = format!(
-                    "failed to create Vulkan window surface: {err}\n{}",
-                    err.diagnostic_report()
-                );
-                eprintln!("{msg}");
-                gpu.destroy();
-                self.record_init_error(msg);
-                window.request_close();
-                return;
-            }
-        };
-
-        let size = window.inner_size();
-        let (width, height) = (size.width.max(1), size.height.max(1));
-        self.scale_factor = (window.scale_factor() as f32).max(0.5);
-        self.viewport = Rect::new(
-            0.0,
-            0.0,
-            width as f32 / self.scale_factor,
-            height as f32 / self.scale_factor,
-        );
-        self.scene_dirty = true;
-
-        let present = PresentConfig::from_capabilities(&gpu.enabled_device_extensions, false);
-        let swapchain = match Swapchain::new(&gpu, &surface, width, height, &present) {
-            Ok(swapchain) => swapchain,
-            Err(err) => {
-                let msg = format!(
-                    "failed to create Vulkan swapchain ({width}x{height}): {err}\n{}",
-                    err.diagnostic_report()
-                );
-                eprintln!("{msg}");
-                surface.destroy(&gpu);
-                gpu.destroy();
-                self.record_init_error(msg);
-                window.request_close();
-                return;
-            }
-        };
-
-        let gpu = Arc::new(gpu);
-        let mut renderer = match Renderer::new_shared(Arc::clone(&gpu), width, height) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                let msg = format!(
-                    "failed to create unbound-gpu renderer ({width}x{height}): {err}\n{}",
-                    err.diagnostic_report()
-                );
-                eprintln!("{msg}");
-                swapchain.destroy(&gpu);
-                surface.destroy(&gpu);
-                if let Ok(owned_gpu) = Arc::try_unwrap(gpu) {
-                    owned_gpu.destroy();
+            while !stop_flag.load(Ordering::SeqCst) {
+                match cmd_rx.recv_timeout(refresh_interval) {
+                    Ok(WorkerCommand::FetchLogs { task, scope, limit }) => {
+                        if let Ok(lines) = client.fetch_logs(&task, scope, limit) {
+                            let _ = updates_tx.send(WorkerUpdate::Logs { task, lines });
+                            wake.wake();
+                        }
+                    }
+                    Ok(WorkerCommand::RestartTask {
+                        name,
+                        scope,
+                        log_limit,
+                    }) => {
+                        let banner = match client.restart_task(&name, scope) {
+                            Ok(msg) => FeedbackBanner::Info(msg),
+                            Err(err) => FeedbackBanner::Error(err),
+                        };
+                        let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
+                        push_refresh(Some(name), log_limit);
+                    }
+                    Ok(WorkerCommand::StopTask {
+                        name,
+                        scope,
+                        log_limit,
+                    }) => {
+                        let banner = match client.stop_task(&name, scope) {
+                            Ok(msg) => FeedbackBanner::Info(msg),
+                            Err(err) => FeedbackBanner::Error(err),
+                        };
+                        let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
+                        push_refresh(Some(name), log_limit);
+                    }
+                    Ok(WorkerCommand::Reload {
+                        agent_online,
+                        service_online,
+                        selected_task,
+                        log_limit,
+                    }) => {
+                        let mut messages = Vec::new();
+                        let mut failed = None;
+                        if agent_online {
+                            match client.reload(RuntimeScope::User) {
+                                Ok(msg) => messages.push(msg),
+                                Err(err) => failed = Some(err),
+                            }
+                        }
+                        if failed.is_none() && service_online {
+                            match client.reload(RuntimeScope::System) {
+                                Ok(msg) => messages.push(msg),
+                                Err(err) => failed = Some(err),
+                            }
+                        }
+                        if let Some(err) = failed {
+                            let _ =
+                                updates_tx.send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            wake.wake();
+                        } else {
+                            if !messages.is_empty() {
+                                let _ = updates_tx.send(WorkerUpdate::Feedback(
+                                    FeedbackBanner::Info(messages.join("; ")),
+                                ));
+                            }
+                            push_refresh(selected_task, log_limit);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        push_refresh(None, initial_limit);
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                self.record_init_error(msg);
-                window.request_close();
-                return;
             }
-        };
-
-        let lut = build_theme_lut(self.state.theme);
-        if let Err(err) = renderer.write_theme_lut(&lut) {
-            eprintln!("warning: failed to upload initial theme LUT: {err}");
-        }
-        self.theme_dirty = false;
-
-        self.gpu = Some(WindowGpuState {
-            renderer: Some(renderer),
-            swapchain: Some(swapchain),
-            surface: Some(surface),
-            present,
         });
-        window.request_redraw();
+
+        self.worker = Some(handle);
     }
 
-    fn event(
-        &mut self,
-        _state: &mut PlatformState,
-        window: &NativeWindow,
-        event: PlatformEvent,
-    ) -> Flow {
-        match event {
-            PlatformEvent::CloseRequested => Flow::Exit,
-            PlatformEvent::Resized(extent) | PlatformEvent::RecreateSwapchain(extent) => {
-                if extent.width > 0 && extent.height > 0 {
-                    self.viewport = Rect::new(
-                        0.0,
-                        0.0,
-                        extent.width as f32 / self.scale_factor,
-                        extent.height as f32 / self.scale_factor,
-                    );
-                    self.swapchain_dirty = true;
-                    self.scene_dirty = true;
-                    window.request_redraw();
-                }
-                Flow::Continue
-            }
-            PlatformEvent::ScaleFactorChanged(factor) => {
-                self.scale_factor = (factor as f32).max(0.5);
-                let size = window.inner_size();
-                if size.width > 0 && size.height > 0 {
-                    self.viewport = Rect::new(
-                        0.0,
-                        0.0,
-                        size.width as f32 / self.scale_factor,
-                        size.height as f32 / self.scale_factor,
-                    );
-                    self.scene_dirty = true;
-                    window.request_redraw();
-                }
-                Flow::Continue
-            }
-            PlatformEvent::CursorMoved { x, y } => {
-                self.cursor_pos = (x as f32, y as f32);
-                Flow::Continue
-            }
-            PlatformEvent::MouseInput {
-                state: ButtonState::Pressed,
-                button: MouseButton::Left,
-            } => {
-                self.rebuild_scene_if_needed();
-                if let Some(action) = hit_test(
-                    &self.scene.hit_targets,
-                    self.cursor_pos.0,
-                    self.cursor_pos.1,
-                ) {
-                    self.handle_hit_action(action);
-                    window.request_redraw();
-                }
-                Flow::Continue
-            }
-            _ => Flow::Continue,
+    fn poll_updates(&mut self, ctx: &mut AppContext) {
+        if self.drain_worker_updates() {
+            ctx.invalidate();
         }
     }
 
-    fn frame(&mut self, state: &mut PlatformState, window: &NativeWindow) -> Flow {
-        if self.init_error().is_some() {
-            return Flow::Exit;
+    fn draw(&mut self, ctx: &AppContext, canvas: &mut UiCanvas<'_>) {
+        self.hit_targets = draw_content(&self.state, ctx.content_rect(), canvas);
+    }
+
+    fn on_click(&mut self, ctx: &mut AppContext, x: f32, y: f32) {
+        if let Some(action) = hit_test(&self.hit_targets, x, y) {
+            self.handle_hit_action(action, Some(ctx));
         }
-
-        if self.last_refresh.elapsed() >= self.refresh_interval {
-            self.refresh_from_client();
-        }
-        self.rebuild_scene_if_needed();
-
-        let Some(gpu_state) = self.gpu.as_mut() else {
-            return Flow::Continue;
-        };
-        let (Some(renderer), Some(swapchain), Some(surface)) = (
-            gpu_state.renderer.as_mut(),
-            gpu_state.swapchain.as_mut(),
-            gpu_state.surface.as_ref(),
-        ) else {
-            return Flow::Continue;
-        };
-
-        if self.swapchain_dirty {
-            let size = window.inner_size();
-            if size.width == 0 || size.height == 0 {
-                return Flow::Continue;
-            }
-            if let Err(err) = swapchain.recreate(
-                &renderer.gpu,
-                surface,
-                size.width,
-                size.height,
-                &gpu_state.present,
-            ) {
-                eprintln!("warning: failed to recreate swapchain: {err}");
-                return Flow::Continue;
-            }
-            self.swapchain_dirty = false;
-        }
-
-        if self.theme_dirty {
-            let lut = build_theme_lut(self.state.theme);
-            if let Err(err) = renderer.write_theme_lut(&lut) {
-                eprintln!("warning: failed to update theme LUT: {err}");
-            }
-            self.theme_dirty = false;
-        }
-
-        let (width, height) = swapchain.extent();
-        if width == 0 || height == 0 {
-            return Flow::Continue;
-        }
-
-        if let Err(err) = renderer.wait_for_previous_frame() {
-            eprintln!("warning: waiting for previous frame failed: {err}");
-            return Flow::Continue;
-        }
-
-        let image = match swapchain.acquire_outcome(ACQUIRE_TIMEOUT_NS) {
-            Ok(AcquireOutcome::Ready { image, suboptimal }) => {
-                if suboptimal {
-                    self.swapchain_dirty = true;
-                }
-                image
-            }
-            Ok(AcquireOutcome::OutOfDate) => {
-                self.swapchain_dirty = true;
-                state.resize.mark_out_of_date(Extent::new(width, height));
-                return Flow::Continue;
-            }
-            Err(err) => {
-                eprintln!("warning: swapchain acquire failed: {err}");
-                return Flow::Continue;
-            }
-        };
-
-        let upload = SceneUpload {
-            primitives: &self.scene.primitives,
-            transforms: &self.scene.transforms,
-            clips: &self.scene.clips,
-            payloads: &self.scene.payloads,
-            generation: self.scene_generation,
-            camera: Camera::ui((width as f32, height as f32), self.scale_factor),
-            key_prefix: (PassLayer::Ui as u64) << 56,
-            dirty_ranges: &[],
-            aux_changed: true,
-            backdrops: &[],
-            canvas_camera: None,
-            canvas_primitive_count: 0,
-        };
-
-        if let Err(err) = renderer.render_into_swapchain(&upload, &image, width, height) {
-            eprintln!("warning: render_into_swapchain failed: {err}");
-            return Flow::Continue;
-        }
-
-        match swapchain.present_outcome(&renderer.gpu, image.index, image.render_finished) {
-            Ok(PresentOutcome::Optimal) => {}
-            Ok(PresentOutcome::Recreate) => {
-                self.swapchain_dirty = true;
-                state.resize.mark_out_of_date(Extent::new(width, height));
-            }
-            Err(err) => {
-                eprintln!("warning: swapchain present failed: {err}");
-            }
-        }
-        state.pacer.on_present(Instant::now());
-        Flow::Continue
     }
 }
 
-/// 启动原生跨平台窗口并阻塞运行事件循环直至窗口关闭。
-pub fn run_windowed<C: ControlPlaneClient>(
+/// 启动原生跨平台窗口（默认自绘无边框标题栏、清晰文本与零卡顿异步刷新）。
+pub fn run_windowed<C: ControlPlaneClient + 'static>(
     client: C,
     initial_state: UiState,
     config: WindowHostConfig,
 ) -> Result<(), String> {
-    let win_cfg = WindowConfig {
+    let initial_theme = match initial_state.theme {
+        ThemeMode::Dark => ThemeKind::Dark,
+        ThemeMode::Light => ThemeKind::Light,
+    };
+    let app_cfg = AppConfig {
         title: config.title,
         width: config.width,
         height: config.height,
-        resizable: true,
-        decorations: true,
         min_width: 640,
         min_height: 420,
-        visible: true,
-        ..Default::default()
+        initial_theme,
+        custom_title_bar: true,
     };
-
-    let window = PlatformWindow::new(&win_cfg)
-        .map_err(|err| format!("failed to open native desktop window: {err}"))?;
-    let app = DesktopWindowApp::new(client, initial_state, config.refresh_interval);
-    let init_error_slot = Arc::clone(&app.init_error);
-    window
-        .run(app)
-        .map_err(|err| format!("desktop window event loop error: {err}"))?;
-    if let Ok(mut guard) = init_error_slot.lock()
-        && let Some(err) = guard.take()
-    {
-        return Err(err);
-    }
-    Ok(())
+    let app = PengjEnvDesktopApp::new(client, initial_state, config.refresh_interval);
+    run_app(app_cfg, app)
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
-    use crate::client::{AggregatedStatus, ConfigOverview, TaskViewItem};
-    use crate::state::ThemeMode;
+    use crate::client::{ConfigOverview, TaskViewItem};
     use pengj_env_core::supervisor::TaskState;
     use pengj_env_core::{PrivilegeLevel, TaskKind};
 
@@ -660,42 +463,35 @@ mod tests {
     }
 
     #[test]
-    fn hit_actions_update_state_and_dispatch_control_plane_commands() {
+    fn async_worker_refreshes_and_dispatches_control_actions_without_blocking() {
         let client = MockClient::new();
         let mut initial = UiState::default();
         reduce(&mut initial, UiAction::ApplyStatus(client.fetch_status()));
 
-        let mut app = DesktopWindowApp::new(client, initial, Duration::from_secs(1));
+        let mut app = PengjEnvDesktopApp::new(client, initial, Duration::from_millis(50));
+        let wake = WakeHandle::new();
+        app.attach_wakeup(wake);
 
-        app.handle_hit_action(HitAction::Navigate(NavPage::Logs));
+        app.handle_hit_action(HitAction::Navigate(NavPage::Logs), None);
         assert_eq!(app.state().page, NavPage::Logs);
-        assert_eq!(app.state().logs.len(), 1);
 
-        app.handle_hit_action(HitAction::ToggleTheme);
+        app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemeMode::Light);
-        assert!(app.theme_dirty);
 
-        app.handle_hit_action(HitAction::RestartTask {
-            name: String::from("example-daemon"),
-            scope: RuntimeScope::User,
-        });
-        assert_eq!(
-            app.state().feedback,
-            Some(FeedbackBanner::Info(String::from(
-                "restarted example-daemon"
-            )))
+        app.handle_hit_action(
+            HitAction::RestartTask {
+                name: String::from("example-daemon"),
+                scope: RuntimeScope::User,
+            },
+            None,
         );
+        app.handle_hit_action(HitAction::ReloadAll, None);
 
-        app.handle_hit_action(HitAction::StopTask {
-            name: String::from("example-daemon"),
-            scope: RuntimeScope::User,
-        });
-        assert_eq!(
-            app.state().feedback,
-            Some(FeedbackBanner::Info(String::from("stopped example-daemon")))
-        );
-
-        app.handle_hit_action(HitAction::ReloadAll);
+        // 等待后台线程处理完指令并排空状态更新
+        thread::sleep(Duration::from_millis(80));
+        let updated = app.drain_worker_updates();
+        assert!(updated);
+        assert_eq!(app.state().logs, vec!["[100][stdout] example-daemon ready"]);
         assert!(
             app.client
                 .calls
