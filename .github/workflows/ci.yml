@@ -198,10 +198,13 @@ jobs:
           shared-key: pengj-env-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - name: Windows 平台全量编译检查
+      - name: Windows 平台全量编译检查与测试
         env:
           RUSTC_WRAPPER: sccache
-        run: cargo check --workspace --all-targets --all-features
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cargo check --workspace --all-targets --all-features
+          cargo test --workspace --no-fail-fast
       - name: 输出 sccache 命中统计
         if: always()
         run: sccache --show-stats

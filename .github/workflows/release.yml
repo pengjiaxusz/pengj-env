@@ -81,6 +81,7 @@ jobs:
           sudo apt-get install -y lld musl-tools
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: pengj-env-release-${{ matrix.id }}
           cache-on-failure: true
       - name: 构建发布版二进制
         run: cargo build --release -p pengj-env-cli --target ${{ matrix.rust_target }}
