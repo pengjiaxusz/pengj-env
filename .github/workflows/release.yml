@@ -1,0 +1,174 @@
+name: release-please
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - '.agents/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
+
+  build-release:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-x64
+            runner: windows-latest
+            os: windows
+            arch: x86_64
+            rust_target: x86_64-pc-windows-msvc
+          - id: windows-arm64
+            runner: windows-11-arm
+            os: windows
+            arch: arm64
+            rust_target: aarch64-pc-windows-msvc
+          - id: linux-x64
+            runner: ubuntu-latest
+            os: linux
+            arch: x86_64
+            rust_target: x86_64-unknown-linux-musl
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+            rust_target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 添加目标平台 Rust 工具链
+        run: rustup target add ${{ matrix.rust_target }}
+      - name: 安装 Linux 链接与 musl 构建工具
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: 构建发布版二进制
+        run: cargo build --release -p pengj-env-cli --target ${{ matrix.rust_target }}
+      - name: 打包产物（Windows）
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $VER = ("${{ needs.release-please.outputs.tag_name }}" -replace '^v', '').Trim()
+          $R = "$env:GITHUB_WORKSPACE\target\${{ matrix.rust_target }}\release"
+          $STAGE = "$env:GITHUB_WORKSPACE\stage-${{ matrix.id }}"
+          Remove-Item $STAGE -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$STAGE\pengj-env" | Out-Null
+          Copy-Item "$R\pengj-env.exe" "$STAGE\pengj-env\pengj-env.exe"
+          Compress-Archive -Path "$STAGE\pengj-env" -DestinationPath "$env:GITHUB_WORKSPACE\pengj-env-${{ matrix.os }}-${{ matrix.arch }}.zip" -Force
+          Compress-Archive -Path "$STAGE\pengj-env" -DestinationPath "$env:GITHUB_WORKSPACE\pengj-env_${VER}_${{ matrix.os }}-${{ matrix.arch }}_portable.zip" -Force
+          Remove-Item $STAGE -Recurse -Force -ErrorAction SilentlyContinue
+      - name: 打包产物（Linux）
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -e
+          VER=$(echo "${{ needs.release-please.outputs.tag_name }}" | sed 's/^v//')
+          R="$GITHUB_WORKSPACE/target/${{ matrix.rust_target }}/release"
+          STAGE="$GITHUB_WORKSPACE/stage-${{ matrix.id }}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/pengj-env"
+          cp "$R/pengj-env" "$STAGE/pengj-env/pengj-env"
+          tar -czf "$GITHUB_WORKSPACE/pengj-env-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" -C "$STAGE" pengj-env
+          tar -czf "$GITHUB_WORKSPACE/pengj-env_${VER}_${{ matrix.os }}-${{ matrix.arch }}_portable.tar.gz" -C "$STAGE" pengj-env
+          rm -rf "$STAGE"
+      - name: 上传构建产物到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.release-please.outputs.tag_name }}
+          files: |
+            pengj-env_*_${{ matrix.os }}-${{ matrix.arch }}*
+            pengj-env-${{ matrix.os }}-${{ matrix.arch }}.*
+      - name: 标记预发布徽章
+        shell: bash
+        run: |
+          TAG="${{ needs.release-please.outputs.tag_name }}"
+          if echo "$TAG" | grep -q '-'; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease || echo "::warning::标记 prerelease 失败"
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sync-lockfile:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 同步工作区版本到 Cargo.lock
+        run: cargo update --workspace
+      - name: 提交并推送 Cargo.lock 同步
+        run: |
+          git add Cargo.lock
+          if git diff --cached --quiet; then
+            echo "Cargo.lock 无变化，跳过提交"
+          else
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "chore: 同步 Cargo.lock 自版本"
+            git push origin HEAD:main
+          fi
+
+  auto-merge:
+    needs: release-please
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+    steps:
+      - name: 查找并自动合并 Release PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          PRS=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json number,headRefName --jq '.[] | select(.headRefName == "release-please--branches--main") | .number' 2>/dev/null)
+          if [ -z "$PRS" ]; then
+            echo "没有待合并的 Release PR，跳过"
+            exit 0
+          fi
+          for N in $PRS; do
+            echo "自动合并 Release PR #$N ..."
+            gh pr merge "$N" --repo "$GITHUB_REPOSITORY" --squash --admin || echo "::warning::PR #$N 自动合并失败"
+          done

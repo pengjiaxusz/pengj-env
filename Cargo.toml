@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pengj-env-core",
+    "crates/pengj-env-ui",
+    "crates/pengj-env-cli",
+]
+exclude = [
+    "submodules/unbound-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pengjiaxusz/pengj-env"
+
+[workspace.dependencies]
+pengj-env-core = { path = "crates/pengj-env-core" }
+pengj-env-ui = { path = "crates/pengj-env-ui" }
+
+# 测试构建瘦身：工作区 crate 采用 opt-level = 0 压低编译耗时与 CI 内存峰值（本机保留行号表维持完整 panic 堆栈）；第三方依赖保持最高优化且关闭调试信息。
+[profile.test]
+debug = "line-tables-only"
+opt-level = 0
+
+[profile.test.package."*"]
+opt-level = 3
+debug = 0

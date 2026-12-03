@@ -1,0 +1,15 @@
+[package]
+name = "pengj-env-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified CLI, service, agent, and UI entry point for pengj-env"
+
+[[bin]]
+name = "pengj-env"
+path = "src/main.rs"
+
+[dependencies]
+pengj-env-core.workspace = true
+pengj-env-ui.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "pengj-env-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core cross-platform abstractions and runtime model for pengj-env"
+
+[dependencies]

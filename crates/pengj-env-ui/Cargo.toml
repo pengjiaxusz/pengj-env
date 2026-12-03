@@ -1,0 +1,10 @@
+[package]
+name = "pengj-env-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Desktop UI shell for pengj-env (backed by submodules/unbound-ui)"
+
+[dependencies]
+pengj-env-core.workspace = true

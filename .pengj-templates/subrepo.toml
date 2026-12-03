@@ -1,0 +1,41 @@
+# PENGJ_TEMPLATE_START
+# .pengj-templates/subrepo.toml —— 子仓库登记表
+#
+# 【本块由模板托管】update 只替换 START/END 之间的说明，下面的条目归项目所有，
+# 永不被覆盖。若你把本块整段删掉，update 会重新置顶插入一份并提示你复核残留的旧说明。
+#
+# 这份文件是项目外部子仓库的唯一事实源。子仓库同步技能与 `subrepo check` 命令读的都是它，
+# 因此「技能建议升级哪些子仓库」与「自检检查哪些子仓库」永远对得上。
+#
+# 每个子仓库用一张 [[subrepo]] 表登记：
+#
+#   [[subrepo]]
+#   name = "example-subrepo"           # 名称（必填）；mode = "fetch" 时它也是宿主构建
+#                                      #   系统里的依赖名
+#   path = "submodules/example-subrepo" # 相对项目根的路径（必填）
+#   mode = "submodule"                  # 依赖模式（必填），三选一：
+#                                      #   submodule —— 以 git 子模块接入
+#                                      #   fetch    —— 由宿主构建系统按版本拉取
+#                                      #   local    —— 本机上的同级目录
+#   upstream = "origin/main"            # 上游跟踪分支（submodule 模式必填）
+#   local_dir = "../example-subrepo"    # 本地同级目录（local 模式必填）
+#   has_workspace = false               # 该子仓库是否自带工作区定义，默认 false
+#
+# 依赖模式是封闭枚举：写出上面三个以外的值就是硬错误，绝不静默接受笔误。
+# 必填字段缺失同理——登记表宁可解析失败，也不肯「检查得比它声称的少」。
+#
+# 各模式的额外要求：
+#   submodule —— upstream 必填（指针漂移检查拿它作比对基准）。
+#   fetch    —— 可选；版本锁定写在宿主构建系统里。
+#   local    —— local_dir 必填（存在性检查看的就是它）。
+#
+# 本块以下的内容都归你：增删条目、修改条目都随意。模板更新会逐字保留你的条目，
+# 只刷新上面的说明。
+# PENGJ_TEMPLATE_END
+
+[[subrepo]]
+name = "unbound-ui"
+path = "submodules/unbound-ui"
+mode = "submodule"
+upstream = "origin/main"
+has_workspace = true
