@@ -8,6 +8,7 @@
 //!   避免叠加双层卡片边框或重复绘制标题；
 //! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
+use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::{PrivilegeLevel, RuntimeScope};
 use unbound_ui::{
@@ -29,6 +30,10 @@ pub const NAV_ID_CONFIG: u64 = 3;
 pub const NAV_ID_BOOTSTRAP: u64 = 4;
 /// 导航项 ID：System & Updates。
 pub const NAV_ID_SYSTEM: u64 = 5;
+/// 导航项 ID：Environment Variables。
+pub const NAV_ID_ENV: u64 = 6;
+/// 导航项 ID：App Shims。
+pub const NAV_ID_SHIMS: u64 = 7;
 /// 页脚导航项 ID：主题切换。
 pub const NAV_ID_THEME: u64 = 100;
 
@@ -69,6 +74,10 @@ pub enum HitAction {
     PreviewBootstrap { install: bool },
     CheckUpdate,
     DryRunSelfUpdate,
+    SetEnvScope(EnvScope),
+    PreviewEnv,
+    ScanShims,
+    PreviewShims,
 }
 
 /// 逻辑像素空间下的单个可点击热区。
@@ -105,6 +114,8 @@ pub const fn nav_page_to_id(page: NavPage) -> u64 {
     match page {
         NavPage::Tasks => NAV_ID_TASKS,
         NavPage::Logs => NAV_ID_LOGS,
+        NavPage::Env => NAV_ID_ENV,
+        NavPage::Shims => NAV_ID_SHIMS,
         NavPage::Config => NAV_ID_CONFIG,
         NavPage::Bootstrap => NAV_ID_BOOTSTRAP,
         NavPage::System => NAV_ID_SYSTEM,
@@ -117,6 +128,8 @@ pub const fn id_to_nav_page(id: u64) -> Option<NavPage> {
     match id {
         NAV_ID_TASKS => Some(NavPage::Tasks),
         NAV_ID_LOGS => Some(NavPage::Logs),
+        NAV_ID_ENV => Some(NavPage::Env),
+        NAV_ID_SHIMS => Some(NavPage::Shims),
         NAV_ID_CONFIG => Some(NavPage::Config),
         NAV_ID_BOOTSTRAP => Some(NavPage::Bootstrap),
         NAV_ID_SYSTEM => Some(NavPage::System),
@@ -144,6 +157,8 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
     match page {
         NavPage::Tasks => "Tasks Overview",
         NavPage::Logs => "Task Logs",
+        NavPage::Env => "Environment Variables",
+        NavPage::Shims => "App Shims",
         NavPage::Config => "Config & Plan",
         NavPage::Bootstrap => "OS Bootstrap",
         NavPage::System => "System & Updates",
@@ -159,6 +174,12 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
         ),
         NavigationViewMenuItem::Item(
             NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_icon(ShellIcon::DetailsView),
+        ),
+        NavigationViewMenuItem::Item(
+            NavigationViewItem::new(NAV_ID_ENV, "Env Sync").with_icon(ShellIcon::Grid),
+        ),
+        NavigationViewMenuItem::Item(
+            NavigationViewItem::new(NAV_ID_SHIMS, "App Shims").with_icon(ShellIcon::Play),
         ),
         NavigationViewMenuItem::Item(
             NavigationViewItem::new(NAV_ID_CONFIG, "Config & Plan").with_icon(ShellIcon::Documents),
@@ -471,6 +492,98 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     active: true,
                     danger: false,
                     action: HitAction::RefreshLogs,
+                });
+            }
+        }
+        NavPage::Env => {
+            push_left(
+                &mut buttons,
+                &mut x,
+                "All",
+                46.0,
+                state.env_scope == EnvScope::All,
+                false,
+                HitAction::SetEnvScope(EnvScope::All),
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
+                "User",
+                54.0,
+                state.env_scope == EnvScope::User,
+                false,
+                HitAction::SetEnvScope(EnvScope::User),
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
+                "System",
+                68.0,
+                state.env_scope == EnvScope::System,
+                false,
+                HitAction::SetEnvScope(EnvScope::System),
+            );
+            x += 8.0;
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Preview Plan",
+                108.0,
+                false,
+                false,
+                HitAction::PreviewEnv,
+            );
+            let sync_action = ConfirmAction::SyncEnv {
+                scope: state.env_scope,
+            };
+            let confirm = state.pending_confirm == Some(sync_action);
+            let w = if confirm { 132.0 } else { 96.0 };
+            if right_edge - w >= x + 8.0 {
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
+                    label: if confirm {
+                        String::from("Confirm Env Sync")
+                    } else {
+                        String::from("Sync Env")
+                    },
+                    active: true,
+                    danger: confirm,
+                    action: HitAction::RequestConfirm(sync_action),
+                });
+            }
+        }
+        NavPage::Shims => {
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Scan Apps",
+                96.0,
+                false,
+                false,
+                HitAction::ScanShims,
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Preview Sync",
+                108.0,
+                false,
+                false,
+                HitAction::PreviewShims,
+            );
+            let confirm = state.pending_confirm == Some(ConfirmAction::SyncShims);
+            let w = if confirm { 132.0 } else { 104.0 };
+            if right_edge - w >= x + 8.0 {
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
+                    label: if confirm {
+                        String::from("Confirm Shims")
+                    } else {
+                        String::from("Sync Shims")
+                    },
+                    active: true,
+                    danger: confirm,
+                    action: HitAction::RequestConfirm(ConfirmAction::SyncShims),
                 });
             }
         }
@@ -817,6 +930,8 @@ pub fn draw_with_navigation(
     match state.page {
         NavPage::Tasks => draw_tasks_page(state, list_rect, canvas),
         NavPage::Logs => draw_logs_page(state, list_rect, canvas),
+        NavPage::Env => draw_env_page(state, list_rect, canvas),
+        NavPage::Shims => draw_shims_page(state, list_rect, canvas),
         NavPage::Config => draw_config_page(state, list_rect, canvas),
         NavPage::Bootstrap => draw_bootstrap_page(state, list_rect, canvas),
         NavPage::System => draw_system_page(state, list_rect, canvas),
@@ -1237,6 +1352,67 @@ fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
         rows.push((format!("Update Result: {preview}"), false));
     }
 
+    draw_info_rows(&rows, body_rect, canvas);
+}
+
+fn draw_env_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+    let mut rows: Vec<(String, bool)> = Vec::new();
+    match &state.env_preview {
+        Some(preview) => {
+            rows.push((preview.summary.clone(), false));
+            if preview.lines.is_empty() {
+                rows.push((
+                    String::from("Environment variables and PATH are already in sync."),
+                    false,
+                ));
+            } else {
+                for line in &preview.lines {
+                    rows.push((line.clone(), false));
+                }
+            }
+            for warn in &preview.warnings {
+                rows.push((format!("warning: {warn}"), true));
+            }
+        }
+        None => {
+            rows.push((
+                format!(
+                    "Scope: {:?} — click Preview Plan to inspect [env] changes or Sync Env to apply.",
+                    state.env_scope
+                ),
+                false,
+            ));
+        }
+    }
+    draw_info_rows(&rows, body_rect, canvas);
+}
+
+fn draw_shims_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+    let mut rows: Vec<(String, bool)> = Vec::new();
+    match &state.shims_preview {
+        Some(preview) => {
+            rows.push((preview.summary.clone(), false));
+            if preview.lines.is_empty() {
+                rows.push((
+                    String::from("No portable apps discovered. Declare `[shims] roots = [...]` in config.toml."),
+                    false,
+                ));
+            } else {
+                for line in &preview.lines {
+                    rows.push((line.clone(), false));
+                }
+            }
+            for warn in &preview.warnings {
+                rows.push((format!("warning: {warn}"), true));
+            }
+        }
+        None => {
+            rows.push((
+                String::from("Click Scan Apps for PE-aware discovery scores or Preview Sync for incremental diff."),
+                false,
+            ));
+        }
+    }
     draw_info_rows(&rows, body_rect, canvas);
 }
 

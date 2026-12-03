@@ -92,11 +92,13 @@ fn parse_args(args: &[&str]) -> Result<GuiArgs, String> {
             }
             "--page" => {
                 let val = args.get(i + 1).ok_or_else(|| {
-                    String::from("--page requires tasks|logs|config|bootstrap|system")
+                    String::from("--page requires tasks|logs|env|shims|config|bootstrap|system")
                 })?;
                 parsed.page = match *val {
                     "tasks" => NavPage::Tasks,
                     "logs" => NavPage::Logs,
+                    "env" => NavPage::Env,
+                    "shims" => NavPage::Shims,
                     "config" => NavPage::Config,
                     "bootstrap" => NavPage::Bootstrap,
                     "system" => NavPage::System,
@@ -132,7 +134,7 @@ fn usage() -> &'static str {
        --state-dir <dir>        Override state/log directory\n\
        --agent-ipc <endpoint>   Override Agent IPC endpoint\n\
        --service-ipc <endpoint> Override Service IPC endpoint\n\
-       --page <tasks|logs|config|bootstrap|system> Initial navigation page\n\
+       --page <tasks|logs|env|shims|config|bootstrap|system> Initial navigation page\n\
        --theme <dark|light>     Initial color theme\n\
        --headless-check         Run unbound-headless layout verification and print JSON report\n\
        -V, --version            Print version\n\
@@ -192,6 +194,8 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
         for page in [
             NavPage::Tasks,
             NavPage::Logs,
+            NavPage::Env,
+            NavPage::Shims,
             NavPage::Config,
             NavPage::Bootstrap,
             NavPage::System,
@@ -308,6 +312,6 @@ kind = "daemon"
         assert_eq!(val["all_clean"], true);
         assert_eq!(val["offline_fallback"], true);
         assert_eq!(val["task_count"], 1);
-        assert_eq!(val["pages"].as_array().expect("pages array").len(), 5);
+        assert_eq!(val["pages"].as_array().expect("pages array").len(), 7);
     }
 }

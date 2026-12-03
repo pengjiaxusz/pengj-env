@@ -10,14 +10,15 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pengj_env_core::RuntimeScope;
+use pengj_env_core::env_sync::EnvScope;
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, NavigationShell, NavigationViewEvent, StartupHandle, ThemeKind,
     UiCanvas, UnboundApp, Vec2, WakeHandle, run_app,
 };
 
 use crate::client::{
-    AggregatedStatus, BootstrapPreviewView, ControlPlaneClient, ScopeConnectionState,
-    UpdateCheckView,
+    AggregatedStatus, BootstrapPreviewView, ControlPlaneClient, EnvSyncPreviewView,
+    ScopeConnectionState, ShimsPreviewView, UpdateCheckView,
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
@@ -60,6 +61,8 @@ enum WorkerUpdate {
     BootstrapPreview(BootstrapPreviewView),
     UpdateStatus(UpdateCheckView),
     UpdatePreview(String),
+    EnvPreview(EnvSyncPreviewView),
+    ShimsPreview(ShimsPreviewView),
     Feedback(FeedbackBanner),
 }
 
@@ -105,6 +108,16 @@ enum WorkerCommand {
     },
     CheckUpdate,
     SelfUpdate {
+        dry_run: bool,
+    },
+    PreviewEnv {
+        scope: EnvScope,
+    },
+    ApplyEnv {
+        scope: EnvScope,
+    },
+    ScanShims,
+    SyncShims {
         dry_run: bool,
     },
 }
@@ -217,6 +230,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             ConfirmAction::SelfUpdate => {
                 self.dispatch_worker_command(WorkerCommand::SelfUpdate { dry_run: false });
             }
+            ConfirmAction::SyncEnv { scope } => {
+                self.dispatch_worker_command(WorkerCommand::ApplyEnv { scope });
+            }
+            ConfirmAction::SyncShims => {
+                self.dispatch_worker_command(WorkerCommand::SyncShims { dry_run: false });
+            }
         }
     }
 
@@ -226,8 +245,15 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             HitAction::Navigate(page) => {
                 reduce(&mut self.state, UiAction::Navigate(page));
                 sync_navigation_shell(&mut self.nav_shell, &self.state);
-                if page == NavPage::Logs {
-                    self.fetch_selected_task_logs();
+                match page {
+                    NavPage::Logs => self.fetch_selected_task_logs(),
+                    NavPage::Env => self.dispatch_worker_command(WorkerCommand::PreviewEnv {
+                        scope: self.state.env_scope,
+                    }),
+                    NavPage::Shims => {
+                        self.dispatch_worker_command(WorkerCommand::SyncShims { dry_run: true });
+                    }
+                    _ => {}
                 }
                 if let Some(c) = ctx {
                     c.request_animation_frame();
@@ -368,6 +394,27 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::SelfUpdate { dry_run: true });
             }
+            HitAction::SetEnvScope(scope) => {
+                reduce(&mut self.state, UiAction::SetEnvScope(scope));
+                self.dispatch_worker_command(WorkerCommand::PreviewEnv { scope });
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::PreviewEnv => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::PreviewEnv {
+                    scope: self.state.env_scope,
+                });
+            }
+            HitAction::ScanShims => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::ScanShims);
+            }
+            HitAction::PreviewShims => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::SyncShims { dry_run: true });
+            }
         }
     }
 
@@ -396,6 +443,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
                 WorkerUpdate::UpdatePreview(preview) => {
                     reduce(&mut self.state, UiAction::SetUpdatePreview(preview));
+                }
+                WorkerUpdate::EnvPreview(preview) => {
+                    reduce(&mut self.state, UiAction::SetEnvPreview(preview));
+                }
+                WorkerUpdate::ShimsPreview(preview) => {
+                    reduce(&mut self.state, UiAction::SetShimsPreview(preview));
                 }
                 WorkerUpdate::Feedback(banner) => {
                     reduce(&mut self.state, UiAction::SetFeedback(banner));
@@ -629,6 +682,66 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         match client.self_update(dry_run, false, false) {
                             Ok(msg) => {
                                 let _ = updates_tx.send(WorkerUpdate::UpdatePreview(msg.clone()));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::PreviewEnv { scope }) => {
+                        match client.preview_env_sync(scope) {
+                            Ok(preview) => {
+                                let msg = preview.summary.clone();
+                                let _ = updates_tx.send(WorkerUpdate::EnvPreview(preview));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::ApplyEnv { scope }) => {
+                        match client.apply_env_sync(scope) {
+                            Ok(preview) => {
+                                let msg = preview.summary.clone();
+                                let _ = updates_tx.send(WorkerUpdate::EnvPreview(preview));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::ScanShims) => {
+                        match client.scan_shims() {
+                            Ok(preview) => {
+                                let msg = preview.summary.clone();
+                                let _ = updates_tx.send(WorkerUpdate::ShimsPreview(preview));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::SyncShims { dry_run }) => {
+                        match client.sync_shims(dry_run) {
+                            Ok(preview) => {
+                                let msg = preview.summary.clone();
+                                let _ = updates_tx.send(WorkerUpdate::ShimsPreview(preview));
                                 let _ = updates_tx
                                     .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
                             }

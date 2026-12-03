@@ -251,6 +251,29 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
     match state.page {
         NavPage::Tasks => build_tasks_page(&mut b, state, list_rect, colors),
         NavPage::Logs => build_logs_page(&mut b, state, list_rect, colors),
+        NavPage::Env => build_info_list_page(
+            &mut b,
+            &[
+                format!("Env Scope: {:?}", state.env_scope),
+                state.env_preview.as_ref().map_or_else(
+                    || String::from("Env Preview: not loaded"),
+                    |p| p.summary.clone(),
+                ),
+            ],
+            list_rect,
+            colors,
+            "EnvRow",
+        ),
+        NavPage::Shims => build_info_list_page(
+            &mut b,
+            &[state.shims_preview.as_ref().map_or_else(
+                || String::from("Shims Preview: not loaded"),
+                |p| p.summary.clone(),
+            )],
+            list_rect,
+            colors,
+            "ShimsRow",
+        ),
         NavPage::Config => build_info_list_page(
             &mut b,
             &[
