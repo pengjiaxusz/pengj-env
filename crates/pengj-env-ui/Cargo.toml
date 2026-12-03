@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Desktop client UI crate backed by submodules/unbound-ui for pengj-env"
 
+[[bin]]
+name = "pengj-env-gui"
+path = "src/bin/pengj-env-gui.rs"
+
 [dependencies]
 pengj-env-core.workspace = true
 serde.workspace = true
