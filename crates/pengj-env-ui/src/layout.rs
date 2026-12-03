@@ -1,22 +1,21 @@
-//! 基于 `unbound-ui` 的三页视图布局树构建与无头几何验证（工单 #12）。
+//! 基于 `unbound-ui` `NavigationShell` 同源几何的三页视图无头布局验证。
 //!
-//! 本模块使用 `unbound-math`、`unbound-theme` 与 `unbound-headless` 构建
-//! Tasks / Logs / Config 三页视图帧，可在无 GPU 与无显示服务器的 CI 环境中
+//! 本模块直接消费 [`crate::scene::build_navigation_shell`] 与
+//! [`crate::scene::compute_content_layout`] 产出的真实几何，在无 GPU 与无显示服务器的 CI 环境中
 //! 毫秒级完成防重叠、防裁剪、交互目标最小尺寸与对比度几何断言。
 
 use unbound_headless::{Frame, FrameBuilder, Harness, NodeKind, Report};
 use unbound_math::{Rect, Vec2};
 use unbound_theme::{Palette, ThemeKind, Token};
 
-use crate::state::{NavPage, ThemeMode, UiState};
+use crate::scene::{
+    OFFLINE_BANNER_TEXT, build_navigation_shell, compute_content_layout, page_header_title,
+};
+use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
 
 /// 桌面窗口默认逻辑视口尺寸。
 pub const DEFAULT_VIEWPORT: Rect = Rect::new(0.0, 0.0, 1120.0, 720.0);
 
-const SIDEBAR_WIDTH: f32 = 220.0;
-const HEADER_HEIGHT: f32 = 52.0;
-const BANNER_HEIGHT: f32 = 38.0;
-const PADDING: f32 = 16.0;
 const ROW_HEIGHT: f32 = 40.0;
 const ROW_GAP: f32 = 8.0;
 
@@ -83,169 +82,144 @@ pub fn resolve_theme_colors(mode: ThemeMode) -> (Palette, ResolvedColors) {
     }
 }
 
-/// 根据当前 `UiState` 与逻辑视口构建标准 `unbound-headless::Frame`。
+/// 根据当前 `UiState` 与真实 `NavigationShell` 几何构建标准 `unbound-headless::Frame`。
 pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
     let (_palette, colors) = resolve_theme_colors(state.theme);
-    let mut b = FrameBuilder::new(viewport);
+    let mut shell = build_navigation_shell(state);
+    let nav_layout = shell.sync_bounds(viewport).clone();
+    let content_layout = compute_content_layout(state, &nav_layout);
 
+    let mut b = FrameBuilder::new(viewport);
     b.open(NodeKind::Container, viewport, "Root");
 
-    // 1. 左侧导航栏（NavigationView 风格）
-    let sidebar_rect = Rect::new(0.0, 0.0, SIDEBAR_WIDTH, viewport.size.y);
-    b.open(NodeKind::Container, sidebar_rect, "Sidebar");
-
-    let nav_items = [
-        (NavPage::Tasks, "Nav Tasks"),
-        (NavPage::Logs, "Nav Logs"),
-        (NavPage::Config, "Nav Config"),
-    ];
-    for (idx, (page, label)) in nav_items.iter().enumerate() {
-        let y = PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
-        let item_rect = Rect::new(PADDING, y, SIDEBAR_WIDTH - PADDING * 2.0, ROW_HEIGHT);
-        let item_label = if state.page == *page {
-            format!("{label} [Active]")
-        } else {
-            (*label).to_string()
+    // 1. 左侧真实 NavigationShell 导航栏与条目几何
+    b.open(NodeKind::Container, nav_layout.pane_rect, "NavigationPane");
+    for (idx, row) in nav_layout.rows.iter().enumerate() {
+        let Some(item_id) = row.item_id() else {
+            continue;
         };
+        let label = format!("NavItem {item_id} #{idx}");
         b.open(
             NodeKind::Interactive {
                 min_size: NodeKind::DEFAULT_MIN_SIZE,
                 occluded: false,
             },
-            item_rect,
-            &item_label,
+            row.rect,
+            &label,
         );
-        let text_rect = inset_rect(item_rect, 10.0, 10.0);
+        let text_rect = inset_rect(row.rect, 12.0, 8.0);
         b.open(
             NodeKind::Text {
                 ink: text_rect,
-                ellipsis: false,
+                ellipsis: true,
             },
             text_rect,
-            &item_label,
+            &label,
         );
         b.set_text_colors(colors.text_primary, colors.sidebar_bg);
         b.close();
         b.close();
     }
+    b.close(); // 关闭 NavigationPane
 
-    // 底部主题切换按钮
-    let theme_btn_rect = Rect::new(
-        PADDING,
-        (viewport.size.y - PADDING - ROW_HEIGHT).max(PADDING + 3.0 * (ROW_HEIGHT + ROW_GAP)),
-        SIDEBAR_WIDTH - PADDING * 2.0,
-        ROW_HEIGHT,
-    );
-    let theme_label = format!("Theme: {}", colors.kind.name());
+    // 2. 右侧主内容卡片区域（与 NavigationShell::content_rect 完全一致）
     b.open(
-        NodeKind::Interactive {
-            min_size: NodeKind::DEFAULT_MIN_SIZE,
-            occluded: false,
-        },
-        theme_btn_rect,
-        &theme_label,
+        NodeKind::Container,
+        nav_layout.content_rect,
+        "NavigationContent",
     );
-    let theme_text = inset_rect(theme_btn_rect, 10.0, 10.0);
-    b.open(
-        NodeKind::Text {
-            ink: theme_text,
-            ellipsis: false,
-        },
-        theme_text,
-        &theme_label,
-    );
-    b.set_text_colors(colors.text_primary, colors.sidebar_bg);
-    b.close();
-    b.close();
-    b.close(); // 关闭 Sidebar
 
-    // 2. 右侧主内容区域
-    let main_x = SIDEBAR_WIDTH;
-    let main_w = (viewport.size.x - SIDEBAR_WIDTH).max(320.0);
-    let main_rect = Rect::new(main_x, 0.0, main_w, viewport.size.y);
-    b.open(NodeKind::Container, main_rect, "MainArea");
+    // 顶部 28px 页头与右侧 Reload 按钮
+    if let Some(header_rect) = content_layout.header_rect {
+        b.open(NodeKind::Container, header_rect, "NavigationHeader");
+        let title_right = content_layout
+            .reload_rect
+            .map_or(header_rect.origin.x + header_rect.size.x - 24.0, |r| {
+                r.origin.x - 16.0
+            });
+        let title_x = header_rect.origin.x + 58.0;
+        let title_rect = Rect::new(
+            title_x,
+            header_rect.origin.y + 6.0,
+            (title_right - title_x).max(80.0),
+            (header_rect.size.y - 12.0).max(20.0),
+        );
+        b.open(
+            NodeKind::Text {
+                ink: title_rect,
+                ellipsis: true,
+            },
+            title_rect,
+            page_header_title(state.page),
+        );
+        b.set_text_colors(colors.text_primary, colors.card_bg);
+        b.close();
 
-    let mut cursor_y = 0.0;
+        if let Some(reload_rect) = content_layout.reload_rect {
+            b.open(
+                NodeKind::Interactive {
+                    min_size: NodeKind::DEFAULT_MIN_SIZE,
+                    occluded: false,
+                },
+                reload_rect,
+                "Button Reload",
+            );
+            let reload_text = inset_rect(reload_rect, 12.0, 8.0);
+            b.open(
+                NodeKind::Text {
+                    ink: reload_text,
+                    ellipsis: false,
+                },
+                reload_text,
+                "Reload",
+            );
+            b.set_text_colors(colors.text_primary, colors.card_bg);
+            b.close();
+            b.close();
+        }
+        b.close(); // 关闭 NavigationHeader
+    }
 
     // 离线只读降级横幅（OfflineFallback）
-    if state.offline_fallback {
-        let banner_rect = Rect::new(main_x, cursor_y, main_w, BANNER_HEIGHT);
+    if let Some(banner_rect) = content_layout.offline_banner_rect {
         b.open(NodeKind::Container, banner_rect, "OfflineBanner");
-        let banner_text = inset_rect(banner_rect, PADDING, 10.0);
+        let banner_text = inset_rect(banner_rect, 16.0, 8.0);
         b.open(
             NodeKind::Text {
                 ink: banner_text,
-                ellipsis: false,
+                ellipsis: true,
             },
             banner_text,
-            "OfflineFallback: read-only mode (agent and service stopped)",
+            OFFLINE_BANNER_TEXT,
         );
         b.set_text_colors(colors.banner_fg, colors.banner_bg);
         b.close();
         b.close();
-        cursor_y += BANNER_HEIGHT;
     }
 
-    // 顶部页头与工具栏
-    let header_rect = Rect::new(main_x, cursor_y, main_w, HEADER_HEIGHT);
-    b.open(NodeKind::Container, header_rect, "Header");
-    let page_title = match state.page {
-        NavPage::Tasks => "Tasks Overview",
-        NavPage::Logs => "Task Logs",
-        NavPage::Config => "Config & Bootstrap",
-    };
-    let title_rect = Rect::new(
-        main_x + PADDING,
-        cursor_y + 14.0,
-        (main_w - 220.0).max(120.0),
-        24.0,
-    );
-    b.open(
-        NodeKind::Text {
-            ink: title_rect,
-            ellipsis: false,
-        },
-        title_rect,
-        page_title,
-    );
-    b.set_text_colors(colors.text_primary, colors.surface_bg);
-    b.close();
-
-    // 在线模式下渲染 Reload 操作按钮
-    if state.controls_enabled() {
-        let reload_rect = Rect::new(
-            main_x + main_w - PADDING - 104.0,
-            cursor_y + 8.0,
-            104.0,
-            36.0,
-        );
-        b.open(
-            NodeKind::Interactive {
-                min_size: NodeKind::DEFAULT_MIN_SIZE,
-                occluded: false,
-            },
-            reload_rect,
-            "Button Reload",
-        );
-        let reload_text = inset_rect(reload_rect, 12.0, 8.0);
+    // 异步操作反馈条
+    if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
+    {
+        let msg = match feedback {
+            FeedbackBanner::Info(m) | FeedbackBanner::Error(m) => m.as_str(),
+        };
+        b.open(NodeKind::Container, fb_rect, "FeedbackBanner");
+        let fb_text = inset_rect(fb_rect, 12.0, 6.0);
         b.open(
             NodeKind::Text {
-                ink: reload_text,
-                ellipsis: false,
+                ink: fb_text,
+                ellipsis: true,
             },
-            reload_text,
-            "Reload",
+            fb_text,
+            msg,
         );
         b.set_text_colors(colors.text_primary, colors.card_bg);
         b.close();
         b.close();
     }
-    b.close(); // 关闭 Header
-    cursor_y += HEADER_HEIGHT;
 
-    // 3. 页面主体（滚动容器）
-    let body_h = (viewport.size.y - cursor_y).max(120.0);
-    let body_rect = Rect::new(main_x, cursor_y, main_w, body_h);
+    // 3. 页面主体（滚动与裁剪容器）
+    let body_rect = content_layout.page_body_rect;
     b.open(NodeKind::Container, body_rect, "PageBody");
     b.set_scrollable(true);
     b.set_clip(body_rect);
@@ -257,7 +231,7 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
     }
 
     b.close(); // 关闭 PageBody
-    b.close(); // 关闭 MainArea
+    b.close(); // 关闭 NavigationContent
     b.close(); // 关闭 Root
     b.build()
 }
@@ -271,30 +245,33 @@ fn build_tasks_page(
     let visible = state.visible_tasks();
     if visible.is_empty() {
         let empty_rect = Rect::new(
-            body_rect.origin.x + PADDING,
-            body_rect.origin.y + PADDING,
-            (body_rect.size.x - PADDING * 2.0).max(120.0),
+            body_rect.origin.x,
+            body_rect.origin.y,
+            body_rect.size.x.max(200.0),
             ROW_HEIGHT,
         );
+        b.open(NodeKind::Container, empty_rect, "EmptyTasksCard");
+        let text_rect = inset_rect(empty_rect, 14.0, 10.0);
         b.open(
             NodeKind::Text {
-                ink: empty_rect,
-                ellipsis: false,
+                ink: text_rect,
+                ellipsis: true,
             },
-            empty_rect,
-            "No managed tasks match current filters",
+            text_rect,
+            "No managed tasks found in current configuration",
         );
-        b.set_text_colors(colors.text_secondary, colors.surface_bg);
+        b.set_text_colors(colors.text_secondary, colors.card_bg);
+        b.close();
         b.close();
         return;
     }
 
     for (idx, task) in visible.iter().enumerate() {
-        let row_y = body_rect.origin.y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+        let row_y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
         let row_rect = Rect::new(
-            body_rect.origin.x + PADDING,
+            body_rect.origin.x,
             row_y,
-            (body_rect.size.x - PADDING * 2.0).max(240.0),
+            body_rect.size.x.max(240.0),
             ROW_HEIGHT,
         );
         if row_rect.origin.y + row_rect.size.y > body_rect.origin.y + body_rect.size.y {
@@ -304,14 +281,14 @@ fn build_tasks_page(
         b.open(NodeKind::Container, row_rect, &row_label);
 
         let action_space = if state.controls_enabled() {
-            196.0
+            204.0
         } else {
-            16.0
+            24.0
         };
         let info_rect = Rect::new(
-            row_rect.origin.x + 12.0,
+            row_rect.origin.x + 34.0,
             row_rect.origin.y + 10.0,
-            (row_rect.size.x - action_space - 24.0).max(100.0),
+            (row_rect.size.x - action_space - 34.0).max(80.0),
             20.0,
         );
         let info_text = format!(
@@ -391,9 +368,9 @@ fn build_tasks_page(
 fn build_logs_page(b: &mut FrameBuilder, state: &UiState, body_rect: Rect, colors: ResolvedColors) {
     let lines = state.filtered_logs();
     let header_rect = Rect::new(
-        body_rect.origin.x + PADDING,
-        body_rect.origin.y + PADDING,
-        (body_rect.size.x - PADDING * 2.0).max(160.0),
+        body_rect.origin.x + 16.0,
+        body_rect.origin.y + 10.0,
+        (body_rect.size.x - 32.0).max(120.0),
         24.0,
     );
     let selected = state.selected_task.as_deref().unwrap_or("<none>");
@@ -405,18 +382,18 @@ fn build_logs_page(b: &mut FrameBuilder, state: &UiState, body_rect: Rect, color
         header_rect,
         &format!("Logs for {selected} ({} lines)", lines.len()),
     );
-    b.set_text_colors(colors.text_primary, colors.surface_bg);
+    b.set_text_colors(colors.text_primary, colors.card_bg);
     b.close();
 
     for (idx, line) in lines.iter().enumerate() {
-        let y = body_rect.origin.y + PADDING + 32.0 + (idx as f32) * 26.0;
-        if y + 20.0 > body_rect.origin.y + body_rect.size.y {
+        let y = body_rect.origin.y + 42.0 + (idx as f32) * 22.0;
+        if y + 20.0 > body_rect.origin.y + body_rect.size.y - 10.0 {
             break;
         }
         let line_rect = Rect::new(
-            body_rect.origin.x + PADDING,
+            body_rect.origin.x + 16.0,
             y,
-            (body_rect.size.x - PADDING * 2.0).max(160.0),
+            (body_rect.size.x - 32.0).max(120.0),
             20.0,
         );
         b.open(
@@ -457,18 +434,18 @@ fn build_config_page(
     ];
 
     for (idx, text) in rows.iter().enumerate() {
-        let y = body_rect.origin.y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+        let y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
         if y + ROW_HEIGHT > body_rect.origin.y + body_rect.size.y {
             break;
         }
         let row_rect = Rect::new(
-            body_rect.origin.x + PADDING,
+            body_rect.origin.x,
             y,
-            (body_rect.size.x - PADDING * 2.0).max(160.0),
+            body_rect.size.x.max(160.0),
             ROW_HEIGHT,
         );
         b.open(NodeKind::Container, row_rect, &format!("ConfigRow {idx}"));
-        let txt_rect = inset_rect(row_rect, 12.0, 10.0);
+        let txt_rect = inset_rect(row_rect, 14.0, 10.0);
         b.open(
             NodeKind::Text {
                 ink: txt_rect,
@@ -585,5 +562,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_offline_state_passes_unbound_headless_harness() {
+        let state = UiState::default();
+        let report = verify_layout(&state, DEFAULT_VIEWPORT);
+        assert!(
+            report.is_clean(),
+            "default empty offline layout failed: {}",
+            report.to_json()
+        );
     }
 }
