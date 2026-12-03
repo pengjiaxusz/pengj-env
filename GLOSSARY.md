@@ -55,3 +55,17 @@ _避免使用_：Dead, crashed, paused
 **DiffReconcile（差异收敛）**：
 配置热重载时仅对配置指纹发生变化的受管任务执行启停更新，保持未变更运行实例不受干扰的调度策略。
 _避免使用_：Full-reload, resync, restart-all
+
+### 分发与自更新
+
+**InstallScript（一键安装脚本）**：
+随 GitHub Release 发布的免管理员跨平台安装脚本（`tools/install.ps1` 与 `tools/install.sh`），负责拉取对应架构压缩包、校验 `SHA256SUMS.txt`、解压双二进制至用户数据目录并写入 `PATH`。
+_避免使用_：Setup-wizard, msi-installer, bootstrapper
+
+**SelfUpdate（原子自更新）**：
+由 `pengj-env self update` 驱动的显式升级流程，下载目标版本便携包并强制校验 SHA-256 后，以 Windows `.old` 重命名或 Linux 原子 `rename` 同步替换同目录下的 `pengj-env` 与 `pengj-env-gui`。
+_避免使用_：Auto-upgrade, hot-patch, live-replace
+
+**ChecksumManifest（校验清单）**：
+随每个 Release 产物一并发布的 `SHA256SUMS.txt` 文件，用于在一键安装与 `SelfUpdate` 阶段验证压缩包完整性。
+_避免使用_：Hash-file, sig-list, manifest-digest
