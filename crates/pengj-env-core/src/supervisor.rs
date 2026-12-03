@@ -4,13 +4,20 @@
 //! 保证退避、熔断、差异收敛与防重逻辑可在 CI 中毫秒级确定性验证。
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
+use crate::log_rotator::RotatingLogWriter;
 use crate::{CoreError, ManagedTask, ReadinessProbe, RuntimeScope, TaskFingerprint, TaskKind};
 
 /// 可替换时钟抽象（生产用系统单调/纪元毫秒，测试用确定性虚拟时钟）。
@@ -65,6 +72,65 @@ impl ProcessProbe for NoopProcessProbe {
     }
 }
 
+/// 宿主操作系统进程探测器（Linux 扫描 `/proc/<pid>/comm`，其他平台安全回退为未运行）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HostProcessProbe;
+
+impl ProcessProbe for HostProcessProbe {
+    fn is_running(&self, task: &ManagedTask) -> bool {
+        let Some(target_name) = Path::new(&task.command)
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            return false;
+        };
+        if target_name.is_empty() {
+            return false;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            is_process_running_linux(target_name)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target_name;
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_process_running_linux(target_name: &str) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    let target_bytes = target_name.as_bytes();
+    // Linux 内核 /proc/<pid>/comm 最多保留 15 字节（TASK_COMM_LEN - 1）
+    let truncated_target = if target_bytes.len() > 15 {
+        &target_bytes[..15]
+    } else {
+        target_bytes
+    };
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_str) = file_name.to_str() else {
+            continue;
+        };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(raw_comm) = fs::read_to_string(entry.path().join("comm")) {
+            let comm = raw_comm.trim().as_bytes();
+            if comm == target_bytes || comm == truncated_target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 就绪探测执行器抽象。
 pub trait ReadinessChecker: Send + Sync {
     fn check(&self, probe: &ReadinessProbe) -> bool;
@@ -114,9 +180,20 @@ impl ManagedChild for SystemChild {
     }
 }
 
-/// 跨平台无窗子进程启动器（Windows 自动附加 `CREATE_NO_WINDOW`）。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemProcessSpawner;
+/// 跨平台无窗子进程启动器（Windows 自动附加 `CREATE_NO_WINDOW`，可选实时轮转日志落盘）。
+#[derive(Debug, Default, Clone)]
+pub struct SystemProcessSpawner {
+    log_dir: Option<PathBuf>,
+}
+
+impl SystemProcessSpawner {
+    /// 构造带实时日志落盘目录的子进程启动器。
+    pub fn with_log_dir(log_dir: PathBuf) -> Self {
+        Self {
+            log_dir: Some(log_dir),
+        }
+    }
+}
 
 impl ProcessSpawner for SystemProcessSpawner {
     fn spawn(&self, task: &ManagedTask) -> Result<Box<dyn ManagedChild>, CoreError> {
@@ -143,11 +220,56 @@ impl ProcessSpawner for SystemProcessSpawner {
             }
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| CoreError::Process(format!("failed to spawn `{}`: {e}", task.name)))?;
+
+        if let Some(log_dir) = &self.log_dir {
+            let log_path = log_dir.join(format!("{}.log", task.name));
+            let writer = RotatingLogWriter::open(log_path, task.log_config.clone())?;
+            let shared_writer = Arc::new(Mutex::new(writer));
+
+            if let Some(stdout) = child.stdout.take() {
+                spawn_log_pump(stdout, Arc::clone(&shared_writer), "stdout", &task.name);
+            }
+            if let Some(stderr) = child.stderr.take() {
+                spawn_log_pump(stderr, shared_writer, "stderr", &task.name);
+            }
+        }
+
         Ok(Box::new(SystemChild { child }))
     }
+}
+
+/// 启动轻量后台日志读取线程，按行实时写入任务独立轮转日志文件。
+fn spawn_log_pump<R>(
+    reader: R,
+    writer: Arc<Mutex<RotatingLogWriter>>,
+    stream: &'static str,
+    task_name: &str,
+) where
+    R: Read + Send + 'static,
+{
+    let thread_name = format!("log-{task_name}-{stream}");
+    let _ = thread::Builder::new().name(thread_name).spawn(move || {
+        let clock = SystemClock;
+        let mut buf_reader = BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match buf_reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if let Ok(mut guard) = writer.lock() {
+                        let _ = guard.write_line(clock.now_ms(), stream, trimmed);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 /// 单个受管任务的运行时状态。
@@ -420,6 +542,21 @@ where
         entry.child = None;
         entry.next_restart_at_ms = None;
         entry.state = TaskState::Stopped;
+        Ok(())
+    }
+
+    /// 优雅关闭全部受管 `Daemon` 子进程（保持 `GuiApp` 窗口不强杀）。
+    pub fn shutdown_daemons(&mut self) -> Result<(), CoreError> {
+        for entry in self.entries.values_mut() {
+            if entry.task.kind == TaskKind::Daemon
+                && let Some(child) = entry.child.as_mut()
+            {
+                child.terminate()?;
+                entry.child = None;
+                entry.next_restart_at_ms = None;
+                entry.state = TaskState::Stopped;
+            }
+        }
         Ok(())
     }
 
