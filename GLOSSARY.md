@@ -79,3 +79,7 @@ _避免使用_：Sidebar-layout, main-frame, app-chrome
 **LaunchSplash（启动画面）**：
 桌面客户端在完成首轮运行状态就绪前展示的过渡启动界面，用于平滑衔接应用开启与主视图呈现。
 _避免使用_：Loading-screen, boot-dialog, splash-window
+
+**OfflineFallback（离线只读降级）**：
+当 `Agent` 与 `Service` 均未运行时，桌面客户端自动切换至的只读降级模式；此时仍展示已声明的配置与受管任务视图，但禁用在线控制操作并展示离线只读提示条。
+_避免使用_：Disconnected-mode, degraded-view, static-mode

@@ -3,15 +3,16 @@
 //! 本模块使用 `unbound_ui::NavigationShell` 与 `unbound_ui::UiCanvas` 绘制
 //! Tasks / Logs / Config 三页视图：
 //! - 左侧导航栏使用正式 `NavigationView`（支持 `Auto` 响应式展开/折叠与悬停态），
-//!   开启 Mica 云母时保持导航轨透明透出系统材质；
-//! - 右侧主内容区铺设 `8px` 圆角容器卡片，离线只读横幅采用圆角信息条样式；
+//!   使用内置 `ShellIcon` 矢量图标，开启 Mica 云母时保持导航轨透明透出系统材质；
+//! - 右侧主内容区直接复用 `NavigationShell` 自带的 Win11 圆角内容卡片与 28px 页头，
+//!   避免叠加双层卡片边框或重复绘制标题；
 //! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::supervisor::TaskState;
 use unbound_ui::{
-    NavigationShell, NavigationViewItem, NavigationViewMenuItem, NavigationViewPaneDisplayMode,
-    Rect, Token, UiCanvas, Vec2,
+    NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
+    NavigationViewMenuItem, NavigationViewPaneDisplayMode, Rect, ShellIcon, Token, UiCanvas, Vec2,
 };
 
 use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
@@ -25,10 +26,15 @@ pub const NAV_ID_CONFIG: u64 = 3;
 /// 页脚导航项 ID：主题切换。
 pub const NAV_ID_THEME: u64 = 100;
 
-const HEADER_HEIGHT: f32 = 52.0;
-const BANNER_HEIGHT: f32 = 40.0;
-const PADDING: f32 = 16.0;
-const CARD_MARGIN: f32 = 12.0;
+/// 离线只读降级横幅展示文案。
+pub const OFFLINE_BANNER_TEXT: &str = "Offline read-only mode — Agent and Service are stopped";
+
+const BANNER_HEIGHT: f32 = 36.0;
+const BANNER_GAP: f32 = 12.0;
+const FEEDBACK_HEIGHT: f32 = 28.0;
+const FEEDBACK_GAP: f32 = 10.0;
+const RELOAD_WIDTH: f32 = 104.0;
+const RELOAD_HEIGHT: f32 = 34.0;
 const ROW_HEIGHT: f32 = 40.0;
 const ROW_GAP: f32 = 8.0;
 
@@ -48,6 +54,17 @@ pub enum HitAction {
 pub struct HitTarget {
     pub rect: Rect,
     pub action: HitAction,
+}
+
+/// 右侧主内容区在 [`NavigationShell`] 内的同源几何布局（供绘制、命中检测与无头校验共享）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentRegionLayout {
+    pub header_rect: Option<Rect>,
+    pub reload_rect: Option<Rect>,
+    pub body_area: Rect,
+    pub offline_banner_rect: Option<Rect>,
+    pub feedback_banner_rect: Option<Rect>,
+    pub page_body_rect: Rect,
 }
 
 /// 将 [`NavPage`] 映射为 [`NavigationShell`] 导航项 ID。
@@ -78,7 +95,16 @@ fn theme_footer_label(theme: ThemeMode) -> &'static str {
     }
 }
 
-fn page_header_title(page: NavPage) -> &'static str {
+const fn theme_footer_icon(theme: ThemeMode) -> ShellIcon {
+    match theme {
+        ThemeMode::Dark => ShellIcon::Moon,
+        ThemeMode::Light => ShellIcon::Sun,
+    }
+}
+
+/// 返回页面主标题（与 [`NavigationShell`] 顶部 28px 页头保持一致）。
+#[must_use]
+pub const fn page_header_title(page: NavPage) -> &'static str {
     match page {
         NavPage::Tasks => "Tasks Overview",
         NavPage::Logs => "Task Logs",
@@ -91,15 +117,19 @@ fn page_header_title(page: NavPage) -> &'static str {
 pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
     let menu_items = vec![
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_TASKS, "Tasks").with_glyph("T"),
+            NavigationViewItem::new(NAV_ID_TASKS, "Tasks").with_icon(ShellIcon::Layers),
         ),
-        NavigationViewMenuItem::Item(NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_glyph("L")),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_CONFIG, "Config").with_glyph("C"),
+            NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_icon(ShellIcon::DetailsView),
+        ),
+        NavigationViewMenuItem::Item(
+            NavigationViewItem::new(NAV_ID_CONFIG, "Config").with_icon(ShellIcon::Settings),
         ),
     ];
     let footer_items = vec![NavigationViewMenuItem::Item(
-        NavigationViewItem::new(NAV_ID_THEME, theme_footer_label(state.theme)).with_glyph("M"),
+        NavigationViewItem::new(NAV_ID_THEME, theme_footer_label(state.theme))
+            .with_icon(theme_footer_icon(state.theme))
+            .selects_on_invoked(false),
     )];
 
     NavigationShell::new(menu_items)
@@ -110,7 +140,7 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
         .with_selected(nav_page_to_id(state.page))
 }
 
-/// 将最新 [`UiState`] 同步至 [`NavigationShell`]（选中项、页头标题与主题标签）。
+/// 将最新 [`UiState`] 同步至 [`NavigationShell`]（选中项、页头标题、主题标签与图标）。
 pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
     let target_id = nav_page_to_id(state.page);
     if shell.selected_id() != Some(target_id) {
@@ -124,6 +154,69 @@ pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
         if theme_item.content != label {
             theme_item.content = label.to_owned();
         }
+        let icon = NavigationViewIcon::Shell(theme_footer_icon(state.theme));
+        if theme_item.icon.as_ref() != Some(&icon) {
+            theme_item.icon = Some(icon);
+        }
+    }
+}
+
+/// 基于 [`NavigationViewLayout`] 计算右侧内容区的全部语义矩形（页头操作、状态横幅与页面主体）。
+#[must_use]
+pub fn compute_content_layout(
+    state: &UiState,
+    nav_layout: &NavigationViewLayout,
+) -> ContentRegionLayout {
+    let body_area = nav_layout.content_body_rect();
+    let header_rect = nav_layout.header_rect;
+
+    let reload_rect = if state.controls_enabled() {
+        let right_edge = body_area.origin.x + body_area.size.x;
+        let (x, y) = match header_rect {
+            Some(header) => (
+                (right_edge - RELOAD_WIDTH).max(header.origin.x),
+                header.origin.y + (header.size.y - RELOAD_HEIGHT) * 0.5,
+            ),
+            None => (
+                (right_edge - RELOAD_WIDTH).max(body_area.origin.x),
+                body_area.origin.y,
+            ),
+        };
+        Some(Rect::new(x, y, RELOAD_WIDTH, RELOAD_HEIGHT))
+    } else {
+        None
+    };
+
+    let mut cursor_y = body_area.origin.y;
+    let content_w = body_area.size.x.max(200.0);
+
+    let offline_banner_rect = if state.offline_fallback {
+        let rect = Rect::new(body_area.origin.x, cursor_y, content_w, BANNER_HEIGHT);
+        cursor_y += BANNER_HEIGHT + BANNER_GAP;
+        Some(rect)
+    } else {
+        None
+    };
+
+    let feedback_banner_rect = if state.feedback.is_some() {
+        let rect = Rect::new(body_area.origin.x, cursor_y, content_w, FEEDBACK_HEIGHT);
+        cursor_y += FEEDBACK_HEIGHT + FEEDBACK_GAP;
+        Some(rect)
+    } else {
+        None
+    };
+
+    let body_bottom = body_area.origin.y + body_area.size.y;
+    let page_body_h = (body_bottom - cursor_y).max(120.0);
+    let page_body_rect = Rect::new(body_area.origin.x, cursor_y, content_w, page_body_h);
+
+    ContentRegionLayout {
+        header_rect,
+        reload_rect,
+        body_area,
+        offline_banner_rect,
+        feedback_banner_rect,
+        page_body_rect,
     }
 }
 
@@ -143,43 +236,29 @@ pub fn hit_test(targets: &[HitTarget], x: f32, y: f32) -> Option<HitAction> {
     })
 }
 
-/// 基于右侧内容区外壳矩形计算交互热区（不含由 [`NavigationShell`] 托管的侧栏热区）。
-pub fn compute_content_hit_targets(state: &UiState, content_panel: Rect) -> Vec<HitTarget> {
+/// 基于同源 [`ContentRegionLayout`] 计算右侧内容区交互热区（不含由 [`NavigationShell`] 托管的侧栏热区）。
+#[must_use]
+pub fn compute_content_hit_targets(
+    state: &UiState,
+    content_layout: &ContentRegionLayout,
+) -> Vec<HitTarget> {
     let mut targets = Vec::with_capacity(20);
-    let main_x = content_panel.origin.x;
-    let main_w = content_panel.size.x.max(280.0);
-    let mut cursor_y = content_panel.origin.y;
 
-    if state.offline_fallback {
-        cursor_y += BANNER_HEIGHT + 8.0;
-    }
-
-    if state.controls_enabled() {
+    if let Some(reload_rect) = content_layout.reload_rect {
         targets.push(HitTarget {
-            rect: Rect::new(
-                main_x + main_w - PADDING - 104.0,
-                cursor_y + 8.0,
-                104.0,
-                36.0,
-            ),
+            rect: reload_rect,
             action: HitAction::ReloadAll,
         });
     }
-    cursor_y += HEADER_HEIGHT;
-
-    if state.feedback.is_some() {
-        cursor_y += 30.0;
-    }
 
     if state.page == NavPage::Tasks {
-        let body_h = (content_panel.origin.y + content_panel.size.y - cursor_y).max(120.0);
-        let body_rect = Rect::new(main_x, cursor_y, main_w, body_h);
+        let body_rect = content_layout.page_body_rect;
         for (idx, task) in state.visible_tasks().iter().enumerate() {
-            let row_y = body_rect.origin.y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+            let row_y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
             let row_rect = Rect::new(
-                body_rect.origin.x + PADDING,
+                body_rect.origin.x,
                 row_y,
-                (body_rect.size.x - PADDING * 2.0).max(240.0),
+                body_rect.size.x.max(240.0),
                 ROW_HEIGHT,
             );
             if row_rect.origin.y + row_rect.size.y > body_rect.origin.y + body_rect.size.y {
@@ -237,26 +316,36 @@ pub fn draw_with_navigation(
 
     sync_navigation_shell(shell, state);
     let nav_layout = shell.draw(content, canvas);
+    let content_layout = compute_content_layout(state, &nav_layout);
 
-    let panel_rect = Rect::new(
-        nav_layout.content_rect.origin.x + CARD_MARGIN * 0.5,
-        nav_layout.content_rect.origin.y + CARD_MARGIN * 0.5,
-        (nav_layout.content_rect.size.x - CARD_MARGIN * 1.5).max(300.0),
-        (nav_layout.content_rect.size.y - CARD_MARGIN * 1.5).max(200.0),
+    // 页头下方 1px 分隔线（完全复用 NavigationShell 原生圆角卡片与 28px 主标题）。
+    canvas.rect(
+        Rect::new(
+            content_layout.body_area.origin.x,
+            (content_layout.body_area.origin.y - 6.0).max(nav_layout.content_rect.origin.y),
+            content_layout.body_area.size.x.max(120.0),
+            1.0,
+        ),
+        0.0,
+        Token::OUTLINE,
     );
-    canvas.outlined(panel_rect, 8.0, Token::CARD_BG, Token::OUTLINE, 1.0);
 
-    let main_x = panel_rect.origin.x;
-    let main_w = panel_rect.size.x;
-    let mut cursor_y = panel_rect.origin.y;
-
-    if state.offline_fallback {
-        let banner_rect = Rect::new(
-            main_x + PADDING,
-            cursor_y + 8.0,
-            (main_w - PADDING * 2.0).max(200.0),
-            BANNER_HEIGHT - 6.0,
+    if let Some(reload_rect) = content_layout.reload_rect {
+        canvas.rect(reload_rect, 6.0, Token::PRIMARY);
+        canvas.text_elided(
+            Rect::new(
+                reload_rect.origin.x + 14.0,
+                reload_rect.origin.y,
+                (reload_rect.size.x - 28.0).max(40.0),
+                reload_rect.size.y,
+            ),
+            "Reload",
+            13.0,
+            Token::ON_PRIMARY,
         );
+    }
+
+    if let Some(banner_rect) = content_layout.offline_banner_rect {
         canvas.outlined(banner_rect, 6.0, Token::WARNING_SOFT, Token::WARNING, 1.0);
         canvas.rect(
             Rect::new(
@@ -275,66 +364,14 @@ pub fn draw_with_navigation(
                 (banner_rect.size.x - 40.0).max(120.0),
                 banner_rect.size.y,
             ),
-            "OfflineFallback: read-only mode (agent and service stopped)",
+            OFFLINE_BANNER_TEXT,
             12.5,
             Token::WARNING,
         );
-        cursor_y += BANNER_HEIGHT + 8.0;
     }
 
-    // 顶部页头与 Reload 按钮
-    canvas.rect(
-        Rect::new(
-            main_x + PADDING,
-            cursor_y + HEADER_HEIGHT - 1.0,
-            (main_w - PADDING * 2.0).max(120.0),
-            1.0,
-        ),
-        0.0,
-        Token::OUTLINE,
-    );
-
-    canvas.text_elided(
-        Rect::new(
-            main_x + PADDING,
-            cursor_y,
-            (main_w - 150.0).max(160.0),
-            HEADER_HEIGHT,
-        ),
-        page_header_title(state.page),
-        17.0,
-        Token::TEXT_PRIMARY,
-    );
-
-    if state.controls_enabled() {
-        let reload_rect = Rect::new(
-            main_x + main_w - PADDING - 104.0,
-            cursor_y + 8.0,
-            104.0,
-            36.0,
-        );
-        canvas.rect(reload_rect, 6.0, Token::PRIMARY);
-        canvas.text_elided(
-            Rect::new(
-                reload_rect.origin.x + 14.0,
-                reload_rect.origin.y,
-                reload_rect.size.x - 28.0,
-                reload_rect.size.y,
-            ),
-            "Reload",
-            13.0,
-            Token::ON_PRIMARY,
-        );
-    }
-    cursor_y += HEADER_HEIGHT;
-
-    if let Some(feedback) = &state.feedback {
-        let fb_rect = Rect::new(
-            main_x + PADDING,
-            cursor_y + 4.0,
-            (main_w - PADDING * 2.0).max(120.0),
-            24.0,
-        );
+    if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
+    {
         let (bg, fg, msg) = match feedback {
             FeedbackBanner::Info(m) => (Token::PRIMARY_SOFT, Token::PRIMARY, m.as_str()),
             FeedbackBanner::Error(m) => (Token::ERROR_SOFT, Token::ERROR, m.as_str()),
@@ -351,11 +388,9 @@ pub fn draw_with_navigation(
             12.0,
             fg,
         );
-        cursor_y += 30.0;
     }
 
-    let body_h = (panel_rect.origin.y + panel_rect.size.y - cursor_y).max(120.0);
-    let body_rect = Rect::new(main_x, cursor_y, main_w, body_h);
+    let body_rect = content_layout.page_body_rect;
     canvas.push_clip(body_rect);
 
     match state.page {
@@ -365,7 +400,7 @@ pub fn draw_with_navigation(
     }
 
     canvas.pop_clip();
-    compute_content_hit_targets(state, panel_rect)
+    compute_content_hit_targets(state, &content_layout)
 }
 
 /// 兼容旧无状态绘制接口（内部创建临时 `NavigationShell` 并按非云母底色渲染）。
@@ -378,9 +413,9 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
     let visible = state.visible_tasks();
     if visible.is_empty() {
         let empty_rect = Rect::new(
-            body_rect.origin.x + PADDING,
-            body_rect.origin.y + PADDING,
-            (body_rect.size.x - PADDING * 2.0).max(200.0),
+            body_rect.origin.x,
+            body_rect.origin.y,
+            body_rect.size.x.max(200.0),
             ROW_HEIGHT,
         );
         canvas.outlined(empty_rect, 8.0, Token::SURFACE_RAISED, Token::OUTLINE, 1.0);
@@ -388,7 +423,7 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
             Rect::new(
                 empty_rect.origin.x + 14.0,
                 empty_rect.origin.y,
-                empty_rect.size.x - 28.0,
+                (empty_rect.size.x - 28.0).max(120.0),
                 empty_rect.size.y,
             ),
             "No managed tasks found in current configuration",
@@ -399,11 +434,11 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
     }
 
     for (idx, task) in visible.iter().enumerate() {
-        let row_y = body_rect.origin.y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+        let row_y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
         let row_rect = Rect::new(
-            body_rect.origin.x + PADDING,
+            body_rect.origin.x,
             row_y,
-            (body_rect.size.x - PADDING * 2.0).max(240.0),
+            body_rect.size.x.max(240.0),
             ROW_HEIGHT,
         );
         if row_rect.origin.y + row_rect.size.y > body_rect.origin.y + body_rect.size.y {
@@ -512,10 +547,10 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
 
 fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
     let panel_rect = Rect::new(
-        body_rect.origin.x + PADDING,
-        body_rect.origin.y + PADDING,
-        (body_rect.size.x - PADDING * 2.0).max(160.0),
-        (body_rect.size.y - PADDING * 2.0).max(80.0),
+        body_rect.origin.x,
+        body_rect.origin.y,
+        body_rect.size.x.max(160.0),
+        body_rect.size.y.max(80.0),
     );
     canvas.outlined(panel_rect, 8.0, Token::SURFACE_RAISED, Token::OUTLINE, 1.0);
 
@@ -587,14 +622,14 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
     ];
 
     for (idx, text) in rows.iter().enumerate() {
-        let y = body_rect.origin.y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+        let y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
         if y + ROW_HEIGHT > body_rect.origin.y + body_rect.size.y {
             break;
         }
         let row_rect = Rect::new(
-            body_rect.origin.x + PADDING,
+            body_rect.origin.x,
             y,
-            (body_rect.size.x - PADDING * 2.0).max(160.0),
+            body_rect.size.x.max(160.0),
             ROW_HEIGHT,
         );
         canvas.outlined(row_rect, 8.0, Token::SURFACE_RAISED, Token::OUTLINE, 1.0);
@@ -679,6 +714,18 @@ mod tests {
                         &mut canvas,
                     );
                     assert_eq!(shell.selected_id(), Some(nav_page_to_id(page)));
+                    let content_layout = compute_content_layout(&state, shell.layout());
+                    let header = content_layout.header_rect.expect("header rect");
+                    if let Some(banner) = content_layout.offline_banner_rect {
+                        assert!(
+                            banner.origin.y >= header.origin.y + header.size.y,
+                            "offline banner must sit strictly below NavigationShell header"
+                        );
+                    }
+                    assert!(
+                        content_layout.page_body_rect.origin.y >= header.origin.y + header.size.y,
+                        "page body must sit strictly below NavigationShell header"
+                    );
                     if offline {
                         assert!(!targets.iter().any(|t| matches!(
                             t.action,
@@ -718,8 +765,9 @@ mod tests {
                 ..
             }
         )));
+        assert_eq!(shell.selected_id(), Some(NAV_ID_LOGS));
 
-        // 点击底部主题切换项
+        // 点击底部主题切换项：仅触发 ItemInvoked，不抢占导航选中态
         let theme_row = layout
             .rows
             .iter()
@@ -728,11 +776,12 @@ mod tests {
         let theme_events = shell.on_click(DEFAULT_VIEWPORT, theme_row.rect.center());
         assert!(theme_events.iter().any(|e| matches!(
             e,
-            NavigationViewEvent::SelectionChanged {
-                selected_item_id: Some(NAV_ID_THEME),
+            NavigationViewEvent::ItemInvoked {
+                item_id: NAV_ID_THEME,
                 ..
             }
         )));
+        assert_eq!(shell.selected_id(), Some(NAV_ID_LOGS));
 
         // 内容区 Reload / Restart / Stop / SelectTask 命中路由
         let mut text = TextSystem::new();
