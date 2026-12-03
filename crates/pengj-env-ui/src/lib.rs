@@ -1,7 +1,10 @@
-//! `pengj-env` 的桌面 UI 壳子 crate。
+//! `pengj-env` 的桌面客户端 UI crate（基于 `submodules/unbound-ui`）。
 //!
-//! 本 crate 用于将基于 `submodules/unbound-ui` 构建的图形界面层，
-//! 与无头核心逻辑和 CLI 控制端清晰隔离。
+//! 本 crate 将图形界面状态机、双作用域控制面聚合客户端与 `unbound-ui`
+//! 视图布局及无头几何验证清晰隔离于无头核心之外（ADR-0006）。
+
+pub mod client;
+pub mod state;
 
 use pengj_env_core::{PlatformKind, current_platform};
 
@@ -21,7 +24,7 @@ impl Default for UiShellConfig {
     }
 }
 
-/// 在接入完整 GUI 运行时之前，用于探针检查的 UI 壳子就绪摘要。
+/// 面向诊断探针的 UI 就绪摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiBootstrapStatus {
     pub platform: PlatformKind,
@@ -29,7 +32,7 @@ pub struct UiBootstrapStatus {
     pub ready: bool,
 }
 
-/// 在不依赖真实 GPU 或显示服务的情况下探测 UI 壳子配置是否就绪。
+/// 在不依赖真实 GPU 或显示服务的情况下探测 UI 模块就绪状态。
 pub fn bootstrap_status(config: &UiShellConfig) -> UiBootstrapStatus {
     UiBootstrapStatus {
         platform: current_platform(),

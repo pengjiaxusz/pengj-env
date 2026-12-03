@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Desktop UI shell for pengj-env (backed by submodules/unbound-ui)"
+description = "Desktop client UI crate backed by submodules/unbound-ui for pengj-env"
 
 [dependencies]
 pengj-env-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unbound-math = { path = "../../submodules/unbound-ui/crates/unbound-math" }
+unbound-theme = { path = "../../submodules/unbound-ui/crates/unbound-theme" }
+unbound-headless = { path = "../../submodules/unbound-ui/crates/unbound-headless" }
+
+[dev-dependencies]
+tempfile.workspace = true
