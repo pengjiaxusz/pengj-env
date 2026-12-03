@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::broker::{CallerIdentity, ElevatedLaunchRequest, ElevatedLauncher, ElevationBroker};
 use crate::log_rotator::read_tail_lines;
 use crate::runtime::RuntimeHandle;
 use crate::supervisor::TaskSnapshot;
@@ -297,6 +298,45 @@ pub fn dispatch_agent_request(
     }
 }
 
+/// 将单条控制面请求分发至系统作用域 `RuntimeHandle` 与 `ElevationBroker`。
+///
+/// `LaunchElevated` 请求经 `ElevationBroker` 白名单与 ACL 校验后拉起，其余请求直接复用
+/// `dispatch_agent_request`。
+pub fn dispatch_service_request<L: ElevatedLauncher>(
+    handle: &RuntimeHandle,
+    broker: &ElevationBroker<L>,
+    caller: &CallerIdentity,
+    req: IpcRequest,
+    stop: &Arc<AtomicBool>,
+) -> IpcResponse {
+    match req {
+        IpcRequest::LaunchElevated { task } => {
+            let cfg = match handle.active_config() {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    return IpcResponse::Error {
+                        code: String::from("elevation_denied"),
+                        message: err.to_string(),
+                    };
+                }
+            };
+            let launch_req = ElevatedLaunchRequest {
+                task_name: task.clone(),
+            };
+            match broker.handle_request(caller, &cfg, &launch_req) {
+                Ok(pid) => IpcResponse::Ack {
+                    message: format!("launched elevated task `{task}` pid={pid}"),
+                },
+                Err(err) => IpcResponse::Error {
+                    code: String::from("elevation_denied"),
+                    message: err.to_string(),
+                },
+            }
+        }
+        other => dispatch_agent_request(handle, other, stop),
+    }
+}
+
 /// 处理单次本机 IPC 短连接：读取一行请求帧、执行回调并回写响应帧。
 fn handle_connection<R: Read, W: Write>(
     reader_stream: R,
@@ -366,6 +406,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::PlatformKind;
+    use crate::broker::{SystemElevatedLauncher, current_principal_id};
     use crate::config::LoadContext;
     use crate::runtime::AgentRuntime;
     use crate::supervisor::TaskState;
@@ -379,6 +420,17 @@ mod tests {
             config_dir,
             data_dir: data_dir.clone(),
             home_dir: data_dir,
+        }
+    }
+
+    fn short_echo_command_toml() -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            "command = \"cmd\"\nargs = [\"/C\", \"echo ok\"]"
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "command = \"sh\"\nargs = [\"-c\", \"echo ok\"]"
         }
     }
 
@@ -613,6 +665,174 @@ kind = "gui_app"
         // 6. Shutdown 并验证优雅退出
         let shutdown_resp =
             send_ipc_request(&endpoint, &IpcRequest::Shutdown).expect("send shutdown");
+        assert!(matches!(shutdown_resp, IpcResponse::Ack { .. }));
+        assert!(stop.load(Ordering::SeqCst));
+        server.join();
+    }
+
+    /// 跨平台（TCP loopback）端到端测试：覆盖 `service` 作用域提权白名单、拒绝拦截、`strict_elevated_acl` 与优雅退出。
+    #[test]
+    fn tcp_ipc_service_dispatches_elevated_broker_and_strict_acl() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("config");
+        let sys_dir = tmp.path().join("system");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::create_dir_all(&sys_dir).expect("create system dir");
+
+        let short_cmd = short_echo_command_toml();
+        let main_cfg = cfg_dir.join("config.toml");
+        let user_cfg_content = format!(
+            r#"
+[[tasks]]
+name = "example-admin"
+{short_cmd}
+kind = "oneshot_script"
+scope = "system"
+privilege = "elevated"
+
+[[tasks]]
+name = "example-daemon"
+{short_cmd}
+kind = "daemon"
+scope = "system"
+privilege = "user"
+"#
+        );
+        fs::write(&main_cfg, &user_cfg_content).expect("write user config");
+
+        fs::write(
+            sys_dir.join("config.toml"),
+            format!(
+                r#"
+[[tasks]]
+name = "example-sys-admin"
+{short_cmd}
+kind = "oneshot_script"
+scope = "system"
+privilege = "elevated"
+"#
+            ),
+        )
+        .expect("write system config");
+
+        let ctx = test_load_context(cfg_dir, state_dir.clone());
+        let handle = AgentRuntime::new_system(ctx, Some(sys_dir), state_dir.clone())
+            .expect("create system runtime")
+            .into_handle();
+        let principal = current_principal_id();
+        let broker = Arc::new(ElevationBroker::new(
+            principal.clone(),
+            SystemElevatedLauncher::with_log_dir(state_dir.join("logs")),
+        ));
+        let caller = CallerIdentity {
+            principal_id: principal,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let handler_handle = handle.clone();
+        let handler_broker = Arc::clone(&broker);
+        let handler_stop = Arc::clone(&stop);
+        let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> = Arc::new(move |req| {
+            dispatch_service_request(
+                &handler_handle,
+                &handler_broker,
+                &caller,
+                req,
+                &handler_stop,
+            )
+        });
+
+        let server = spawn_ipc_server("tcp://127.0.0.1:0", handler, Arc::clone(&stop))
+            .expect("spawn service tcp ipc server");
+        let endpoint = server.bound_endpoint().to_string();
+
+        // 1. 合法 Elevated 白名单任务应返回 Ack 且包含 pid=
+        let ok_resp = send_ipc_request(
+            &endpoint,
+            &IpcRequest::LaunchElevated {
+                task: String::from("example-admin"),
+            },
+        )
+        .expect("send elevated launch");
+        match ok_resp {
+            IpcResponse::Ack { message } => {
+                assert!(
+                    message.contains("pid="),
+                    "expected ack message containing `pid=`, got: {message}"
+                );
+            }
+            other => panic!("expected Ack for elevated task, got: {other:?}"),
+        }
+
+        // 2. 普通权限任务与未注册任务均返回 elevation_denied
+        let user_priv_resp = send_ipc_request(
+            &endpoint,
+            &IpcRequest::LaunchElevated {
+                task: String::from("example-daemon"),
+            },
+        )
+        .expect("send user privilege launch");
+        match user_priv_resp {
+            IpcResponse::Error { code, .. } => assert_eq!(code, "elevation_denied"),
+            other => panic!("expected elevation_denied for user task, got: {other:?}"),
+        }
+
+        let unknown_resp = send_ipc_request(
+            &endpoint,
+            &IpcRequest::LaunchElevated {
+                task: String::from("unregistered-admin"),
+            },
+        )
+        .expect("send unknown task launch");
+        match unknown_resp {
+            IpcResponse::Error { code, .. } => assert_eq!(code, "elevation_denied"),
+            other => panic!("expected elevation_denied for unknown task, got: {other:?}"),
+        }
+
+        // 3. 开启 strict_elevated_acl = true 并热重载后：用户目录任务被拒，system_only_dir 任务放行
+        let strict_cfg = format!("[runtime]\nstrict_elevated_acl = true\n{user_cfg_content}");
+        fs::write(&main_cfg, strict_cfg).expect("enable strict_elevated_acl");
+        let reload_resp = send_ipc_request(&endpoint, &IpcRequest::Reload).expect("reload strict");
+        assert_eq!(
+            reload_resp,
+            IpcResponse::Ack {
+                message: String::from("reloaded"),
+            }
+        );
+
+        let user_dir_denied = send_ipc_request(
+            &endpoint,
+            &IpcRequest::LaunchElevated {
+                task: String::from("example-admin"),
+            },
+        )
+        .expect("send user-dir task under strict acl");
+        match user_dir_denied {
+            IpcResponse::Error { code, .. } => assert_eq!(code, "elevation_denied"),
+            other => panic!("expected elevation_denied under strict acl, got: {other:?}"),
+        }
+
+        let sys_dir_allowed = send_ipc_request(
+            &endpoint,
+            &IpcRequest::LaunchElevated {
+                task: String::from("example-sys-admin"),
+            },
+        )
+        .expect("send system-dir task under strict acl");
+        match sys_dir_allowed {
+            IpcResponse::Ack { message } => {
+                assert!(
+                    message.contains("pid="),
+                    "expected ack message containing `pid=`, got: {message}"
+                );
+            }
+            other => panic!("expected Ack for system-dir task, got: {other:?}"),
+        }
+
+        // 4. Shutdown 优雅退出
+        let shutdown_resp =
+            send_ipc_request(&endpoint, &IpcRequest::Shutdown).expect("send service shutdown");
         assert!(matches!(shutdown_resp, IpcResponse::Ack { .. }));
         assert!(stop.load(Ordering::SeqCst));
         server.join();

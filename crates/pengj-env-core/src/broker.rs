@@ -3,7 +3,10 @@
 //! `ElevationBroker` 仅接受经本机 ACL 鉴权的具名提权任务请求，
 //! 严禁透传任意未声明命令或参数覆盖。
 
+use std::path::PathBuf;
+
 use crate::config::LoadedConfig;
+use crate::supervisor::{ProcessSpawner, SystemProcessSpawner};
 use crate::{CoreError, ManagedTask, PrivilegeLevel};
 
 /// 经本机 IPC 传输层鉴权后提取的调用方身份。
@@ -22,6 +25,46 @@ pub struct ElevatedLaunchRequest {
 /// 底层提权拉起执行器抽象（用于隔离 Windows Token 切换与 Linux 提权执行）。
 pub trait ElevatedLauncher: Send + Sync {
     fn launch_elevated(&self, task: &ManagedTask) -> Result<u32, CoreError>;
+}
+
+/// 基于 `SystemProcessSpawner` 的默认跨平台提权执行器。
+///
+/// 经 `ElevationBroker` 白名单与 ACL 校验通过后，由本执行器拉起受控任务进程并返回其 PID。
+#[derive(Debug, Default, Clone)]
+pub struct SystemElevatedLauncher {
+    spawner: SystemProcessSpawner,
+}
+
+impl SystemElevatedLauncher {
+    /// 构造带独立日志落盘目录的提权任务执行器。
+    pub fn with_log_dir(log_dir: PathBuf) -> Self {
+        Self {
+            spawner: SystemProcessSpawner::with_log_dir(log_dir),
+        }
+    }
+}
+
+impl ElevatedLauncher for SystemElevatedLauncher {
+    fn launch_elevated(&self, task: &ManagedTask) -> Result<u32, CoreError> {
+        let child = self.spawner.spawn(task)?;
+        Ok(child.pid())
+    }
+}
+
+/// 跨平台获取当前进程所属的用户主标识。
+///
+/// 优先读取 `USER`、`USERNAME`、`LOGNAME` 环境变量的非空值；若均缺失则兜底返回 `"local-user"`，
+/// 确保 Linux 与 Windows CI 环境下均可稳定复现与测试。
+pub fn current_principal_id() -> String {
+    for key in ["USER", "USERNAME", "LOGNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::from("local-user")
 }
 
 /// 受控提权代理：负责 ACL 校验、具名白名单匹配与 `strict_elevated_acl` 检查。
@@ -85,6 +128,7 @@ mod tests {
     use crate::config::RuntimeSettings;
     use std::collections::BTreeSet;
     use std::sync::Mutex;
+    use tempfile::TempDir;
 
     struct FakeElevatedLauncher {
         launched: Mutex<Vec<String>>,
@@ -106,7 +150,7 @@ mod tests {
     }
 
     fn make_config(strict: bool, from_sys_dir: bool, privilege: PrivilegeLevel) -> LoadedConfig {
-        let mut task = ManagedTask::new("example-admin-tool", "tool", TaskKind::GuiApp);
+        let mut task = ManagedTask::new("example-admin", "tool", TaskKind::GuiApp);
         task.privilege = privilege;
         task.from_system_only_dir = from_sys_dir;
         LoadedConfig {
@@ -129,7 +173,7 @@ mod tests {
                 },
                 &cfg,
                 &ElevatedLaunchRequest {
-                    task_name: String::from("example-admin-tool"),
+                    task_name: String::from("example-admin"),
                 },
             )
             .expect("launch allowed");
@@ -148,7 +192,7 @@ mod tests {
                 },
                 &cfg,
                 &ElevatedLaunchRequest {
-                    task_name: String::from("example-admin-tool"),
+                    task_name: String::from("example-admin"),
                 },
             )
             .expect_err("unauthorized caller must fail");
@@ -161,7 +205,7 @@ mod tests {
                 },
                 &cfg,
                 &ElevatedLaunchRequest {
-                    task_name: String::from("example-admin-tool"),
+                    task_name: String::from("example-admin"),
                 },
             )
             .expect_err("user privilege task must fail");
@@ -188,7 +232,7 @@ mod tests {
             principal_id: String::from("uid-1000"),
         };
         let req = ElevatedLaunchRequest {
-            task_name: String::from("example-admin-tool"),
+            task_name: String::from("example-admin"),
         };
 
         let user_dir_cfg = make_config(true, false, PrivilegeLevel::Elevated);
@@ -201,5 +245,33 @@ mod tests {
                 .expect("system dir allowed"),
             4242
         );
+    }
+
+    #[test]
+    fn current_principal_id_is_non_empty_and_system_launcher_returns_pid() {
+        let principal = current_principal_id();
+        assert!(!principal.trim().is_empty());
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let launcher = SystemElevatedLauncher::with_log_dir(tmp.path().join("logs"));
+
+        #[cfg(target_os = "windows")]
+        let mut task = {
+            let mut t = ManagedTask::new("example-admin", "cmd", TaskKind::OneshotScript);
+            t.args = vec![String::from("/C"), String::from("echo ok")];
+            t
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut task = {
+            let mut t = ManagedTask::new("example-admin", "sh", TaskKind::OneshotScript);
+            t.args = vec![String::from("-c"), String::from("echo ok")];
+            t
+        };
+        task.privilege = PrivilegeLevel::Elevated;
+
+        let pid = launcher
+            .launch_elevated(&task)
+            .expect("launch elevated short command");
+        assert!(pid > 0);
     }
 }
