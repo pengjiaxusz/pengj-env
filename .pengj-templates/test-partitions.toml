@@ -21,7 +21,7 @@
 #   env               —— 可选，本分区运行期注入的环境变量表
 # PENGJ_TEMPLATE_END
 
-# 从 nextest 中排除的包（例如零测试示例二进制或仅需预构建的 cdylib）
+# 从 nextest 中排除的包
 exclude_from_tests = []
 
 # 改动命中以下路径时强制全量跑完所有分区
@@ -34,17 +34,15 @@ full_run_paths = [
     ".github/workflows/ci.yml",
 ]
 
-# 工作区扩大后，按需取消注释并拆分为多个 [[partition]]：
-# fallback_partition = "core"
-#
-# [[partition]]
-# name = "core"
-# packages = ["my-core"]
-#
-# [[partition]]
-# name = "app"
-# packages = ["my-app"]
-# features = []
-# apt_packages = []
-# [partition.env]
-# RUST_LOG = "info"
+# 新增未显式登记的工作区 crate 自动归入 core 分区防止漏测
+fallback_partition = "core"
+
+[[partition]]
+name = "core"
+description = "Headless runtime core and CLI control plane"
+packages = ["pengj-env-core", "pengj-env-cli"]
+
+[[partition]]
+name = "ui"
+description = "Desktop client state machine, unbound-ui headless layout verification, and pengj-env-gui"
+packages = ["pengj-env-ui"]
