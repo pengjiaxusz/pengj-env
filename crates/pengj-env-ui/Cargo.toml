@@ -12,11 +12,14 @@ path = "src/bin/pengj-env-gui.rs"
 
 [dependencies]
 pengj-env-core.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
-unbound-math = { path = "../../submodules/unbound-ui/crates/unbound-math" }
-unbound-theme = { path = "../../submodules/unbound-ui/crates/unbound-theme" }
+unbound-gpu = { path = "../../submodules/unbound-ui/crates/unbound-gpu" }
 unbound-headless = { path = "../../submodules/unbound-ui/crates/unbound-headless" }
+unbound-math = { path = "../../submodules/unbound-ui/crates/unbound-math" }
+unbound-platform = { path = "../../submodules/unbound-ui/crates/unbound-platform" }
+unbound-theme = { path = "../../submodules/unbound-ui/crates/unbound-theme" }
 
 [dev-dependencies]
 tempfile.workspace = true
