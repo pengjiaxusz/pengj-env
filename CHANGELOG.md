@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.3.0...v0.4.0) (2026-12-03)
+
+
+### Features
+
+* **ui:** 接入 unbound-ui 高层入口修复卡死、启用文本渲染与自绘标题栏 ([#27](https://github.com/pengjiaxusz/pengj-env/issues/27)) ([9bc6a0e](https://github.com/pengjiaxusz/pengj-env/commit/9bc6a0e26515225129e0d0003d28efadfed6d6c0))
+
 ## [0.3.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.2.0...v0.3.0) (2026-12-03)
 
 
