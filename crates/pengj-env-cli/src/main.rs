@@ -307,9 +307,9 @@ fn parse_optional_ipc_flag(args: &[&str]) -> Result<Option<String>, String> {
     Ok(ipc)
 }
 
-fn parse_agent_flags(
-    args: &[&str],
-) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<String>), String> {
+type AgentFlags = (Option<PathBuf>, Option<PathBuf>, Option<String>);
+
+fn parse_agent_flags(args: &[&str]) -> Result<AgentFlags, String> {
     let mut config_dir = None;
     let mut state_dir = None;
     let mut ipc = None;
