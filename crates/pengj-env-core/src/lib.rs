@@ -6,10 +6,13 @@
 pub mod bootstrap;
 pub mod broker;
 pub mod config;
+pub mod env_sync;
 pub mod ipc;
 pub mod log_rotator;
+pub mod pe_inspect;
 pub mod platform;
 pub mod runtime;
+pub mod shims;
 pub mod supervisor;
 pub mod updater;
 

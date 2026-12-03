@@ -16,8 +16,11 @@
   - 内置 `RotatingLogWriter`（自动按字节上限轮转）与本机 NDJSON IPC 控制面（Unix `0600` Socket / Loopback TCP）。
 - **原生跨平台桌面客户端（`pengj-env-gui`）**：
   - 独立于无头核心二进制（ADR-0006），按需启动、关闭即退出。
-  - 基于 `submodules/unbound-ui`（`unbound-platform` + `unbound-gpu` + `unbound-headless`）实现 Windows（Win32）与 Linux（Wayland / X11）原生 Vulkan 1.3 可交互窗口，内置 **Tasks / Logs / Config** 三页视图与明暗主题切换。
+  - 基于 `submodules/unbound-ui`（`unbound-platform` + `unbound-gpu` + `unbound-headless`）实现 Windows（Win32）与 Linux（Wayland / X11）原生 Vulkan 1.3 可交互窗口，内置 **Tasks / Logs / Env Sync / App Shims / Config / Bootstrap / System** 七页视图与明暗主题切换，支持在界面中直接预览环境变量差异、查看 PE 启发式主程序评分并带二次确认一键同步。
   - 当后台未启动时自动进入 `OfflineFallback` 离线只读降级模式，仍可浏览配置与落盘日志。
+- **声明式环境变量同步与 PE 感知增量启动器同步（ADR-0008）**：
+  - `[env.system]` / `[env.user]` 统一收口环境变量与 `PATH` 声明，支持任意顺序拓扑依赖展开（含循环检测）、`PATH` 合并去重与失效目录清理、以及系统级变量写入后自动清理用户级同名遮蔽（排除 `PATH`）；Windows 写注册表并发送 `WM_SETTINGCHANGE` 广播，Linux 生成 `environment.d/60-pengj-env.conf` 与可 `source` 的 POSIX `env.sh`；另提供 `pengj-env env import <yaml>` 一键转换旧 `environment_variables.yaml`。
+  - `[shims]` 淘汰零散 `exe_list.txt` / `exe_white_list.txt` 中间名单，内置纯 Rust 轻量 PE 感知评分（优先 `WINDOWS_GUI` 子系统与图标资源、规范化目录名相似度、路径深度与体积信号），绝大多数应用零配置命中，极少数场景通过 1 行 `pin`/`ignore`/`extra` 纠偏；基于受管清单执行增量 `DiffReconcile`，绝不误删 `_Shims` 中用户手工文件。
 - **免管理员一键安装与强制校验原子自更新（ADR-0007）**：
   - 提供 Windows（`install.ps1`）与 Linux（`install.sh`）一键安装脚本，以及内置 `pengj-env check-update` / `pengj-env self update` 命令，均强制校验 `SHA256SUMS.txt` 并成对原子替换双二进制。
 
@@ -111,6 +114,33 @@ profiles = ["desktop"]
 
 可选在同目录放置 `local.toml` 激活本机 profile（如 `profiles = ["desktop"]`）、覆盖变量或通过 `exclude_tasks = ["example-app"]` 在单台主机排除特定任务。
 
+可在 `config.toml` 或 `config.d/*.toml` 中声明 `[env]` 与 `[shims]`（均支持 `os` / `hosts` / `profiles` 条件过滤）：
+
+```toml
+[env]
+os = ["windows"]
+prune_missing_path = true
+clean_user_shadows = true
+
+[env.system.vars]
+CLI = 'Z:\_'
+GUI = 'Z:\-'
+NVM_HOME = '%CLI%\Node.js\nvm'
+
+[env.user]
+path = ['%GUI%\_Shims', '%NVM_HOME%']
+
+[shims]
+os = ["windows"]
+roots = ['%GUI%']
+launcher_type = "lnk"
+sync_start_menu = true
+# 仅在极少数软件自动识别需微调时填写：
+# ignore = ["OldBackup"]
+# [shims.pin]
+# MyComplexApp = "bin/main-gui.exe"
+```
+
 ## CLI 命令一览
 
 ```bash
@@ -136,6 +166,15 @@ pengj-env service
 pengj-env install --dry-run
 pengj-env install
 pengj-env uninstall
+
+# 声明式环境变量预览、同步与旧 YAML 迁移
+pengj-env env plan [--scope user|system|all] [--json]
+pengj-env env sync [--scope user|system|all] [--dry-run] [--json]
+pengj-env env import environment_variables.yaml
+
+# PE 感知便携应用发现与 Manifest 增量启动器同步
+pengj-env shims scan [--explain] [--json]
+pengj-env shims sync [--dry-run] [--json]
 
 # 检查更新与原子自更新
 pengj-env check-update [--json]

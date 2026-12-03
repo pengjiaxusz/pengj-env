@@ -15,9 +15,13 @@ use pengj_env_core::bootstrap::{
 };
 use pengj_env_core::broker::read_ipc_token;
 use pengj_env_core::config::{LoadContext, load_from_dir};
+use pengj_env_core::env_sync::{
+    EnvChangeKind, EnvScope, SystemEnvStore, apply_env_sync as core_apply_env_sync, plan_env_sync,
+};
 use pengj_env_core::ipc::{IpcRequest, IpcResponse, default_ipc_endpoint, send_ipc_request};
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
+use pengj_env_core::shims::{ShimActionKind, SystemShimBackend, apply_shim_sync, discover_apps};
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::updater::{
     DEFAULT_GITHUB_REPO, SelfUpdateOptions, SystemArchiveExtractor, SystemReleaseTransport,
@@ -108,6 +112,27 @@ pub struct UpdateCheckView {
     pub release_url: String,
 }
 
+/// 面向环境变量页的差异预览或同步执行摘要（对应 `env plan` / `env sync`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvSyncPreviewView {
+    pub scope: EnvScope,
+    pub dry_run: bool,
+    pub summary: String,
+    pub change_count: usize,
+    pub lines: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// 面向应用启动器页的扫描或增量同步摘要（对应 `shims scan` / `shims sync`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimsPreviewView {
+    pub dry_run: bool,
+    pub summary: String,
+    pub item_count: usize,
+    pub lines: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// 聚合 `Agent` + `Service` 与本地只读配置后的完整快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AggregatedStatus {
@@ -177,6 +202,26 @@ pub trait ControlPlaneClient: Send + Sync {
     /// 预览或执行原子自更新（对应 `self update`）。
     fn self_update(&self, _dry_run: bool, _force: bool, _restart: bool) -> Result<String, String> {
         Err(String::from("self-update is not supported by this client"))
+    }
+
+    /// 预览声明式 `[env]` 变更计划（对应 `pengj-env env plan`）。
+    fn preview_env_sync(&self, _scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
+        Err(String::from("env preview is not supported by this client"))
+    }
+
+    /// 执行声明式 `[env]` 同步（对应 `pengj-env env sync`）。
+    fn apply_env_sync(&self, _scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
+        Err(String::from("env sync is not supported by this client"))
+    }
+
+    /// 扫描便携应用目录并输出可解释评分（对应 `pengj-env shims scan --explain`）。
+    fn scan_shims(&self) -> Result<ShimsPreviewView, String> {
+        Err(String::from("shims scan is not supported by this client"))
+    }
+
+    /// 预览或执行增量启动器同步（对应 `pengj-env shims sync`）。
+    fn sync_shims(&self, _dry_run: bool) -> Result<ShimsPreviewView, String> {
+        Err(String::from("shims sync is not supported by this client"))
     }
 }
 
@@ -600,6 +645,160 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             report.target_tag,
             report.replaced_files.len()
         ))
+    }
+
+    fn preview_env_sync(&self, scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
+        let ctx = LoadContext::from_host(self.config_dir.clone(), self.state_dir.clone());
+        let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+        let store = SystemEnvStore::new();
+        let plan = plan_env_sync(&loaded.env, &loaded.expansion_vars, scope, &store)
+            .map_err(|e| e.to_string())?;
+        let lines = plan
+            .changes
+            .iter()
+            .map(|ch| {
+                let tag = match ch.kind {
+                    EnvChangeKind::Add => "ADD",
+                    EnvChangeKind::Update => "SET",
+                    EnvChangeKind::UpdatePath => "PATH",
+                    EnvChangeKind::RemoveShadow => "DEL-SHADOW",
+                };
+                let val = ch.new_value.as_deref().unwrap_or("<removed>");
+                format!("[{tag}][{}] {} = {val}", ch.scope.as_str(), ch.key)
+            })
+            .collect();
+        let summary = format!(
+            "Env plan ({scope:?}, {:?}): {} change(s), {} unchanged",
+            plan.platform,
+            plan.changes.len(),
+            plan.unchanged_count
+        );
+        Ok(EnvSyncPreviewView {
+            scope,
+            dry_run: true,
+            summary,
+            change_count: plan.changes.len(),
+            lines,
+            warnings: plan.warnings,
+        })
+    }
+
+    fn apply_env_sync(&self, scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
+        let ctx = LoadContext::from_host(self.config_dir.clone(), self.state_dir.clone());
+        let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+        let store = SystemEnvStore::new();
+        let report = core_apply_env_sync(&loaded.env, &loaded.expansion_vars, scope, false, &store)
+            .map_err(|e| e.to_string())?;
+        let lines = report
+            .plan
+            .changes
+            .iter()
+            .map(|ch| {
+                let tag = match ch.kind {
+                    EnvChangeKind::Add => "ADD",
+                    EnvChangeKind::Update => "SET",
+                    EnvChangeKind::UpdatePath => "PATH",
+                    EnvChangeKind::RemoveShadow => "DEL-SHADOW",
+                };
+                let val = ch.new_value.as_deref().unwrap_or("<removed>");
+                format!("[{tag}][{}] {} = {val}", ch.scope.as_str(), ch.key)
+            })
+            .collect();
+        let summary = format!(
+            "Env synced ({scope:?}): applied={} broadcasted={}",
+            report.applied_count, report.broadcasted
+        );
+        Ok(EnvSyncPreviewView {
+            scope,
+            dry_run: false,
+            summary,
+            change_count: report.applied_count,
+            lines,
+            warnings: report.plan.warnings,
+        })
+    }
+
+    fn scan_shims(&self) -> Result<ShimsPreviewView, String> {
+        let ctx = LoadContext::from_host(self.config_dir.clone(), self.state_dir.clone());
+        let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+        let caps = HostBackend.capabilities();
+        let report = discover_apps(&loaded.shims, &loaded.expansion_vars, caps.platform)
+            .map_err(|e| e.to_string())?;
+        let lines = report
+            .apps
+            .iter()
+            .map(|app| {
+                let why = if app.reasons.is_empty() {
+                    String::from("auto")
+                } else {
+                    app.reasons.join(", ")
+                };
+                format!(
+                    "{} -> {} (score={}, {why})",
+                    app.shim_name,
+                    app.executable.display(),
+                    app.score
+                )
+            })
+            .collect();
+        let summary = format!(
+            "Scanned {} app(s) across {} root(s)",
+            report.apps.len(),
+            report.roots.len()
+        );
+        Ok(ShimsPreviewView {
+            dry_run: true,
+            summary,
+            item_count: report.apps.len(),
+            lines,
+            warnings: report.warnings,
+        })
+    }
+
+    fn sync_shims(&self, dry_run: bool) -> Result<ShimsPreviewView, String> {
+        let ctx = LoadContext::from_host(self.config_dir.clone(), self.state_dir.clone());
+        let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+        let backend = SystemShimBackend::new();
+        let report = apply_shim_sync(
+            &loaded.shims,
+            &loaded.expansion_vars,
+            &self.state_dir,
+            dry_run,
+            &backend,
+        )
+        .map_err(|e| e.to_string())?;
+        let lines = report
+            .plan
+            .items
+            .iter()
+            .map(|item| {
+                let tag = match item.action {
+                    ShimActionKind::Create => "CREATE",
+                    ShimActionKind::Update => "UPDATE",
+                    ShimActionKind::Remove => "REMOVE",
+                    ShimActionKind::Keep => "KEEP",
+                    ShimActionKind::SkipStartMenu => "SKIP",
+                };
+                format!("[{tag}] {} ({})", item.file_name, item.reason)
+            })
+            .collect();
+        let mode = if dry_run { "preview" } else { "synced" };
+        let summary = format!(
+            "Shims {mode} ({:?}): +{} ~{} -{} ={} skip={}",
+            report.plan.launcher_type,
+            report.created,
+            report.updated,
+            report.removed,
+            report.kept,
+            report.skipped
+        );
+        Ok(ShimsPreviewView {
+            dry_run,
+            summary,
+            item_count: report.plan.items.len(),
+            lines,
+            warnings: report.plan.warnings,
+        })
     }
 }
 

@@ -205,6 +205,9 @@ mod tests {
             },
             active_profiles: BTreeSet::new(),
             tasks: vec![task],
+            env: crate::env_sync::EnvSyncConfig::default(),
+            shims: crate::shims::ShimsConfig::default(),
+            expansion_vars: std::collections::BTreeMap::new(),
         }
     }
 

@@ -30,6 +30,20 @@ _避免使用_：Machine-config, env-tag, preset
 用于判定前置受管任务已具备对外服务能力的轻量检查（如 TCP 端口连通或一次性脚本正常退出），供下游依赖任务按序启动。
 _避免使用_：Healthcheck, wait-hook, ping
 
+### 环境变量与启动器
+
+**EnvSync（声明式环境变量同步）**：
+将声明在 `config.toml` / `config.d/*.toml` 中 `[env]` 节的系统级与用户级环境变量及 `PATH` 列表按拓扑依赖展开、去重、清理失效目录与用户遮蔽覆盖后，安全同步至宿主系统（Windows 注册表与 `WM_SETTINGCHANGE` 广播，Linux `environment.d` 与 POSIX shell 环境文件）的显式运维流程。
+_避免使用_：Env-script, reg-sync, yaml-env
+
+**AppDiscovery（主程序启发式发现）**：
+在声明的便携软件根目录中递归识别程序文件夹，结合纯 Rust PE 子系统/图标资源特征、规范化名称相似度、路径深度与体积信号，并叠加声明式 `pin`/`ignore`/`extra` 覆盖，自动定位每个应用主可执行文件并输出可解释评分的发现过程。
+_避免使用_：Exe-finder, white-list-scan, exe-list
+
+**ShimSync（增量启动器同步）**：
+基于 `AppDiscovery` 结果与受管清单（Managed Manifest）执行增量 `DiffReconcile`（创建、更新、删除、保留）的启动器运维流程；在保护用户手工文件的前提下维护 `_Shims` 启动器（Windows `.lnk`/`.cmd`/`.ps1`/`.vbs`/symlink 与开始菜单/可选开机自启同步，Linux wrapper/symlink）。
+_避免使用_：Lnk-generator, rmtree-shims, shortcut-script
+
 ### 运行时与守护
 
 **Service（系统服务）**：
@@ -53,7 +67,7 @@ _避免使用_：Runner, launcher, watchdog
 _避免使用_：Dead, crashed, paused
 
 **DiffReconcile（差异收敛）**：
-配置热重载时仅对配置指纹发生变化的受管任务执行启停更新，保持未变更运行实例不受干扰的调度策略。
+配置热重载时仅对配置指纹发生变化的受管任务执行启停更新，保持未变更运行实例不受干扰的调度策略；同样适用于 `ShimSync` 对受管启动器的最小增量更新。
 _避免使用_：Full-reload, resync, restart-all
 
 ### 分发与自更新

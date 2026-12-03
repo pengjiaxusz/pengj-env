@@ -251,6 +251,29 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
     match state.page {
         NavPage::Tasks => build_tasks_page(&mut b, state, list_rect, colors),
         NavPage::Logs => build_logs_page(&mut b, state, list_rect, colors),
+        NavPage::Env => build_info_list_page(
+            &mut b,
+            &[
+                format!("Env Scope: {:?}", state.env_scope),
+                state.env_preview.as_ref().map_or_else(
+                    || String::from("Env Preview: not loaded"),
+                    |p| p.summary.clone(),
+                ),
+            ],
+            list_rect,
+            colors,
+            "EnvRow",
+        ),
+        NavPage::Shims => build_info_list_page(
+            &mut b,
+            &[state.shims_preview.as_ref().map_or_else(
+                || String::from("Shims Preview: not loaded"),
+                |p| p.summary.clone(),
+            )],
+            list_rect,
+            colors,
+            "ShimsRow",
+        ),
         NavPage::Config => build_info_list_page(
             &mut b,
             &[
@@ -601,6 +624,8 @@ mod tests {
                 for page in [
                     NavPage::Tasks,
                     NavPage::Logs,
+                    NavPage::Env,
+                    NavPage::Shims,
                     NavPage::Config,
                     NavPage::Bootstrap,
                     NavPage::System,
@@ -608,6 +633,21 @@ mod tests {
                     let mut state = populated_state(offline);
                     state.theme = theme;
                     state.page = page;
+                    state.env_preview = Some(crate::client::EnvSyncPreviewView {
+                        scope: pengj_env_core::env_sync::EnvScope::All,
+                        dry_run: true,
+                        summary: String::from("Env plan (All, Linux): 1 change(s), 0 unchanged"),
+                        change_count: 1,
+                        lines: vec![String::from("[ADD][user] DEMO = /tmp/demo")],
+                        warnings: Vec::new(),
+                    });
+                    state.shims_preview = Some(crate::client::ShimsPreviewView {
+                        dry_run: true,
+                        summary: String::from("Shims preview (Wrapper): +1 ~0 -0 =0 skip=0"),
+                        item_count: 1,
+                        lines: vec![String::from("[CREATE] DemoApp (new discovered app)")],
+                        warnings: Vec::new(),
+                    });
 
                     let report = verify_layout(&state, DEFAULT_VIEWPORT);
                     assert!(

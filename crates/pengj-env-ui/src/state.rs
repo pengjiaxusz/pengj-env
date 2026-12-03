@@ -3,20 +3,24 @@
 use serde::{Deserialize, Serialize};
 
 use pengj_env_core::RuntimeScope;
+use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
 
 use crate::client::{
     AggregatedStatus, BootstrapPreviewView, BootstrapStepView, ConfigOverview, DoctorSummary,
-    PlanItemView, ScopeConnectionState, TaskViewItem, UpdateCheckView,
+    EnvSyncPreviewView, PlanItemView, ScopeConnectionState, ShimsPreviewView, TaskViewItem,
+    UpdateCheckView,
 };
 
-/// 桌面客户端五大主导航页（完整覆盖 CLI 功能域）。
+/// 桌面客户端七大主导航页（完整覆盖 CLI 含 EnvSync / ShimSync 全部功能域）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavPage {
     #[default]
     Tasks,
     Logs,
+    Env,
+    Shims,
     Config,
     Bootstrap,
     System,
@@ -64,6 +68,8 @@ pub enum ConfirmAction {
     InstallBootstrap { system_scope: bool },
     UninstallBootstrap { system_scope: bool },
     SelfUpdate,
+    SyncEnv { scope: EnvScope },
+    SyncShims,
 }
 
 impl ConfirmAction {
@@ -86,6 +92,8 @@ impl ConfirmAction {
                 system_scope: false,
             } => "Click again to confirm uninstalling User OS bootstrap",
             Self::SelfUpdate => "Click again to confirm atomic self-update",
+            Self::SyncEnv { .. } => "Click again to confirm syncing environment variables",
+            Self::SyncShims => "Click again to confirm syncing managed shims",
         }
     }
 }
@@ -116,6 +124,9 @@ pub struct UiState {
     pub validation_summary: Option<String>,
     pub update_status: Option<UpdateCheckView>,
     pub update_preview: Option<String>,
+    pub env_scope: EnvScope,
+    pub env_preview: Option<EnvSyncPreviewView>,
+    pub shims_preview: Option<ShimsPreviewView>,
     pub pending_confirm: Option<ConfirmAction>,
     pub feedback: Option<FeedbackBanner>,
 }
@@ -149,6 +160,9 @@ impl Default for UiState {
             validation_summary: None,
             update_status: None,
             update_preview: None,
+            env_scope: EnvScope::All,
+            env_preview: None,
+            shims_preview: None,
             pending_confirm: None,
             feedback: None,
         }
@@ -174,6 +188,9 @@ pub enum UiAction {
     SetBootstrapPreview(BootstrapPreviewView),
     SetUpdateStatus(UpdateCheckView),
     SetUpdatePreview(String),
+    SetEnvScope(EnvScope),
+    SetEnvPreview(EnvSyncPreviewView),
+    SetShimsPreview(ShimsPreviewView),
     SetPendingConfirm(Option<ConfirmAction>),
     SetFeedback(FeedbackBanner),
     ClearFeedback,
@@ -265,6 +282,12 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         UiAction::SetBootstrapPreview(preview) => state.bootstrap_preview = Some(preview),
         UiAction::SetUpdateStatus(update) => state.update_status = Some(update),
         UiAction::SetUpdatePreview(preview) => state.update_preview = Some(preview),
+        UiAction::SetEnvScope(scope) => {
+            state.env_scope = scope;
+            state.pending_confirm = None;
+        }
+        UiAction::SetEnvPreview(preview) => state.env_preview = Some(preview),
+        UiAction::SetShimsPreview(preview) => state.shims_preview = Some(preview),
         UiAction::SetPendingConfirm(confirm) => state.pending_confirm = confirm,
         UiAction::SetFeedback(banner) => state.feedback = Some(banner),
         UiAction::ClearFeedback => state.feedback = None,
@@ -446,5 +469,31 @@ mod tests {
             UiAction::ApplyStatus(Box::new(sample_status(true))),
         );
         assert!(!state.controls_enabled());
+
+        reduce(&mut state, UiAction::Navigate(NavPage::Env));
+        assert_eq!(state.page, NavPage::Env);
+        reduce(&mut state, UiAction::SetEnvScope(EnvScope::User));
+        assert_eq!(state.env_scope, EnvScope::User);
+        reduce(
+            &mut state,
+            UiAction::SetPendingConfirm(Some(ConfirmAction::SyncEnv {
+                scope: EnvScope::User,
+            })),
+        );
+        assert!(
+            ConfirmAction::SyncEnv {
+                scope: EnvScope::User
+            }
+            .prompt_label()
+            .contains("environment variables")
+        );
+        reduce(&mut state, UiAction::Navigate(NavPage::Shims));
+        assert_eq!(state.page, NavPage::Shims);
+        assert_eq!(state.pending_confirm, None);
+        assert!(
+            ConfirmAction::SyncShims
+                .prompt_label()
+                .contains("managed shims")
+        );
     }
 }

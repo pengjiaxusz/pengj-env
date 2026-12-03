@@ -750,6 +750,9 @@ mod tests {
             runtime: RuntimeSettings::default(),
             active_profiles: BTreeSet::new(),
             tasks,
+            env: crate::env_sync::EnvSyncConfig::default(),
+            shims: crate::shims::ShimsConfig::default(),
+            expansion_vars: std::collections::BTreeMap::new(),
         }
     }
 
