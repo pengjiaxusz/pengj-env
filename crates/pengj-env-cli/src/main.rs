@@ -1,7 +1,7 @@
 //! `pengj-env` 跨 Windows 与 Linux 的统一命令行与运行时入口。
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +24,6 @@ use pengj_env_core::ipc::{
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_core::runtime::AgentRuntime;
-use pengj_env_ui::{UiShellConfig, bootstrap_status};
 
 /// 常驻 Agent/Service 主循环的单步调度间隔。
 const AGENT_STEP_INTERVAL: Duration = Duration::from_millis(50);
@@ -93,7 +92,9 @@ enum Command {
         state_dir: Option<PathBuf>,
         ipc: Option<String>,
     },
-    Ui,
+    Ui {
+        args: Vec<String>,
+    },
     Doctor,
 }
 
@@ -171,7 +172,9 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
                 ipc,
             })
         }
-        "ui" => Ok(Command::Ui),
+        "ui" => Ok(Command::Ui {
+            args: rest.iter().map(|s| (*s).to_string()).collect(),
+        }),
         "doctor" => Ok(Command::Doctor),
         other => Err(format!("unknown subcommand: {other}")),
     }
@@ -832,19 +835,57 @@ fn execute(command: Command) -> Result<String, String> {
             server.join();
             Ok(format!("agent stopped gracefully (ipc={bound})"))
         }
-        Command::Ui => {
-            let status = bootstrap_status(&UiShellConfig::default());
-            Ok(format!(
-                "ui shell ready={} framework={} platform={:?}",
-                status.ready, status.ui_framework, status.platform
-            ))
-        }
+        Command::Ui { args } => launch_gui_binary(&args),
         Command::Doctor => Ok(format!(
             "doctor ok: backend={} config_dir={} state_dir={}",
             backend.name(),
             paths.config_dir.display(),
             paths.state_dir.display()
         )),
+    }
+}
+
+/// 按平台查找与 `pengj-env` 同目录的独立桌面二进制 `pengj-env-gui`，找不到时回退 PATH 名称。
+fn resolve_gui_binary(current_exe: Option<&Path>) -> PathBuf {
+    let bin_name = if cfg!(target_os = "windows") {
+        "pengj-env-gui.exe"
+    } else {
+        "pengj-env-gui"
+    };
+    if let Some(exe) = current_exe
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+/// 按需拉起独立桌面二进制 `pengj-env-gui` 并透传全部参数（ADR-0006）。
+fn launch_gui_binary(pass_args: &[String]) -> Result<String, String> {
+    let current = env::current_exe().ok();
+    let gui_bin = resolve_gui_binary(current.as_deref());
+    let output = std::process::Command::new(&gui_bin)
+        .args(pass_args)
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to launch desktop client `{}`: {err} (build with `cargo build -p pengj-env-ui --bin pengj-env-gui`)",
+                gui_bin.display()
+            )
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        Err(if stderr.is_empty() {
+            format!("pengj-env-gui exited with status {}", output.status)
+        } else {
+            stderr
+        })
     }
 }
 
@@ -1339,5 +1380,34 @@ privilege = "elevated"
         assert!(shutdown_out.contains("shutting down"));
         assert!(stop.load(Ordering::SeqCst));
         server.join();
+    }
+
+    #[test]
+    fn resolves_sibling_gui_binary_and_passes_through_ui_args() {
+        let parsed =
+            parse_command(&["ui", "--headless-check", "--theme", "light"]).expect("parse ui");
+        assert_eq!(
+            parsed,
+            Command::Ui {
+                args: vec![
+                    String::from("--headless-check"),
+                    String::from("--theme"),
+                    String::from("light"),
+                ]
+            }
+        );
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let fake_cli = tmp.path().join("pengj-env");
+        let bin_name = if cfg!(target_os = "windows") {
+            "pengj-env-gui.exe"
+        } else {
+            "pengj-env-gui"
+        };
+        let fake_gui = tmp.path().join(bin_name);
+        fs::write(&fake_gui, b"placeholder").expect("write sibling gui");
+
+        let resolved = resolve_gui_binary(Some(&fake_cli));
+        assert_eq!(resolved, fake_gui);
     }
 }

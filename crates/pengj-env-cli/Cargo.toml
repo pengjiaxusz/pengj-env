@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Unified CLI, service, agent, and UI entry point for pengj-env"
+description = "Headless unified CLI, service, and agent entry point for pengj-env"
 
 [[bin]]
 name = "pengj-env"
@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 pengj-env-core.workspace = true
-pengj-env-ui.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
