@@ -18,17 +18,22 @@
   - 独立于无头核心二进制（ADR-0006），按需启动、关闭即退出。
   - 基于 `submodules/unbound-ui`（`unbound-platform` + `unbound-gpu` + `unbound-headless`）实现 Windows（Win32）与 Linux（Wayland / X11）原生 Vulkan 1.3 可交互窗口，内置 **Tasks / Logs / Config** 三页视图与明暗主题切换。
   - 当后台未启动时自动进入 `OfflineFallback` 离线只读降级模式，仍可浏览配置与落盘日志。
+- **免管理员一键安装与强制校验原子自更新（ADR-0007）**：
+  - 提供 Windows（`install.ps1`）与 Linux（`install.sh`）一键安装脚本，以及内置 `pengj-env check-update` / `pengj-env self update` 命令，均强制校验 `SHA256SUMS.txt` 并成对原子替换双二进制。
 
 ## 工作区结构
 
 ```text
 pengj-env/
 ├── crates/
-│   ├── pengj-env-core/      # 声明式配置引擎、Supervisor、IPC、ElevationBroker 与 bootstrap
+│   ├── pengj-env-core/      # 声明式配置引擎、Supervisor、IPC、ElevationBroker、bootstrap 与自更新引擎
 │   ├── pengj-env-cli/       # 无头 CLI / Agent / Service 统一入口（pengj-env）
 │   └── pengj-env-ui/        # 独立跨平台桌面客户端（pengj-env-gui，基于 unbound-ui）
+├── tools/
+│   ├── install.ps1          # Windows 免管理员一键安装脚本
+│   └── install.sh           # Linux 免管理员一键安装脚本
 ├── docs/
-│   └── adr/                 # 架构决策记录（ADR-0001 ~ ADR-0006）
+│   └── adr/                 # 架构决策记录（ADR-0001 ~ ADR-0007）
 ├── submodules/
 │   └── unbound-ui/          # 自研跨平台 GPU UI 框架子模块
 ├── GLOSSARY.md              # 领域统一语言词汇表
@@ -36,6 +41,33 @@ pengj-env/
 ```
 
 ## 快速开始
+
+### 一键安装（推荐）
+
+免管理员权限，自动下载对应架构压缩包、强制校验 `SHA256SUMS.txt`，并将 `pengj-env` 与 `pengj-env-gui` 成对安装至用户数据目录（支持 `PENGJ_ENV_INSTALL_DIR` 与 `PENGJ_ENV_VERSION` 覆盖）：
+
+```powershell
+# Windows (PowerShell，默认安装至 %LOCALAPPDATA%\pengj-env\bin 并自动写入用户 PATH)
+irm https://github.com/pengjiaxusz/pengj-env/releases/latest/download/install.ps1 | iex
+```
+
+```sh
+# Linux (x86_64 / arm64，默认安装至 ${XDG_DATA_HOME:-~/.local/share}/pengj-env/bin)
+curl -fsSL https://github.com/pengjiaxusz/pengj-env/releases/latest/download/install.sh | sh
+```
+
+### 检查与自我更新
+
+已安装后无需再次运行安装脚本，直接使用内置显式命令升级（同步原子替换同目录下的 `pengj-env` 与 `pengj-env-gui`，默认不打断运行中的 `Agent`/`Service`）：
+
+```bash
+pengj-env check-update                            # 检查是否存在新版本
+pengj-env check-update --json                     # 输出 JSON（适合脚本消费）
+pengj-env self update                             # 下载最新 Release、校验 SHA-256 并原子替换双二进制
+pengj-env self update --dry-run                   # 预览目标版本与替换目录，不修改磁盘
+pengj-env self update --version v0.2.0 --force    # 指定版本安装或回滚
+pengj-env self update --restart                   # 更新完成后向在线的用户态 Agent 发送优雅重启信号
+```
 
 ### 从源码构建
 
@@ -104,6 +136,10 @@ pengj-env service
 pengj-env install --dry-run
 pengj-env install
 pengj-env uninstall
+
+# 检查更新与原子自更新
+pengj-env check-update [--json]
+pengj-env self update [--version <tag>] [--force] [--dry-run] [--restart]
 ```
 
 ## 桌面客户端（`pengj-env-gui`）
@@ -128,7 +164,7 @@ pengj-env ui --headless-check
   ```bash
   gh pr merge release-please--branches--main --squash
   ```
-  合并后将自动打 tag、同时构建并打包 Windows（`x86_64` / `arm64`）与 Linux（`x86_64` / `arm64`）的 `pengj-env` + `pengj-env-gui` 便携压缩包上传至 GitHub Release，并自动同步 `Cargo.lock`。
+  合并后将自动打 tag、同时构建并打包 Windows（`x86_64` / `arm64`）与 Linux（`x86_64` / `arm64`）的 `pengj-env` + `pengj-env-gui` 便携压缩包，生成 `SHA256SUMS.txt` 并连同 `install.ps1` / `install.sh` 一并上传至 GitHub Release，最后自动同步 `Cargo.lock`。
 
 ## 许可证
 
