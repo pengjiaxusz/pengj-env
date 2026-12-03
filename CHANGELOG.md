@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.2.0...v0.3.0) (2026-12-03)
+
+
+### Features
+
+* **dist:** 实现免管理员一键安装脚本与强制校验原子自更新（ADR-0007） ([#25](https://github.com/pengjiaxusz/pengj-env/issues/25)) ([3aa00f4](https://github.com/pengjiaxusz/pengj-env/commit/3aa00f4f214e854a885712fc0ec984577c24c975))
+
 ## [0.2.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.1.0...v0.2.0) (2026-12-03)
 
 
