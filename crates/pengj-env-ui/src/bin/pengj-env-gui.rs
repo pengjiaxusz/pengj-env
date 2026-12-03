@@ -91,13 +91,15 @@ fn parse_args(args: &[&str]) -> Result<GuiArgs, String> {
                 i += 2;
             }
             "--page" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| String::from("--page requires tasks|logs|config"))?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    String::from("--page requires tasks|logs|config|bootstrap|system")
+                })?;
                 parsed.page = match *val {
                     "tasks" => NavPage::Tasks,
                     "logs" => NavPage::Logs,
                     "config" => NavPage::Config,
+                    "bootstrap" => NavPage::Bootstrap,
+                    "system" => NavPage::System,
                     other => return Err(format!("invalid --page value: {other}")),
                 };
                 i += 2;
@@ -130,7 +132,7 @@ fn usage() -> &'static str {
        --state-dir <dir>        Override state/log directory\n\
        --agent-ipc <endpoint>   Override Agent IPC endpoint\n\
        --service-ipc <endpoint> Override Service IPC endpoint\n\
-       --page <tasks|logs|config> Initial navigation page\n\
+       --page <tasks|logs|config|bootstrap|system> Initial navigation page\n\
        --theme <dark|light>     Initial color theme\n\
        --headless-check         Run unbound-headless layout verification and print JSON report\n\
        -V, --version            Print version\n\
@@ -169,7 +171,7 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
         theme: args.theme,
         ..UiState::default()
     };
-    reduce(&mut state, UiAction::ApplyStatus(status));
+    reduce(&mut state, UiAction::ApplyStatus(Box::new(status)));
 
     if let Some(selected) = state.selected_task.clone()
         && let Some(task) = state.tasks.iter().find(|t| t.name == selected)
@@ -187,7 +189,13 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
     if args.headless_check {
         let mut page_reports = Vec::new();
         let mut all_clean = true;
-        for page in [NavPage::Tasks, NavPage::Logs, NavPage::Config] {
+        for page in [
+            NavPage::Tasks,
+            NavPage::Logs,
+            NavPage::Config,
+            NavPage::Bootstrap,
+            NavPage::System,
+        ] {
             let mut probe_state = state.clone();
             probe_state.page = page;
             let report = verify_layout(&probe_state, DEFAULT_VIEWPORT);
@@ -267,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_check_verifies_all_three_pages_and_outputs_clean_json() {
+    fn headless_check_verifies_all_five_pages_and_outputs_clean_json() {
         let tmp = TempDir::new().expect("create temp dir");
         let cfg_dir = tmp.path().join("cfg");
         let state_dir = tmp.path().join("state");
@@ -300,6 +308,6 @@ kind = "daemon"
         assert_eq!(val["all_clean"], true);
         assert_eq!(val["offline_fallback"], true);
         assert_eq!(val["task_count"], 1);
-        assert_eq!(val["pages"].as_array().expect("pages array").len(), 3);
+        assert_eq!(val["pages"].as_array().expect("pages array").len(), 5);
     }
 }

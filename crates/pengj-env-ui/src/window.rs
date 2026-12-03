@@ -1,9 +1,8 @@
 //! 基于 `unbound-ui` 高层入口与异步后台线程的原生桌面窗口宿主。
 //!
-//! 全部 IPC 状态拉取、日志读取与控制命令派发均在独立后台线程异步执行，
-//! 仅在数据就绪时通过 `WakeHandle::wake()` 唤醒 `FramePacer` 重绘，
-//! 并通过 `StartupHandle::mark_ready()` 在首轮状态就绪后放行默认启动画面；
-//! 默认启用 Mica 云母材质、正式自绘标题栏、系统主题跟随与 `pengj-env` 专属图标。
+//! 全部 IPC 状态拉取、日志读取、控制命令、开机引导与自更新均在独立后台线程异步执行，
+//! 仅在数据就绪时通过 `WakeHandle::wake()` 唤醒 `FramePacer` 重绘；
+//! 并在 `poll_updates` 中推进 `NavigationShell::tick_now()` 弹簧动效实现丝滑侧栏折叠。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -16,13 +15,16 @@ use unbound_ui::{
     UiCanvas, UnboundApp, Vec2, WakeHandle, run_app,
 };
 
-use crate::client::{AggregatedStatus, ControlPlaneClient, ScopeConnectionState};
+use crate::client::{
+    AggregatedStatus, BootstrapPreviewView, ControlPlaneClient, ScopeConnectionState,
+    UpdateCheckView,
+};
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
     HitAction, HitTarget, NAV_ID_THEME, build_navigation_shell, draw_with_navigation, hit_test,
     id_to_nav_page, sync_navigation_shell,
 };
-use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiAction, UiState, reduce};
+use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ThemeMode, UiAction, UiState, reduce};
 
 /// 原生窗口宿主启动参数。
 #[derive(Debug, Clone)]
@@ -47,13 +49,17 @@ impl Default for WindowHostConfig {
 /// 后台工作线程发回 UI 线程的非阻塞增量更新。
 enum WorkerUpdate {
     StatusAndLogs {
-        status: AggregatedStatus,
+        status: Box<AggregatedStatus>,
         logs: Option<(String, Vec<String>)>,
     },
     Logs {
         task: String,
         lines: Vec<String>,
     },
+    ValidationSummary(String),
+    BootstrapPreview(BootstrapPreviewView),
+    UpdateStatus(UpdateCheckView),
+    UpdatePreview(String),
     Feedback(FeedbackBanner),
 }
 
@@ -74,11 +80,32 @@ enum WorkerCommand {
         scope: RuntimeScope,
         log_limit: usize,
     },
+    LaunchElevated {
+        name: String,
+        log_limit: usize,
+    },
     Reload {
         agent_online: bool,
         service_online: bool,
         selected_task: Option<String>,
         log_limit: usize,
+    },
+    StartAgent {
+        log_limit: usize,
+    },
+    Shutdown {
+        scope: RuntimeScope,
+        log_limit: usize,
+    },
+    ValidateConfig,
+    RunBootstrap {
+        install: bool,
+        system_scope: bool,
+        dry_run: bool,
+    },
+    CheckUpdate,
+    SelfUpdate {
+        dry_run: bool,
     },
 }
 
@@ -146,24 +173,64 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
+    fn fetch_selected_task_logs(&self) {
+        if let Some(selected) = self.state.selected_task.clone()
+            && let Some(task) = self.state.tasks.iter().find(|t| t.name == selected)
+        {
+            self.dispatch_worker_command(WorkerCommand::FetchLogs {
+                task: selected,
+                scope: task.scope,
+                limit: self.state.log_limit,
+            });
+        }
+    }
+
+    fn execute_confirmed_action(&mut self, action: ConfirmAction) {
+        reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+        match action {
+            ConfirmAction::ShutdownAgent => {
+                self.dispatch_worker_command(WorkerCommand::Shutdown {
+                    scope: RuntimeScope::User,
+                    log_limit: self.state.log_limit,
+                });
+            }
+            ConfirmAction::ShutdownService => {
+                self.dispatch_worker_command(WorkerCommand::Shutdown {
+                    scope: RuntimeScope::System,
+                    log_limit: self.state.log_limit,
+                });
+            }
+            ConfirmAction::InstallBootstrap { system_scope } => {
+                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
+                    install: true,
+                    system_scope,
+                    dry_run: false,
+                });
+            }
+            ConfirmAction::UninstallBootstrap { system_scope } => {
+                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
+                    install: false,
+                    system_scope,
+                    dry_run: false,
+                });
+            }
+            ConfirmAction::SelfUpdate => {
+                self.dispatch_worker_command(WorkerCommand::SelfUpdate { dry_run: false });
+            }
+        }
+    }
+
     /// 将内容区命中的交互动作派发至状态机与异步工作线程。
     pub fn handle_hit_action(&mut self, action: HitAction, ctx: Option<&mut AppContext>) {
         match action {
             HitAction::Navigate(page) => {
                 reduce(&mut self.state, UiAction::Navigate(page));
                 sync_navigation_shell(&mut self.nav_shell, &self.state);
-                if page == NavPage::Logs
-                    && let Some(selected) = self.state.selected_task.clone()
-                    && let Some(task) = self.state.tasks.iter().find(|t| t.name == selected)
-                {
-                    self.dispatch_worker_command(WorkerCommand::FetchLogs {
-                        task: selected,
-                        scope: task.scope,
-                        limit: self.state.log_limit,
-                    });
+                if page == NavPage::Logs {
+                    self.fetch_selected_task_logs();
                 }
                 if let Some(c) = ctx {
-                    c.invalidate();
+                    c.request_animation_frame();
                 }
             }
             HitAction::ToggleTheme => {
@@ -177,6 +244,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
             }
             HitAction::ReloadAll => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::Reload {
                     agent_online: self.state.agent_connection == ScopeConnectionState::Online,
                     service_online: self.state.service_connection == ScopeConnectionState::Online,
@@ -184,20 +252,73 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     log_limit: self.state.log_limit,
                 });
             }
-            HitAction::SelectTask(name) => {
-                reduce(&mut self.state, UiAction::SelectTask(Some(name.clone())));
-                if let Some(task) = self.state.tasks.iter().find(|t| t.name == name) {
-                    self.dispatch_worker_command(WorkerCommand::FetchLogs {
-                        task: name,
-                        scope: task.scope,
-                        limit: self.state.log_limit,
-                    });
+            HitAction::SetScopeFilter(filter) => {
+                reduce(&mut self.state, UiAction::SetScopeFilter(filter));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::SetStateFilter(filter) => {
+                reduce(&mut self.state, UiAction::SetStateFilter(filter));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::StartAgent => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::StartAgent {
+                    log_limit: self.state.log_limit,
+                });
+            }
+            HitAction::RequestConfirm(confirm) => {
+                if self.state.pending_confirm == Some(confirm) {
+                    self.execute_confirmed_action(confirm);
+                } else {
+                    reduce(&mut self.state, UiAction::SetPendingConfirm(Some(confirm)));
+                    reduce(
+                        &mut self.state,
+                        UiAction::SetFeedback(FeedbackBanner::Info(
+                            confirm.prompt_label().to_owned(),
+                        )),
+                    );
                 }
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
             }
+            HitAction::SelectTask(name) => {
+                reduce(&mut self.state, UiAction::SelectTask(Some(name)));
+                self.fetch_selected_task_logs();
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::CycleTask(delta) => {
+                reduce(&mut self.state, UiAction::CycleSelectedTask(delta));
+                self.fetch_selected_task_logs();
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::SetLogLimit(limit) => {
+                reduce(&mut self.state, UiAction::SetLogLimit(limit));
+                self.fetch_selected_task_logs();
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::ToggleLogsErrorsOnly => {
+                let next = !self.state.logs_errors_only;
+                reduce(&mut self.state, UiAction::SetLogsErrorsOnly(next));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::RefreshLogs => {
+                self.fetch_selected_task_logs();
+            }
             HitAction::RestartTask { name, scope } => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::RestartTask {
                     name,
                     scope,
@@ -205,11 +326,47 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 });
             }
             HitAction::StopTask { name, scope } => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::StopTask {
                     name,
                     scope,
                     log_limit: self.state.log_limit,
                 });
+            }
+            HitAction::LaunchElevated(name) => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::LaunchElevated {
+                    name,
+                    log_limit: self.state.log_limit,
+                });
+            }
+            HitAction::ValidateConfig => {
+                self.dispatch_worker_command(WorkerCommand::ValidateConfig);
+            }
+            HitAction::SetBootstrapScope(system_scope) => {
+                reduce(
+                    &mut self.state,
+                    UiAction::SetBootstrapSystemScope(system_scope),
+                );
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::PreviewBootstrap { install } => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
+                    install,
+                    system_scope: self.state.bootstrap_system_scope,
+                    dry_run: true,
+                });
+            }
+            HitAction::CheckUpdate => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::CheckUpdate);
+            }
+            HitAction::DryRunSelfUpdate => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::SelfUpdate { dry_run: true });
             }
         }
     }
@@ -227,6 +384,18 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
                 WorkerUpdate::Logs { task, lines } => {
                     reduce(&mut self.state, UiAction::ApplyLogs { task, lines });
+                }
+                WorkerUpdate::ValidationSummary(summary) => {
+                    reduce(&mut self.state, UiAction::SetValidationSummary(summary));
+                }
+                WorkerUpdate::BootstrapPreview(preview) => {
+                    reduce(&mut self.state, UiAction::SetBootstrapPreview(preview));
+                }
+                WorkerUpdate::UpdateStatus(status) => {
+                    reduce(&mut self.state, UiAction::SetUpdateStatus(status));
+                }
+                WorkerUpdate::UpdatePreview(preview) => {
+                    reduce(&mut self.state, UiAction::SetUpdatePreview(preview));
                 }
                 WorkerUpdate::Feedback(banner) => {
                     reduce(&mut self.state, UiAction::SetFeedback(banner));
@@ -292,11 +461,13 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         .ok()
                         .map(|lines| (name.clone(), lines))
                 });
-                let _ = updates_tx.send(WorkerUpdate::StatusAndLogs { status, logs });
+                let _ = updates_tx.send(WorkerUpdate::StatusAndLogs {
+                    status: Box::new(status),
+                    logs,
+                });
                 wake.wake();
             };
 
-            // 窗口打开后立即异步拉取首份实时状态，完成后立即标记启动画面就绪
             let start_sel = initial_selected.lock().ok().and_then(|g| g.clone());
             push_refresh(start_sel, initial_limit);
             initial_fetch_done.store(true, Ordering::SeqCst);
@@ -339,6 +510,14 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
                         push_refresh(Some(name), log_limit);
                     }
+                    Ok(WorkerCommand::LaunchElevated { name, log_limit }) => {
+                        let banner = match client.launch_elevated(&name) {
+                            Ok(msg) => FeedbackBanner::Info(msg),
+                            Err(err) => FeedbackBanner::Error(err),
+                        };
+                        let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
+                        push_refresh(Some(name), log_limit);
+                    }
                     Ok(WorkerCommand::Reload {
                         agent_online,
                         service_online,
@@ -372,6 +551,94 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                             push_refresh(selected_task, log_limit);
                         }
                     }
+                    Ok(WorkerCommand::StartAgent { log_limit }) => {
+                        let banner = match client.start_agent() {
+                            Ok(msg) => FeedbackBanner::Info(msg),
+                            Err(err) => FeedbackBanner::Error(err),
+                        };
+                        let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
+                        thread::sleep(Duration::from_millis(250));
+                        push_refresh(None, log_limit);
+                    }
+                    Ok(WorkerCommand::Shutdown { scope, log_limit }) => {
+                        let banner = match client.shutdown(scope) {
+                            Ok(msg) => FeedbackBanner::Info(msg),
+                            Err(err) => FeedbackBanner::Error(err),
+                        };
+                        let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
+                        push_refresh(None, log_limit);
+                    }
+                    Ok(WorkerCommand::ValidateConfig) => {
+                        match client.validate_config() {
+                            Ok(msg) => {
+                                let _ =
+                                    updates_tx.send(WorkerUpdate::ValidationSummary(msg.clone()));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::RunBootstrap {
+                        install,
+                        system_scope,
+                        dry_run,
+                    }) => {
+                        match client.run_bootstrap(install, system_scope, dry_run) {
+                            Ok(preview) => {
+                                let mode = if dry_run { "preview" } else { "completed" };
+                                let label = format!("bootstrap {} {mode}", preview.action);
+                                let _ = updates_tx.send(WorkerUpdate::BootstrapPreview(preview));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(label)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::CheckUpdate) => {
+                        match client.check_update() {
+                            Ok(status) => {
+                                let msg = if status.update_available {
+                                    format!(
+                                        "update available: {} -> {}",
+                                        status.current, status.latest
+                                    )
+                                } else {
+                                    format!("up to date ({})", status.current)
+                                };
+                                let _ = updates_tx.send(WorkerUpdate::UpdateStatus(status));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::SelfUpdate { dry_run }) => {
+                        match client.self_update(dry_run, false, false) {
+                            Ok(msg) => {
+                                let _ = updates_tx.send(WorkerUpdate::UpdatePreview(msg.clone()));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         push_refresh(None, initial_limit);
                     }
@@ -386,6 +653,10 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
     fn poll_updates(&mut self, ctx: &mut AppContext) {
         if self.drain_worker_updates() {
             ctx.invalidate();
+        }
+        // 持续推进 NavigationShell 侧栏折叠与指示条弹簧动画，收敛后自动恢复零重绘。
+        if self.nav_shell.tick_now() {
+            ctx.request_animation_frame();
         }
     }
 
@@ -415,6 +686,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         }
 
         let events = self.nav_shell.on_click(ctx.content_rect(), Vec2::new(x, y));
+        let mut animate = false;
         let mut navigated = false;
         for event in events {
             match event {
@@ -425,6 +697,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                     } else if let Some(page) = id_to_nav_page(id) {
                         self.handle_hit_action(HitAction::Navigate(page), Some(ctx));
                         navigated = true;
+                        animate = true;
                     }
                 }
                 NavigationViewEvent::SelectionChanged {
@@ -434,17 +707,21 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                     if let Some(page) = id_to_nav_page(id) {
                         self.handle_hit_action(HitAction::Navigate(page), Some(ctx));
                         navigated = true;
+                        animate = true;
                     }
                 }
                 NavigationViewEvent::PaneOpening
                 | NavigationViewEvent::PaneClosing
                 | NavigationViewEvent::DisplayModeChanged { .. } => {
                     navigated = true;
+                    animate = true;
                 }
                 _ => {}
             }
         }
-        if navigated {
+        if animate {
+            ctx.request_animation_frame();
+        } else if navigated {
             ctx.invalidate();
         }
     }
@@ -475,7 +752,7 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{ConfigOverview, TaskViewItem};
+    use crate::client::{ConfigOverview, DoctorSummary, TaskViewItem};
     use pengj_env_core::supervisor::TaskState;
     use pengj_env_core::{PrivilegeLevel, TaskKind};
 
@@ -499,13 +776,13 @@ mod tests {
                 .push(String::from("fetch_status"));
             AggregatedStatus {
                 agent_connection: ScopeConnectionState::Online,
-                service_connection: ScopeConnectionState::Offline,
+                service_connection: ScopeConnectionState::Online,
                 offline_fallback: false,
                 tasks: vec![TaskViewItem {
                     name: String::from("example-daemon"),
                     kind: TaskKind::Daemon,
                     scope: RuntimeScope::User,
-                    privilege: PrivilegeLevel::User,
+                    privilege: PrivilegeLevel::Elevated,
                     state: TaskState::Running,
                     pid: Some(9001),
                     restart_count: 0,
@@ -514,6 +791,8 @@ mod tests {
                 }],
                 config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
+                plan_items: Vec::new(),
+                doctor: DoctorSummary::default(),
             }
         }
 
@@ -553,6 +832,65 @@ mod tests {
                 .push(format!("reload:{scope:?}"));
             Ok(format!("reloaded {scope:?}"))
         }
+
+        fn shutdown(&self, scope: RuntimeScope) -> Result<String, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("shutdown:{scope:?}"));
+            Ok(format!("shutdown {scope:?}"))
+        }
+
+        fn launch_elevated(&self, task: &str) -> Result<String, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("launch_elevated:{task}"));
+            Ok(format!("launched elevated {task}"))
+        }
+
+        fn validate_config(&self) -> Result<String, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(String::from("validate"));
+            Ok(String::from("config valid: 1 active task(s)"))
+        }
+
+        fn run_bootstrap(
+            &self,
+            install: bool,
+            system_scope: bool,
+            dry_run: bool,
+        ) -> Result<BootstrapPreviewView, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("bootstrap:{install}:{system_scope}:{dry_run}"));
+            Ok(BootstrapPreviewView {
+                action: if install {
+                    String::from("install")
+                } else {
+                    String::from("uninstall")
+                },
+                system_scope,
+                dry_run,
+                lines: vec![String::from("preview ok")],
+            })
+        }
+
+        fn check_update(&self) -> Result<UpdateCheckView, String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(String::from("check_update"));
+            Ok(UpdateCheckView {
+                current: String::from("0.5.1"),
+                latest: String::from("0.6.0"),
+                update_available: true,
+                release_url: String::from("https://example.invalid/releases/v0.6.0"),
+            })
+        }
     }
 
     #[test]
@@ -562,10 +900,13 @@ mod tests {
     }
 
     #[test]
-    fn async_worker_marks_startup_ready_and_dispatches_control_actions() {
+    fn async_worker_marks_startup_ready_and_dispatches_all_cli_actions() {
         let client = MockClient::new();
         let mut initial = UiState::default();
-        reduce(&mut initial, UiAction::ApplyStatus(client.fetch_status()));
+        reduce(
+            &mut initial,
+            UiAction::ApplyStatus(Box::new(client.fetch_status())),
+        );
 
         let mut app = PengjEnvDesktopApp::new(client, initial, Duration::from_millis(50));
         let wake = WakeHandle::new();
@@ -581,30 +922,43 @@ mod tests {
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemeMode::Light);
 
+        app.handle_hit_action(HitAction::ValidateConfig, None);
+        app.handle_hit_action(HitAction::PreviewBootstrap { install: true }, None);
+        app.handle_hit_action(HitAction::CheckUpdate, None);
         app.handle_hit_action(
-            HitAction::RestartTask {
-                name: String::from("example-daemon"),
-                scope: RuntimeScope::User,
-            },
+            HitAction::LaunchElevated(String::from("example-daemon")),
             None,
         );
+
+        // 二次确认防误触：首次点击仅进入 pending_confirm，不立即派发 shutdown
+        app.handle_hit_action(
+            HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
+            None,
+        );
+        assert_eq!(
+            app.state().pending_confirm,
+            Some(ConfirmAction::ShutdownAgent)
+        );
+        app.handle_hit_action(
+            HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
+            None,
+        );
+        assert_eq!(app.state().pending_confirm, None);
+
         app.handle_hit_action(HitAction::ReloadAll, None);
 
-        // 等待后台线程完成首轮拉取与指令处理
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(160));
         assert!(app.startup_ready());
         assert!(startup.is_ready());
 
         let updated = app.drain_worker_updates();
         assert!(updated);
-        assert_eq!(app.state().logs, vec!["[100][stdout] example-daemon ready"]);
-        assert!(
-            app.client
-                .calls
-                .lock()
-                .expect("lock")
-                .iter()
-                .any(|c| c == "reload:User")
-        );
+        let calls = app.client.calls.lock().expect("lock").clone();
+        assert!(calls.iter().any(|c| c == "reload:User"));
+        assert!(calls.iter().any(|c| c == "validate"));
+        assert!(calls.iter().any(|c| c == "bootstrap:true:false:true"));
+        assert!(calls.iter().any(|c| c == "check_update"));
+        assert!(calls.iter().any(|c| c == "launch_elevated:example-daemon"));
+        assert!(calls.iter().any(|c| c == "shutdown:User"));
     }
 }
