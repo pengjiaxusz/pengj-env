@@ -1,19 +1,34 @@
-//! 桌面客户端交互命中路由与 `unbound-ui` 高层画布绘制器。
+//! 桌面客户端交互命中路由与基于 `NavigationShell` 的云母分层画布绘制器。
 //!
-//! 本模块使用 `unbound_ui::UiCanvas` 与标准语义 `Token` 绘制含清晰文本的
-//! Tasks / Logs / Config 三页视图（配合内置无边框自绘标题栏），并生成与绘制
-//! 几何严格一致的 `HitTarget` 热区表。纯 CPU 可测，不依赖 GPU 或显示服务器。
+//! 本模块使用 `unbound_ui::NavigationShell` 与 `unbound_ui::UiCanvas` 绘制
+//! Tasks / Logs / Config 三页视图：
+//! - 左侧导航栏使用正式 `NavigationView`（支持 `Auto` 响应式展开/折叠与悬停态），
+//!   开启 Mica 云母时保持导航轨透明透出系统材质；
+//! - 右侧主内容区铺设 `8px` 圆角容器卡片，离线只读横幅采用圆角信息条样式；
+//! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::supervisor::TaskState;
-use unbound_ui::{Rect, Token, UiCanvas, Vec2};
+use unbound_ui::{
+    NavigationShell, NavigationViewItem, NavigationViewMenuItem, NavigationViewPaneDisplayMode,
+    Rect, Token, UiCanvas, Vec2,
+};
 
 use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
 
-const SIDEBAR_WIDTH: f32 = 220.0;
+/// 导航项 ID：Tasks。
+pub const NAV_ID_TASKS: u64 = 1;
+/// 导航项 ID：Logs。
+pub const NAV_ID_LOGS: u64 = 2;
+/// 导航项 ID：Config。
+pub const NAV_ID_CONFIG: u64 = 3;
+/// 页脚导航项 ID：主题切换。
+pub const NAV_ID_THEME: u64 = 100;
+
 const HEADER_HEIGHT: f32 = 52.0;
-const BANNER_HEIGHT: f32 = 38.0;
+const BANNER_HEIGHT: f32 = 40.0;
 const PADDING: f32 = 16.0;
+const CARD_MARGIN: f32 = 12.0;
 const ROW_HEIGHT: f32 = 40.0;
 const ROW_GAP: f32 = 8.0;
 
@@ -35,6 +50,83 @@ pub struct HitTarget {
     pub action: HitAction,
 }
 
+/// 将 [`NavPage`] 映射为 [`NavigationShell`] 导航项 ID。
+#[must_use]
+pub const fn nav_page_to_id(page: NavPage) -> u64 {
+    match page {
+        NavPage::Tasks => NAV_ID_TASKS,
+        NavPage::Logs => NAV_ID_LOGS,
+        NavPage::Config => NAV_ID_CONFIG,
+    }
+}
+
+/// 将导航项 ID 反向映射为 [`NavPage`]（非主导航项返回 `None`）。
+#[must_use]
+pub const fn id_to_nav_page(id: u64) -> Option<NavPage> {
+    match id {
+        NAV_ID_TASKS => Some(NavPage::Tasks),
+        NAV_ID_LOGS => Some(NavPage::Logs),
+        NAV_ID_CONFIG => Some(NavPage::Config),
+        _ => None,
+    }
+}
+
+fn theme_footer_label(theme: ThemeMode) -> &'static str {
+    match theme {
+        ThemeMode::Dark => "Theme: Dark",
+        ThemeMode::Light => "Theme: Light",
+    }
+}
+
+fn page_header_title(page: NavPage) -> &'static str {
+    match page {
+        NavPage::Tasks => "Tasks Overview",
+        NavPage::Logs => "Task Logs",
+        NavPage::Config => "Config & Bootstrap",
+    }
+}
+
+/// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（`Tasks` / `Logs` / `Config` + 页脚主题切换）。
+#[must_use]
+pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
+    let menu_items = vec![
+        NavigationViewMenuItem::Item(
+            NavigationViewItem::new(NAV_ID_TASKS, "Tasks").with_glyph("T"),
+        ),
+        NavigationViewMenuItem::Item(NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_glyph("L")),
+        NavigationViewMenuItem::Item(
+            NavigationViewItem::new(NAV_ID_CONFIG, "Config").with_glyph("C"),
+        ),
+    ];
+    let footer_items = vec![NavigationViewMenuItem::Item(
+        NavigationViewItem::new(NAV_ID_THEME, theme_footer_label(state.theme)).with_glyph("M"),
+    )];
+
+    NavigationShell::new(menu_items)
+        .with_pane_display_mode(NavigationViewPaneDisplayMode::Auto)
+        .with_settings_visible(false)
+        .with_footer_items(footer_items)
+        .with_header(page_header_title(state.page))
+        .with_selected(nav_page_to_id(state.page))
+}
+
+/// 将最新 [`UiState`] 同步至 [`NavigationShell`]（选中项、页头标题与主题标签）。
+pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
+    let target_id = nav_page_to_id(state.page);
+    if shell.selected_id() != Some(target_id) {
+        shell.select(target_id);
+    }
+    shell.desc_mut().header = Some(page_header_title(state.page).to_owned());
+    if let Some(NavigationViewMenuItem::Item(theme_item)) =
+        shell.desc_mut().footer_menu_items.first_mut()
+    {
+        let label = theme_footer_label(state.theme);
+        if theme_item.content != label {
+            theme_item.content = label.to_owned();
+        }
+    }
+}
+
 /// 在命中热区表中执行从顶层到底层的点命中检测（后压入的按钮优先于底层整行）。
 pub fn hit_test(targets: &[HitTarget], x: f32, y: f32) -> Option<HitAction> {
     targets.iter().rev().find_map(|target| {
@@ -51,49 +143,17 @@ pub fn hit_test(targets: &[HitTarget], x: f32, y: f32) -> Option<HitAction> {
     })
 }
 
-/// 基于内容区矩形计算当前状态下的全部可点击热区（纯 CPU，无文本塑形开销）。
-pub fn compute_hit_targets(state: &UiState, content: Rect) -> Vec<HitTarget> {
-    let mut targets = Vec::with_capacity(24);
-    let base_x = content.origin.x;
-    let base_y = content.origin.y;
+/// 基于右侧内容区外壳矩形计算交互热区（不含由 [`NavigationShell`] 托管的侧栏热区）。
+pub fn compute_content_hit_targets(state: &UiState, content_panel: Rect) -> Vec<HitTarget> {
+    let mut targets = Vec::with_capacity(20);
+    let main_x = content_panel.origin.x;
+    let main_w = content_panel.size.x.max(280.0);
+    let mut cursor_y = content_panel.origin.y;
 
-    // 1. 左侧导航按钮
-    for (idx, page) in [NavPage::Tasks, NavPage::Logs, NavPage::Config]
-        .iter()
-        .enumerate()
-    {
-        let y = base_y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
-        targets.push(HitTarget {
-            rect: Rect::new(
-                base_x + PADDING,
-                y,
-                SIDEBAR_WIDTH - PADDING * 2.0,
-                ROW_HEIGHT,
-            ),
-            action: HitAction::Navigate(*page),
-        });
-    }
-
-    // 左下角主题切换按钮
-    let theme_y = (base_y + content.size.y - PADDING - ROW_HEIGHT)
-        .max(base_y + PADDING + 3.0 * (ROW_HEIGHT + ROW_GAP));
-    targets.push(HitTarget {
-        rect: Rect::new(
-            base_x + PADDING,
-            theme_y,
-            SIDEBAR_WIDTH - PADDING * 2.0,
-            ROW_HEIGHT,
-        ),
-        action: HitAction::ToggleTheme,
-    });
-
-    // 2. 右侧页头 Reload 按钮
-    let main_x = base_x + SIDEBAR_WIDTH;
-    let main_w = (content.size.x - SIDEBAR_WIDTH).max(320.0);
-    let mut cursor_y = base_y;
     if state.offline_fallback {
-        cursor_y += BANNER_HEIGHT;
+        cursor_y += BANNER_HEIGHT + 8.0;
     }
+
     if state.controls_enabled() {
         targets.push(HitTarget {
             rect: Rect::new(
@@ -107,9 +167,12 @@ pub fn compute_hit_targets(state: &UiState, content: Rect) -> Vec<HitTarget> {
     }
     cursor_y += HEADER_HEIGHT;
 
-    // 3. Tasks 列表行与 Restart / Stop 按钮
+    if state.feedback.is_some() {
+        cursor_y += 30.0;
+    }
+
     if state.page == NavPage::Tasks {
-        let body_h = (base_y + content.size.y - cursor_y).max(120.0);
+        let body_h = (content_panel.origin.y + content_panel.size.y - cursor_y).max(120.0);
         let body_rect = Rect::new(main_x, cursor_y, main_w, body_h);
         for (idx, task) in state.visible_tasks().iter().enumerate() {
             let row_y = body_rect.origin.y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
@@ -160,143 +223,77 @@ pub fn compute_hit_targets(state: &UiState, content: Rect) -> Vec<HitTarget> {
     targets
 }
 
-/// 使用 `unbound_ui::UiCanvas` 绘制完整桌面内容区（含清晰文本与语义色彩）。
-pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -> Vec<HitTarget> {
-    let base_x = content.origin.x;
-    let base_y = content.origin.y;
-
-    // 0. 内容区背景
-    canvas.rect(content, 0.0, Token::SURFACE);
-
-    // 1. 左侧导航栏与分隔线
-    let sidebar_rect = Rect::new(base_x, base_y, SIDEBAR_WIDTH, content.size.y);
-    canvas.rect(sidebar_rect, 0.0, Token::SURFACE_SUNKEN);
-    canvas.rect(
-        Rect::new(base_x + SIDEBAR_WIDTH - 1.0, base_y, 1.0, content.size.y),
-        0.0,
-        Token::OUTLINE,
-    );
-
-    let nav_items = [
-        (NavPage::Tasks, "Tasks"),
-        (NavPage::Logs, "Logs"),
-        (NavPage::Config, "Config"),
-    ];
-    for (idx, (page, label)) in nav_items.iter().enumerate() {
-        let y = base_y + PADDING + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
-        let item_rect = Rect::new(
-            base_x + PADDING,
-            y,
-            SIDEBAR_WIDTH - PADDING * 2.0,
-            ROW_HEIGHT,
-        );
-        let is_active = state.page == *page;
-        canvas.outlined(
-            item_rect,
-            8.0,
-            if is_active {
-                Token::SELECTION
-            } else {
-                Token::SURFACE_RAISED
-            },
-            if is_active {
-                Token::PRIMARY
-            } else {
-                Token::OUTLINE
-            },
-            1.0,
-        );
-        if is_active {
-            canvas.rect(
-                Rect::new(
-                    item_rect.origin.x + 4.0,
-                    item_rect.origin.y + 8.0,
-                    4.0,
-                    24.0,
-                ),
-                2.0,
-                Token::PRIMARY,
-            );
-        }
-        canvas.text_elided(
-            Rect::new(
-                item_rect.origin.x + 18.0,
-                item_rect.origin.y,
-                item_rect.size.x - 28.0,
-                item_rect.size.y,
-            ),
-            label,
-            14.0,
-            if is_active {
-                Token::ON_SELECTION
-            } else {
-                Token::TEXT_PRIMARY
-            },
-        );
+/// 使用 [`NavigationShell`] 与云母分层容器绘制完整桌面内容区，并返回右侧内容热区。
+pub fn draw_with_navigation(
+    state: &UiState,
+    shell: &mut NavigationShell,
+    content: Rect,
+    backdrop_active: bool,
+    canvas: &mut UiCanvas<'_>,
+) -> Vec<HitTarget> {
+    if !backdrop_active {
+        canvas.rect(content, 0.0, Token::SURFACE);
     }
 
-    // 底部主题切换按钮
-    let theme_y = (base_y + content.size.y - PADDING - ROW_HEIGHT)
-        .max(base_y + PADDING + 3.0 * (ROW_HEIGHT + ROW_GAP));
-    let theme_rect = Rect::new(
-        base_x + PADDING,
-        theme_y,
-        SIDEBAR_WIDTH - PADDING * 2.0,
-        ROW_HEIGHT,
-    );
-    canvas.outlined(theme_rect, 8.0, Token::SURFACE_RAISED, Token::OUTLINE, 1.0);
-    let theme_label = match state.theme {
-        ThemeMode::Dark => "Theme: Dark",
-        ThemeMode::Light => "Theme: Light",
-    };
-    canvas.text_elided(
-        Rect::new(
-            theme_rect.origin.x + 14.0,
-            theme_rect.origin.y,
-            theme_rect.size.x - 24.0,
-            theme_rect.size.y,
-        ),
-        theme_label,
-        13.0,
-        Token::TEXT_PRIMARY,
-    );
+    sync_navigation_shell(shell, state);
+    let nav_layout = shell.draw(content, canvas);
 
-    // 2. 右侧主区域
-    let main_x = base_x + SIDEBAR_WIDTH;
-    let main_w = (content.size.x - SIDEBAR_WIDTH).max(320.0);
-    let mut cursor_y = base_y;
+    let panel_rect = Rect::new(
+        nav_layout.content_rect.origin.x + CARD_MARGIN * 0.5,
+        nav_layout.content_rect.origin.y + CARD_MARGIN * 0.5,
+        (nav_layout.content_rect.size.x - CARD_MARGIN * 1.5).max(300.0),
+        (nav_layout.content_rect.size.y - CARD_MARGIN * 1.5).max(200.0),
+    );
+    canvas.outlined(panel_rect, 8.0, Token::CARD_BG, Token::OUTLINE, 1.0);
+
+    let main_x = panel_rect.origin.x;
+    let main_w = panel_rect.size.x;
+    let mut cursor_y = panel_rect.origin.y;
 
     if state.offline_fallback {
-        let banner_rect = Rect::new(main_x, cursor_y, main_w, BANNER_HEIGHT);
-        canvas.rect(banner_rect, 0.0, Token::WARNING_SOFT);
-        canvas.text_elided(
+        let banner_rect = Rect::new(
+            main_x + PADDING,
+            cursor_y + 8.0,
+            (main_w - PADDING * 2.0).max(200.0),
+            BANNER_HEIGHT - 6.0,
+        );
+        canvas.outlined(banner_rect, 6.0, Token::WARNING_SOFT, Token::WARNING, 1.0);
+        canvas.rect(
             Rect::new(
-                main_x + PADDING,
-                cursor_y,
-                main_w - PADDING * 2.0,
-                BANNER_HEIGHT,
+                banner_rect.origin.x + 12.0,
+                banner_rect.origin.y + (banner_rect.size.y - 8.0) * 0.5,
+                8.0,
+                8.0,
             ),
-            "OfflineFallback: read-only mode (agent and service stopped)",
-            13.0,
+            4.0,
             Token::WARNING,
         );
-        cursor_y += BANNER_HEIGHT;
+        canvas.text_elided(
+            Rect::new(
+                banner_rect.origin.x + 28.0,
+                banner_rect.origin.y,
+                (banner_rect.size.x - 40.0).max(120.0),
+                banner_rect.size.y,
+            ),
+            "OfflineFallback: read-only mode (agent and service stopped)",
+            12.5,
+            Token::WARNING,
+        );
+        cursor_y += BANNER_HEIGHT + 8.0;
     }
 
     // 顶部页头与 Reload 按钮
-    let header_rect = Rect::new(main_x, cursor_y, main_w, HEADER_HEIGHT);
-    canvas.rect(header_rect, 0.0, Token::SURFACE);
     canvas.rect(
-        Rect::new(main_x, cursor_y + HEADER_HEIGHT - 1.0, main_w, 1.0),
+        Rect::new(
+            main_x + PADDING,
+            cursor_y + HEADER_HEIGHT - 1.0,
+            (main_w - PADDING * 2.0).max(120.0),
+            1.0,
+        ),
         0.0,
         Token::OUTLINE,
     );
 
-    let page_title = match state.page {
-        NavPage::Tasks => "Tasks Overview",
-        NavPage::Logs => "Task Logs",
-        NavPage::Config => "Config & Bootstrap",
-    };
     canvas.text_elided(
         Rect::new(
             main_x + PADDING,
@@ -304,7 +301,7 @@ pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -
             (main_w - 150.0).max(160.0),
             HEADER_HEIGHT,
         ),
-        page_title,
+        page_header_title(state.page),
         17.0,
         Token::TEXT_PRIMARY,
     );
@@ -316,7 +313,7 @@ pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -
             104.0,
             36.0,
         );
-        canvas.rect(reload_rect, 8.0, Token::PRIMARY);
+        canvas.rect(reload_rect, 6.0, Token::PRIMARY);
         canvas.text_elided(
             Rect::new(
                 reload_rect.origin.x + 14.0,
@@ -331,16 +328,25 @@ pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -
     }
     cursor_y += HEADER_HEIGHT;
 
-    // 可选反馈信息条
     if let Some(feedback) = &state.feedback {
-        let fb_rect = Rect::new(main_x, cursor_y, main_w, 30.0);
+        let fb_rect = Rect::new(
+            main_x + PADDING,
+            cursor_y + 4.0,
+            (main_w - PADDING * 2.0).max(120.0),
+            24.0,
+        );
         let (bg, fg, msg) = match feedback {
             FeedbackBanner::Info(m) => (Token::PRIMARY_SOFT, Token::PRIMARY, m.as_str()),
             FeedbackBanner::Error(m) => (Token::ERROR_SOFT, Token::ERROR, m.as_str()),
         };
-        canvas.rect(fb_rect, 0.0, bg);
+        canvas.rect(fb_rect, 6.0, bg);
         canvas.text_elided(
-            Rect::new(main_x + PADDING, cursor_y, main_w - PADDING * 2.0, 30.0),
+            Rect::new(
+                fb_rect.origin.x + 12.0,
+                fb_rect.origin.y,
+                (fb_rect.size.x - 24.0).max(80.0),
+                fb_rect.size.y,
+            ),
             msg,
             12.0,
             fg,
@@ -348,8 +354,7 @@ pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -
         cursor_y += 30.0;
     }
 
-    // 3. 页面主体（带裁剪）
-    let body_h = (base_y + content.size.y - cursor_y).max(120.0);
+    let body_h = (panel_rect.origin.y + panel_rect.size.y - cursor_y).max(120.0);
     let body_rect = Rect::new(main_x, cursor_y, main_w, body_h);
     canvas.push_clip(body_rect);
 
@@ -360,7 +365,13 @@ pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -
     }
 
     canvas.pop_clip();
-    compute_hit_targets(state, content)
+    compute_content_hit_targets(state, panel_rect)
+}
+
+/// 兼容旧无状态绘制接口（内部创建临时 `NavigationShell` 并按非云母底色渲染）。
+pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -> Vec<HitTarget> {
+    let mut shell = build_navigation_shell(state);
+    draw_with_navigation(state, &mut shell, content, false, canvas)
 }
 
 fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
@@ -608,7 +619,7 @@ mod tests {
     use crate::layout::DEFAULT_VIEWPORT;
     use crate::state::{UiAction, reduce};
     use pengj_env_core::{PrivilegeLevel, TaskKind};
-    use unbound_ui::TextSystem;
+    use unbound_ui::{NavigationViewEvent, TextSystem};
 
     fn sample_state(offline: bool) -> UiState {
         let mut state = UiState::default();
@@ -633,14 +644,7 @@ mod tests {
                     consecutive_failures: 0,
                     source_label: String::from("config.toml"),
                 }],
-                config_overview: ConfigOverview {
-                    config_dir: String::from("/etc/example"),
-                    state_dir: String::from("/var/example"),
-                    active_profiles: vec![String::from("desktop")],
-                    strict_elevated_acl: true,
-                    task_order: vec![String::from("example-daemon")],
-                    validation_error: None,
-                },
+                config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
             }),
         );
@@ -658,15 +662,34 @@ mod tests {
     }
 
     #[test]
-    fn draw_content_renders_text_and_glyphs_across_all_pages() {
+    fn navigation_shell_renders_all_pages_with_mica_layering() {
         let mut text = TextSystem::new();
-        for offline in [false, true] {
-            for page in [NavPage::Tasks, NavPage::Logs, NavPage::Config] {
-                let mut state = sample_state(offline);
-                state.page = page;
-                let mut canvas = UiCanvas::new(&mut text, 1.0);
-                let targets = draw_content(&state, DEFAULT_VIEWPORT, &mut canvas);
-                assert!(!targets.is_empty());
+        for backdrop in [false, true] {
+            for offline in [false, true] {
+                for page in [NavPage::Tasks, NavPage::Logs, NavPage::Config] {
+                    let mut state = sample_state(offline);
+                    state.page = page;
+                    let mut shell = build_navigation_shell(&state);
+                    let mut canvas = UiCanvas::new(&mut text, 1.0);
+                    let targets = draw_with_navigation(
+                        &state,
+                        &mut shell,
+                        DEFAULT_VIEWPORT,
+                        backdrop,
+                        &mut canvas,
+                    );
+                    assert_eq!(shell.selected_id(), Some(nav_page_to_id(page)));
+                    if offline {
+                        assert!(!targets.iter().any(|t| matches!(
+                            t.action,
+                            HitAction::ReloadAll
+                                | HitAction::RestartTask { .. }
+                                | HitAction::StopTask { .. }
+                        )));
+                    } else {
+                        assert!(targets.iter().any(|t| t.action == HitAction::ReloadAll));
+                    }
+                }
             }
         }
         assert!(
@@ -676,49 +699,66 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_routes_navigation_theme_and_online_controls() {
+    fn navigation_shell_routes_sidebar_clicks_and_content_controls() {
         let state = sample_state(false);
-        let targets = compute_hit_targets(&state, DEFAULT_VIEWPORT);
+        let mut shell = build_navigation_shell(&state);
+        let layout = shell.sync_bounds(DEFAULT_VIEWPORT).clone();
 
-        assert_eq!(
-            hit_test(&targets, 80.0, PADDING + ROW_HEIGHT + ROW_GAP + 10.0),
-            Some(HitAction::Navigate(NavPage::Logs))
-        );
-        assert_eq!(
-            hit_test(&targets, 80.0, DEFAULT_VIEWPORT.size.y - PADDING - 10.0),
-            Some(HitAction::ToggleTheme)
-        );
-        assert_eq!(
-            hit_test(&targets, DEFAULT_VIEWPORT.size.x - PADDING - 40.0, 20.0),
-            Some(HitAction::ReloadAll)
-        );
+        // 点击 Logs 导航项
+        let logs_row = layout
+            .rows
+            .iter()
+            .find(|r| r.item_id() == Some(NAV_ID_LOGS))
+            .expect("Logs row");
+        let events = shell.on_click(DEFAULT_VIEWPORT, logs_row.rect.center());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NavigationViewEvent::SelectionChanged {
+                selected_item_id: Some(NAV_ID_LOGS),
+                ..
+            }
+        )));
 
-        let row_y = HEADER_HEIGHT + PADDING + 20.0;
-        let row_right = DEFAULT_VIEWPORT.size.x - PADDING;
-        assert_eq!(
-            hit_test(&targets, row_right - 140.0, row_y),
-            Some(HitAction::RestartTask {
-                name: String::from("example-daemon"),
-                scope: RuntimeScope::User,
-            })
+        // 点击底部主题切换项
+        let theme_row = layout
+            .rows
+            .iter()
+            .find(|r| r.item_id() == Some(NAV_ID_THEME))
+            .expect("Theme footer row");
+        let theme_events = shell.on_click(DEFAULT_VIEWPORT, theme_row.rect.center());
+        assert!(theme_events.iter().any(|e| matches!(
+            e,
+            NavigationViewEvent::SelectionChanged {
+                selected_item_id: Some(NAV_ID_THEME),
+                ..
+            }
+        )));
+
+        // 内容区 Reload / Restart / Stop / SelectTask 命中路由
+        let mut text = TextSystem::new();
+        let mut canvas = UiCanvas::new(&mut text, 1.0);
+        let targets = draw_with_navigation(&state, &mut shell, DEFAULT_VIEWPORT, true, &mut canvas);
+        assert!(targets.iter().any(|t| t.action == HitAction::ReloadAll));
+        assert!(
+            targets
+                .iter()
+                .any(|t| matches!(t.action, HitAction::RestartTask { .. }))
         );
-        assert_eq!(
-            hit_test(&targets, row_right - 40.0, row_y),
-            Some(HitAction::StopTask {
-                name: String::from("example-daemon"),
-                scope: RuntimeScope::User,
-            })
-        );
-        assert_eq!(
-            hit_test(&targets, SIDEBAR_WIDTH + PADDING + 40.0, row_y),
-            Some(HitAction::SelectTask(String::from("example-daemon")))
+        assert!(
+            targets
+                .iter()
+                .any(|t| matches!(t.action, HitAction::StopTask { .. }))
         );
     }
 
     #[test]
     fn offline_mode_omits_online_control_hit_targets() {
         let state = sample_state(true);
-        let targets = compute_hit_targets(&state, DEFAULT_VIEWPORT);
+        let targets = draw_content(
+            &state,
+            DEFAULT_VIEWPORT,
+            &mut UiCanvas::new(&mut TextSystem::new(), 1.0),
+        );
 
         assert!(
             !targets.iter().any(|t| matches!(

@@ -2,7 +2,8 @@
 //!
 //! 全部 IPC 状态拉取、日志读取与控制命令派发均在独立后台线程异步执行，
 //! 仅在数据就绪时通过 `WakeHandle::wake()` 唤醒 `FramePacer` 重绘，
-//! 彻底避免在 UI 主线程阻塞导致窗口假死。默认使用 `unbound-ui` 自绘无边框标题栏。
+//! 并通过 `StartupHandle::mark_ready()` 在首轮状态就绪后放行默认启动画面；
+//! 默认启用 Mica 云母材质、正式自绘标题栏、系统主题跟随与 `pengj-env` 专属图标。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -10,11 +11,17 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pengj_env_core::RuntimeScope;
-use unbound_ui::{AppConfig, AppContext, ThemeKind, UiCanvas, UnboundApp, WakeHandle, run_app};
+use unbound_ui::{
+    AppConfig, AppContext, AppIcon, NavigationShell, NavigationViewEvent, StartupHandle, ThemeKind,
+    UiCanvas, UnboundApp, Vec2, WakeHandle, run_app,
+};
 
 use crate::client::{AggregatedStatus, ControlPlaneClient, ScopeConnectionState};
 use crate::layout::DEFAULT_VIEWPORT;
-use crate::scene::{HitAction, HitTarget, draw_content, hit_test};
+use crate::scene::{
+    HitAction, HitTarget, NAV_ID_THEME, build_navigation_shell, draw_with_navigation, hit_test,
+    id_to_nav_page, sync_navigation_shell,
+};
 use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiAction, UiState, reduce};
 
 /// 原生窗口宿主启动参数。
@@ -75,16 +82,25 @@ enum WorkerCommand {
     },
 }
 
+/// 构造 `pengj-env` 专属多分辨率应用图标（同时用于任务栏、标题栏与启动画面）。
+#[must_use]
+pub fn load_app_icon() -> Option<AppIcon> {
+    AppIcon::from_png_frames(&[crate::icon::ICON_256_PNG, crate::icon::ICON_32_PNG]).ok()
+}
+
 /// 实现 `unbound_ui::UnboundApp` 的桌面客户端应用。
 pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     client: Arc<C>,
     state: UiState,
+    nav_shell: NavigationShell,
     hit_targets: Vec<HitTarget>,
     refresh_interval: Duration,
     updates_rx: mpsc::Receiver<WorkerUpdate>,
     updates_tx: mpsc::Sender<WorkerUpdate>,
     cmd_tx: Option<mpsc::Sender<WorkerCommand>>,
     stop_flag: Arc<AtomicBool>,
+    initial_fetch_done: Arc<AtomicBool>,
+    startup_handle: Arc<Mutex<Option<StartupHandle>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -102,15 +118,19 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     /// 构建桌面客户端应用；真实 IPC 轮询将在后台线程非阻塞运行。
     pub fn new(client: C, state: UiState, refresh_interval: Duration) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel();
+        let nav_shell = build_navigation_shell(&state);
         Self {
             client: Arc::new(client),
             state,
+            nav_shell,
             hit_targets: Vec::new(),
             refresh_interval,
             updates_rx,
             updates_tx,
             cmd_tx: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            initial_fetch_done: Arc::new(AtomicBool::new(false)),
+            startup_handle: Arc::new(Mutex::new(None)),
             worker: None,
         }
     }
@@ -131,6 +151,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         match action {
             HitAction::Navigate(page) => {
                 reduce(&mut self.state, UiAction::Navigate(page));
+                sync_navigation_shell(&mut self.nav_shell, &self.state);
                 if page == NavPage::Logs
                     && let Some(selected) = self.state.selected_task.clone()
                     && let Some(task) = self.state.tasks.iter().find(|t| t.name == selected)
@@ -147,6 +168,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             }
             HitAction::ToggleTheme => {
                 reduce(&mut self.state, UiAction::ToggleTheme);
+                sync_navigation_shell(&mut self.nav_shell, &self.state);
                 if let Some(c) = ctx {
                     c.set_theme(match self.state.theme {
                         ThemeMode::Dark => ThemeKind::Dark,
@@ -228,6 +250,19 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         }
     }
 
+    fn attach_startup(&mut self, handle: StartupHandle) {
+        if self.initial_fetch_done.load(Ordering::SeqCst) {
+            handle.mark_ready();
+        }
+        if let Ok(mut guard) = self.startup_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    fn startup_ready(&self) -> bool {
+        self.initial_fetch_done.load(Ordering::SeqCst)
+    }
+
     fn attach_wakeup(&mut self, wake: WakeHandle) {
         if self.worker.is_some() {
             return;
@@ -238,6 +273,8 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         let client = Arc::clone(&self.client);
         let updates_tx = self.updates_tx.clone();
         let stop_flag = Arc::clone(&self.stop_flag);
+        let initial_fetch_done = Arc::clone(&self.initial_fetch_done);
+        let startup_handle = Arc::clone(&self.startup_handle);
         let refresh_interval = self.refresh_interval;
         let initial_selected = Arc::new(Mutex::new(self.state.selected_task.clone()));
         let initial_limit = self.state.log_limit;
@@ -259,9 +296,16 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                 wake.wake();
             };
 
-            // 窗口打开后立即异步拉取首份实时状态
+            // 窗口打开后立即异步拉取首份实时状态，完成后立即标记启动画面就绪
             let start_sel = initial_selected.lock().ok().and_then(|g| g.clone());
             push_refresh(start_sel, initial_limit);
+            initial_fetch_done.store(true, Ordering::SeqCst);
+            if let Ok(guard) = startup_handle.lock()
+                && let Some(h) = guard.as_ref()
+            {
+                h.mark_ready();
+            }
+            wake.wake();
 
             while !stop_flag.load(Ordering::SeqCst) {
                 match cmd_rx.recv_timeout(refresh_interval) {
@@ -346,17 +390,67 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
     }
 
     fn draw(&mut self, ctx: &AppContext, canvas: &mut UiCanvas<'_>) {
-        self.hit_targets = draw_content(&self.state, ctx.content_rect(), canvas);
+        self.hit_targets = draw_with_navigation(
+            &self.state,
+            &mut self.nav_shell,
+            ctx.content_rect(),
+            ctx.is_backdrop_active(),
+            canvas,
+        );
+    }
+
+    fn on_pointer_move(&mut self, ctx: &mut AppContext, x: f32, y: f32) {
+        if self
+            .nav_shell
+            .on_pointer_move(ctx.content_rect(), Vec2::new(x, y))
+        {
+            ctx.invalidate();
+        }
     }
 
     fn on_click(&mut self, ctx: &mut AppContext, x: f32, y: f32) {
         if let Some(action) = hit_test(&self.hit_targets, x, y) {
             self.handle_hit_action(action, Some(ctx));
+            return;
+        }
+
+        let events = self.nav_shell.on_click(ctx.content_rect(), Vec2::new(x, y));
+        let mut navigated = false;
+        for event in events {
+            match event {
+                NavigationViewEvent::ItemInvoked { item_id: id, .. } => {
+                    if id == NAV_ID_THEME {
+                        self.handle_hit_action(HitAction::ToggleTheme, Some(ctx));
+                        navigated = true;
+                    } else if let Some(page) = id_to_nav_page(id) {
+                        self.handle_hit_action(HitAction::Navigate(page), Some(ctx));
+                        navigated = true;
+                    }
+                }
+                NavigationViewEvent::SelectionChanged {
+                    selected_item_id: Some(id),
+                    ..
+                } => {
+                    if let Some(page) = id_to_nav_page(id) {
+                        self.handle_hit_action(HitAction::Navigate(page), Some(ctx));
+                        navigated = true;
+                    }
+                }
+                NavigationViewEvent::PaneOpening
+                | NavigationViewEvent::PaneClosing
+                | NavigationViewEvent::DisplayModeChanged { .. } => {
+                    navigated = true;
+                }
+                _ => {}
+            }
+        }
+        if navigated {
+            ctx.invalidate();
         }
     }
 }
 
-/// 启动原生跨平台窗口（默认自绘无边框标题栏、清晰文本与零卡顿异步刷新）。
+/// 启动原生跨平台窗口（默认 Mica 云母、正式自绘标题栏、专属图标与启动画面）。
 pub fn run_windowed<C: ControlPlaneClient + 'static>(
     client: C,
     initial_state: UiState,
@@ -370,10 +464,9 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
         title: config.title,
         width: config.width,
         height: config.height,
-        min_width: 640,
-        min_height: 420,
         initial_theme,
-        custom_title_bar: true,
+        icon: load_app_icon(),
+        ..AppConfig::default()
     };
     let app = PengjEnvDesktopApp::new(client, initial_state, config.refresh_interval);
     run_app(app_cfg, app)
@@ -463,13 +556,23 @@ mod tests {
     }
 
     #[test]
-    fn async_worker_refreshes_and_dispatches_control_actions_without_blocking() {
+    fn load_app_icon_decodes_embedded_png_frames() {
+        let icon = load_app_icon().expect("embedded pengj-env PNG icon must decode");
+        assert!(icon.best_frame(256).expect("256px frame").width >= 256);
+    }
+
+    #[test]
+    fn async_worker_marks_startup_ready_and_dispatches_control_actions() {
         let client = MockClient::new();
         let mut initial = UiState::default();
         reduce(&mut initial, UiAction::ApplyStatus(client.fetch_status()));
 
         let mut app = PengjEnvDesktopApp::new(client, initial, Duration::from_millis(50));
         let wake = WakeHandle::new();
+        let startup = StartupHandle::new(wake.clone());
+        app.attach_startup(startup.clone());
+        assert!(!app.startup_ready());
+        assert!(!startup.is_ready());
         app.attach_wakeup(wake);
 
         app.handle_hit_action(HitAction::Navigate(NavPage::Logs), None);
@@ -487,8 +590,11 @@ mod tests {
         );
         app.handle_hit_action(HitAction::ReloadAll, None);
 
-        // 等待后台线程处理完指令并排空状态更新
-        thread::sleep(Duration::from_millis(80));
+        // 等待后台线程完成首轮拉取与指令处理
+        thread::sleep(Duration::from_millis(120));
+        assert!(app.startup_ready());
+        assert!(startup.is_ready());
+
         let updated = app.drain_worker_updates();
         assert!(updated);
         assert_eq!(app.state().logs, vec!["[100][stdout] example-daemon ready"]);

@@ -4,6 +4,7 @@
 //! 视图布局、GPU 场景生成、原生跨平台窗口宿主及无头几何验证清晰隔离于无头核心之外（ADR-0006）。
 
 pub mod client;
+pub mod icon;
 pub mod layout;
 pub mod scene;
 pub mod state;
