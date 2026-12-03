@@ -553,13 +553,18 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
         let extract_dir = staging_dir.join("extracted");
         extractor.extract(&archive_path, &extract_dir)?;
 
-        let mut replaced = Vec::with_capacity(binary_names.len());
+        // 先预校验双二进制均存在，避免仅替换一个后才发现缺失导致半升级
+        let mut pairs = Vec::with_capacity(binary_names.len());
         for bin_name in &binary_names {
             let staged_bin = find_extracted_binary(&extract_dir, bin_name)
                 .ok_or_else(|| UpdateError::MissingBinary(bin_name.clone()))?;
             let dest_bin = opts.install_dir.join(bin_name);
+            pairs.push((bin_name.clone(), staged_bin, dest_bin));
+        }
+        let mut replaced = Vec::with_capacity(pairs.len());
+        for (bin_name, staged_bin, dest_bin) in pairs {
             swap_binary_atomically(&staged_bin, &dest_bin)?;
-            replaced.push(bin_name.clone());
+            replaced.push(bin_name);
         }
         Ok(replaced)
     })();

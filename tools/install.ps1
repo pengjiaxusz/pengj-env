@@ -40,10 +40,8 @@ function Download-File {
     )
     $curlExe = Join-Path $env:SystemRoot "System32\curl.exe"
     if (Test-Path $curlExe) {
-        $proc = Start-Process -FilePath $curlExe `
-            -ArgumentList @("-fsSL", "--connect-timeout", "15", "--max-time", "120", "-o", $Destination, $Url) `
-            -NoNewWindow -Wait -PassThru
-        if ($proc.ExitCode -eq 0 -and (Test-Path $Destination)) {
+        & $curlExe -fsSL --connect-timeout 15 --max-time 120 -o $Destination $Url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $Destination)) {
             return
         }
     }
