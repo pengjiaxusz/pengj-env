@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <!-- Win11 Fluent 青蓝至翠绿对角渐变底座 -->
+    <linearGradient id="base-grad" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="48%" stop-color="#0D9488"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- 底座顶部柔和镜面高光 -->
+    <linearGradient id="base-sheen" x1="128" y1="14" x2="128" y2="148" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 底座内描边（兼顾亮/暗背景辨识） -->
+    <linearGradient id="rim-grad" x1="24" y1="14" x2="232" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#A7F3D0" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#064E3B" stop-opacity="0.35"/>
+    </linearGradient>
+
+    <!-- 主容器模块白底微渐变 -->
+    <linearGradient id="tile-primary" x1="56" y1="56" x2="124" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E6FFFA"/>
+    </linearGradient>
+
+    <!-- 次级容器模块亚克力层次 -->
+    <linearGradient id="tile-secondary" x1="56" y1="136" x2="124" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#CCFBF1" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <!-- 守护节点核心亮翠绿渐变 -->
+    <linearGradient id="node-core" x1="144" y1="144" x2="192" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- 柔和分层投影 -->
+    <filter id="tile-shadow" x="40" y="44" width="180" height="180" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#042F2E" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- 底座外轮廓阴影描边（确保纯白底色边界清晰） -->
+  <rect x="13" y="13" width="230" height="230" rx="53" fill="#064E3B" fill-opacity="0.16"/>
+
+  <!-- 圆角渐变底座 -->
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#base-grad)"/>
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#base-sheen)"/>
+  <rect x="15.5" y="15.5" width="225" height="225" rx="50.5" stroke="url(#rim-grad)" stroke-width="3"/>
+
+  <!-- 模块化容器与守护节点连接总线 -->
+  <g stroke="#CCFBF1" stroke-opacity="0.55" stroke-width="8" stroke-linecap="round">
+    <line x1="122" y1="88" x2="136" y2="88"/>
+    <line x1="88" y1="122" x2="88" y2="136"/>
+    <line x1="122" y1="168" x2="140" y2="168"/>
+    <line x1="168" y1="122" x2="168" y2="140"/>
+  </g>
+
+  <!-- 模块化环境容器网格 + 右下角守护节点 -->
+  <g filter="url(#tile-shadow)">
+    <!-- 左上：主配置/环境容器 -->
+    <rect x="54" y="54" width="68" height="68" rx="18" fill="url(#tile-primary)"/>
+    <rect x="68" y="74" width="40" height="9" rx="4.5" fill="#0D9488" fill-opacity="0.85"/>
+    <rect x="68" y="92" width="26" height="9" rx="4.5" fill="#0284C7" fill-opacity="0.72"/>
+
+    <!-- 右上：任务工作负载容器 -->
+    <rect x="134" y="54" width="68" height="68" rx="18" fill="url(#tile-secondary)"/>
+    <rect x="150" y="72" width="36" height="32" rx="8" fill="#0D9488" fill-opacity="0.22" stroke="#0F766E" stroke-opacity="0.45" stroke-width="3"/>
+
+    <!-- 左下：运行时分片容器 -->
+    <rect x="54" y="134" width="68" height="68" rx="18" fill="url(#tile-secondary)"/>
+    <circle cx="88" cy="168" r="14" fill="#0284C7" fill-opacity="0.22" stroke="#0369A1" stroke-opacity="0.5" stroke-width="3"/>
+
+    <!-- 右下：常驻守护节点（Supervisor / Daemon Node） -->
+    <circle cx="168" cy="168" r="34" fill="#FFFFFF"/>
+    <circle cx="168" cy="168" r="22" fill="url(#node-core)"/>
+    <circle cx="168" cy="168" r="9" fill="#FFFFFF"/>
+  </g>
+</svg>

@@ -69,3 +69,13 @@ _避免使用_：Auto-upgrade, hot-patch, live-replace
 **ChecksumManifest（校验清单）**：
 随每个 Release 产物一并发布的 `SHA256SUMS.txt` 文件，用于在一键安装与 `SelfUpdate` 阶段验证压缩包完整性。
 _避免使用_：Hash-file, sig-list, manifest-digest
+
+### 桌面客户端
+
+**NavigationShell（导航壳层）**：
+桌面客户端承载窗口标题栏、侧边主导航与内容视图分层的顶层界面框架。
+_避免使用_：Sidebar-layout, main-frame, app-chrome
+
+**LaunchSplash（启动画面）**：
+桌面客户端在完成首轮运行状态就绪前展示的过渡启动界面，用于平滑衔接应用开启与主视图呈现。
+_避免使用_：Loading-screen, boot-dialog, splash-window
