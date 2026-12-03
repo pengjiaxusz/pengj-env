@@ -3,12 +3,27 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
+use pengj_env_core::bootstrap::{
+    BootstrapExecutionReport, BootstrapOptions, SystemCommandExecutor, execute_install,
+    execute_uninstall,
+};
 use pengj_env_core::config::{LoadContext, load_from_dir};
-use pengj_env_core::ipc::default_ipc_endpoint;
+use pengj_env_core::ipc::{
+    IpcRequest, IpcResponse, default_ipc_endpoint, dispatch_agent_request, send_ipc_request,
+    spawn_ipc_server,
+};
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
+use pengj_env_core::runtime::AgentRuntime;
 use pengj_env_ui::{UiShellConfig, bootstrap_status};
+
+/// 常驻 Agent 主循环的单步调度间隔。
+const AGENT_STEP_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 支持的一级子命令及其参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +32,7 @@ enum Command {
     Version,
     Status {
         config_dir: Option<PathBuf>,
+        ipc: Option<String>,
         json: bool,
     },
     Validate {
@@ -30,17 +46,40 @@ enum Command {
         task: String,
         lines: usize,
         state_dir: Option<PathBuf>,
+        ipc: Option<String>,
+    },
+    Restart {
+        task: String,
+        ipc: Option<String>,
+    },
+    Stop {
+        task: String,
+        ipc: Option<String>,
+    },
+    Reload {
+        ipc: Option<String>,
+    },
+    Shutdown {
+        ipc: Option<String>,
     },
     Install {
         dry_run: bool,
+        system: bool,
+        root: Option<PathBuf>,
         json: bool,
     },
     Uninstall {
         dry_run: bool,
+        system: bool,
+        root: Option<PathBuf>,
         json: bool,
     },
     Service,
-    Agent,
+    Agent {
+        config_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+        ipc: Option<String>,
+    },
     Ui,
     Doctor,
 }
@@ -56,8 +95,12 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
         "help" | "-h" | "--help" => Ok(Command::Help),
         "version" | "-V" | "--version" => Ok(Command::Version),
         "status" => {
-            let (config_dir, json) = parse_config_and_json_flags(rest)?;
-            Ok(Command::Status { config_dir, json })
+            let (config_dir, ipc, json) = parse_status_flags(rest)?;
+            Ok(Command::Status {
+                config_dir,
+                ipc,
+                json,
+            })
         }
         "validate" => {
             let (config_dir, _) = parse_config_and_json_flags(rest)?;
@@ -68,20 +111,84 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
             Ok(Command::Plan { config_dir, json })
         }
         "logs" => parse_logs_flags(rest),
+        "restart" => {
+            let (task, ipc) = parse_task_ipc_flags("restart", rest)?;
+            Ok(Command::Restart { task, ipc })
+        }
+        "stop" => {
+            let (task, ipc) = parse_task_ipc_flags("stop", rest)?;
+            Ok(Command::Stop { task, ipc })
+        }
+        "reload" => {
+            let ipc = parse_optional_ipc_flag(rest)?;
+            Ok(Command::Reload { ipc })
+        }
+        "shutdown" => {
+            let ipc = parse_optional_ipc_flag(rest)?;
+            Ok(Command::Shutdown { ipc })
+        }
         "install" => {
-            let (dry_run, json) = parse_bootstrap_flags(rest)?;
-            Ok(Command::Install { dry_run, json })
+            let (dry_run, system, root, json) = parse_bootstrap_flags(rest)?;
+            Ok(Command::Install {
+                dry_run,
+                system,
+                root,
+                json,
+            })
         }
         "uninstall" => {
-            let (dry_run, json) = parse_bootstrap_flags(rest)?;
-            Ok(Command::Uninstall { dry_run, json })
+            let (dry_run, system, root, json) = parse_bootstrap_flags(rest)?;
+            Ok(Command::Uninstall {
+                dry_run,
+                system,
+                root,
+                json,
+            })
         }
         "service" => Ok(Command::Service),
-        "agent" => Ok(Command::Agent),
+        "agent" => {
+            let (config_dir, state_dir, ipc) = parse_agent_flags(rest)?;
+            Ok(Command::Agent {
+                config_dir,
+                state_dir,
+                ipc,
+            })
+        }
         "ui" => Ok(Command::Ui),
         "doctor" => Ok(Command::Doctor),
         other => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+fn parse_status_flags(args: &[&str]) -> Result<(Option<PathBuf>, Option<String>, bool), String> {
+    let mut config_dir = None;
+    let mut ipc = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--config" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--config requires a directory path"))?;
+                config_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--ipc" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                ipc = Some((*val).to_string());
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    Ok((config_dir, ipc, json))
 }
 
 fn parse_config_and_json_flags(args: &[&str]) -> Result<(Option<PathBuf>, bool), String> {
@@ -113,6 +220,7 @@ fn parse_logs_flags(args: &[&str]) -> Result<Command, String> {
     };
     let mut lines = 50usize;
     let mut state_dir = None;
+    let mut ipc = None;
     let mut i = 1;
     while i < args.len() {
         match args[i] {
@@ -132,6 +240,13 @@ fn parse_logs_flags(args: &[&str]) -> Result<Command, String> {
                 state_dir = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--ipc" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                ipc = Some((*val).to_string());
+                i += 2;
+            }
             other => return Err(format!("unknown flag for logs: {other}")),
         }
     }
@@ -139,20 +254,126 @@ fn parse_logs_flags(args: &[&str]) -> Result<Command, String> {
         task: task.to_string(),
         lines,
         state_dir,
+        ipc,
     })
 }
 
-fn parse_bootstrap_flags(args: &[&str]) -> Result<(bool, bool), String> {
-    let mut dry_run = false;
-    let mut json = false;
-    for &arg in args {
-        match arg {
-            "--dry-run" => dry_run = true,
-            "--json" => json = true,
+fn parse_task_ipc_flags(cmd_name: &str, args: &[&str]) -> Result<(String, Option<String>), String> {
+    let mut task: Option<String> = None;
+    let mut ipc = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--ipc" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                ipc = Some((*val).to_string());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for {cmd_name}: {other}"));
+            }
+            positional => {
+                if task.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument for {cmd_name}: {positional}"
+                    ));
+                }
+                task = Some(positional.to_string());
+                i += 1;
+            }
+        }
+    }
+    let task = task.ok_or_else(|| format!("{cmd_name} requires a <task> name"))?;
+    Ok((task, ipc))
+}
+
+fn parse_optional_ipc_flag(args: &[&str]) -> Result<Option<String>, String> {
+    let mut ipc = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--ipc" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                ipc = Some((*val).to_string());
+                i += 2;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
-    Ok((dry_run, json))
+    Ok(ipc)
+}
+
+fn parse_agent_flags(
+    args: &[&str],
+) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<String>), String> {
+    let mut config_dir = None;
+    let mut state_dir = None;
+    let mut ipc = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--config" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--config requires a directory path"))?;
+                config_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--state-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--state-dir requires a directory path"))?;
+                state_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--ipc" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                ipc = Some((*val).to_string());
+                i += 2;
+            }
+            other => return Err(format!("unknown flag for agent: {other}")),
+        }
+    }
+    Ok((config_dir, state_dir, ipc))
+}
+
+fn parse_bootstrap_flags(args: &[&str]) -> Result<(bool, bool, Option<PathBuf>, bool), String> {
+    let mut dry_run = false;
+    let mut system = false;
+    let mut root = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--system" => {
+                system = true;
+                i += 1;
+            }
+            "--root" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--root requires a directory path"))?;
+                root = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    Ok((dry_run, system, root, json))
 }
 
 /// 返回命令行帮助文案。
@@ -163,18 +384,65 @@ fn usage() -> &'static str {
        pengj-env <COMMAND> [OPTIONS]\n\
      \n\
      COMMANDS:\n\
-       status [--config <dir>] [--json]              Show backend capabilities and configured tasks\n\
+       status [--config <dir>] [--ipc <endpoint>] [--json]\n\
+                                                     Show live agent status or offline config view\n\
        validate [--config <dir>]                     Validate config.toml, config.d/*.toml, and DAG\n\
        plan [--config <dir>] [--json]                Print topologically ordered startup plan\n\
-       logs <task> [--lines N] [--state-dir <dir>]   Show recent rotated logs for a task\n\
-       install [--dry-run] [--json]                  Show or apply OS service/agent bootstrap plan\n\
-       uninstall [--dry-run] [--json]                Show or remove OS service/agent bootstrap plan\n\
+       logs <task> [--lines N] [--state-dir <dir>] [--ipc <endpoint>]\n\
+                                                     Show live or offline rotated logs for a task\n\
+       restart <task> [--ipc <endpoint>]             Restart a managed task in the running agent\n\
+       stop <task> [--ipc <endpoint>]                Stop a managed task in the running agent\n\
+       reload [--ipc <endpoint>]                     Trigger hot reload in the running agent\n\
+       shutdown [--ipc <endpoint>]                   Gracefully stop the running agent\n\
+       install [--dry-run] [--system] [--root <dir>] [--json]\n\
+                                                     Install or preview OS service/agent bootstrap\n\
+       uninstall [--dry-run] [--system] [--root <dir>] [--json]\n\
+                                                     Remove or preview OS service/agent bootstrap\n\
        service                                       Run system-scoped background service shell\n\
-       agent                                         Run user-scoped session agent shell\n\
+       agent [--config <dir>] [--state-dir <dir>] [--ipc <endpoint>]\n\
+                                                     Run user-scoped session agent loop with IPC\n\
        ui                                            Launch desktop UI shell (unbound-ui)\n\
        doctor                                        Verify host environment readiness\n\
        version                                       Print version information\n\
        help                                          Print this help message"
+}
+
+/// 向运行中的 Agent 发送控制命令并格式化响应。
+fn send_control_command(ipc: Option<String>, req: IpcRequest) -> Result<String, String> {
+    let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
+    let resp = send_ipc_request(&endpoint, &req)
+        .map_err(|e| format!("failed to contact agent at {endpoint}: {e}"))?;
+    match resp {
+        IpcResponse::Ack { message } => Ok(message),
+        IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+        other => Err(format!("unexpected IPC response: {other:?}")),
+    }
+}
+
+/// 格式化原生开机引导安装/卸载报告（纯文本或 JSON）。
+fn format_bootstrap_report(
+    action: &str,
+    report: &BootstrapExecutionReport,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let mode = if report.dry_run { " (dry-run)" } else { "" };
+    let mut lines = vec![format!(
+        "{action} plan{mode} (platform={:?}):",
+        report.platform
+    )];
+    for path in &report.written_files {
+        lines.push(format!("- write: {}", path.display()));
+    }
+    for path in &report.removed_files {
+        lines.push(format!("- remove: {}", path.display()));
+    }
+    for cmd in &report.commands {
+        lines.push(format!("- run: {} {}", cmd.program, cmd.args.join(" ")));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// 执行对应子命令并返回标准输出文本。
@@ -186,12 +454,57 @@ fn execute(command: Command) -> Result<String, String> {
     match command {
         Command::Help => Ok(usage().to_string()),
         Command::Version => Ok(format!("pengj-env {}", env!("CARGO_PKG_VERSION"))),
-        Command::Status { config_dir, json } => {
+        Command::Status {
+            config_dir,
+            ipc,
+            json,
+        } => {
+            let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
+            match send_ipc_request(&endpoint, &IpcRequest::Status) {
+                Ok(IpcResponse::Status { tasks }) => {
+                    if json {
+                        let payload = serde_json::json!({
+                            "mode": "live",
+                            "backend": backend.name(),
+                            "capabilities": caps,
+                            "ipc": endpoint,
+                            "task_count": tasks.len(),
+                            "tasks": tasks,
+                        });
+                        return serde_json::to_string_pretty(&payload).map_err(|e| e.to_string());
+                    }
+                    let mut lines = vec![format!(
+                        "mode=live platform={:?} backend={} ipc={} tasks={}",
+                        caps.platform,
+                        backend.name(),
+                        endpoint,
+                        tasks.len()
+                    )];
+                    for task in &tasks {
+                        let pid = task
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| String::from("-"));
+                        lines.push(format!(
+                            "- {} state={:?} kind={:?} pid={} restarts={}",
+                            task.name, task.state, task.kind, pid, task.restart_count
+                        ));
+                    }
+                    return Ok(lines.join("\n"));
+                }
+                Ok(IpcResponse::Error { code, message }) => {
+                    return Err(format!("{code}: {message}"));
+                }
+                Ok(_) | Err(_) => {}
+            }
+
+            // 本机 Agent 未运行或无法连接时，优雅回退至离线配置视图
             let cfg_dir = config_dir.unwrap_or(paths.config_dir);
             let ctx = LoadContext::from_host(cfg_dir.clone(), paths.state_dir.clone());
             let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
             if json {
                 let payload = serde_json::json!({
+                    "mode": "offline",
                     "backend": backend.name(),
                     "capabilities": caps,
                     "config_dir": cfg_dir,
@@ -266,7 +579,30 @@ fn execute(command: Command) -> Result<String, String> {
             task,
             lines,
             state_dir,
+            ipc,
         } => {
+            let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
+            let req = IpcRequest::Logs {
+                task: task.clone(),
+                lines,
+            };
+            match send_ipc_request(&endpoint, &req) {
+                Ok(IpcResponse::Logs {
+                    task: resp_task,
+                    lines: content,
+                }) => {
+                    if content.is_empty() {
+                        return Ok(format!("no logs found for `{resp_task}`"));
+                    }
+                    return Ok(content.join("\n"));
+                }
+                Ok(IpcResponse::Error { code, message }) => {
+                    return Err(format!("{code}: {message}"));
+                }
+                Ok(_) | Err(_) => {}
+            }
+
+            // 本机 Agent 不可连时，优雅回退至本地日志文件尾部读取
             let base = state_dir.unwrap_or(paths.state_dir);
             let log_path = base.join("logs").join(format!("{task}.log"));
             let content = read_tail_lines(&log_path, lines).map_err(|e| e.to_string())?;
@@ -276,54 +612,88 @@ fn execute(command: Command) -> Result<String, String> {
                 Ok(content.join("\n"))
             }
         }
-        Command::Install { dry_run, json } => {
+        Command::Restart { task, ipc } => send_control_command(ipc, IpcRequest::Restart { task }),
+        Command::Stop { task, ipc } => send_control_command(ipc, IpcRequest::Stop { task }),
+        Command::Reload { ipc } => send_control_command(ipc, IpcRequest::Reload),
+        Command::Shutdown { ipc } => send_control_command(ipc, IpcRequest::Shutdown),
+        Command::Install {
+            dry_run,
+            system,
+            root,
+            json,
+        } => {
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
-            let plan = backend.bootstrap_plan(&exe);
-            if json {
-                return serde_json::to_string_pretty(&plan.install_steps)
-                    .map_err(|e| e.to_string());
-            }
-            let header = if dry_run {
-                "install plan (dry-run):"
-            } else {
-                "install plan (review and run with elevated privileges as required):"
+            let opts = BootstrapOptions {
+                binary_path: exe,
+                system_scope: system,
+                dry_run,
+                root_override: root,
             };
-            let steps: Vec<String> = plan
-                .install_steps
-                .iter()
-                .map(|s| format!("- {}: {}", s.name, s.content_or_command))
-                .collect();
-            Ok(format!("{header}\n{}", steps.join("\n")))
+            let executor = SystemCommandExecutor;
+            let report =
+                execute_install(caps.platform, &opts, &executor).map_err(|e| e.to_string())?;
+            format_bootstrap_report("install", &report, json)
         }
-        Command::Uninstall { dry_run, json } => {
+        Command::Uninstall {
+            dry_run,
+            system,
+            root,
+            json,
+        } => {
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
-            let plan = backend.bootstrap_plan(&exe);
-            if json {
-                return serde_json::to_string_pretty(&plan.uninstall_steps)
-                    .map_err(|e| e.to_string());
-            }
-            let header = if dry_run {
-                "uninstall plan (dry-run):"
-            } else {
-                "uninstall plan:"
+            let opts = BootstrapOptions {
+                binary_path: exe,
+                system_scope: system,
+                dry_run,
+                root_override: root,
             };
-            let steps: Vec<String> = plan
-                .uninstall_steps
-                .iter()
-                .map(|s| format!("- {}: {}", s.name, s.content_or_command))
-                .collect();
-            Ok(format!("{header}\n{}", steps.join("\n")))
+            let executor = SystemCommandExecutor;
+            let report =
+                execute_uninstall(caps.platform, &opts, &executor).map_err(|e| e.to_string())?;
+            format_bootstrap_report("uninstall", &report, json)
         }
         Command::Service => Ok(format!(
             "service runtime ready on {} (ipc={})",
             backend.name(),
             default_ipc_endpoint("service")
         )),
-        Command::Agent => Ok(format!(
-            "agent runtime ready on {} (ipc={})",
-            backend.name(),
-            default_ipc_endpoint("agent")
-        )),
+        Command::Agent {
+            config_dir,
+            state_dir,
+            ipc,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let st_dir = state_dir.unwrap_or(paths.state_dir);
+            let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
+
+            let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
+            let handle = AgentRuntime::new(ctx, st_dir)
+                .map_err(|e| e.to_string())?
+                .into_handle();
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let ipc_handle = handle.clone();
+            let ipc_stop = Arc::clone(&stop);
+            let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
+                Arc::new(move |req| dispatch_agent_request(&ipc_handle, req, &ipc_stop));
+
+            let server = spawn_ipc_server(&endpoint, handler, Arc::clone(&stop))
+                .map_err(|e| e.to_string())?;
+            let bound = server.bound_endpoint().to_string();
+
+            while !stop.load(Ordering::SeqCst) {
+                if let Err(err) = handle.step() {
+                    eprintln!("warning: agent step failed: {err}");
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(AGENT_STEP_INTERVAL);
+            }
+
+            server.join();
+            Ok(format!("agent stopped gracefully (ipc={bound})"))
+        }
         Command::Ui => {
             let status = bootstrap_status(&UiShellConfig::default());
             Ok(format!(
@@ -367,27 +737,112 @@ mod tests {
         assert_eq!(parse_command(&[]), Ok(Command::Help));
         assert_eq!(parse_command(&["--version"]), Ok(Command::Version));
         assert_eq!(
+            parse_command(&[
+                "status",
+                "--config",
+                "/tmp/cfg",
+                "--ipc",
+                "tcp://127.0.0.1:41234",
+                "--json"
+            ]),
+            Ok(Command::Status {
+                config_dir: Some(PathBuf::from("/tmp/cfg")),
+                ipc: Some(String::from("tcp://127.0.0.1:41234")),
+                json: true,
+            })
+        );
+        assert_eq!(
             parse_command(&["validate", "--config", "/tmp/cfg"]),
             Ok(Command::Validate {
                 config_dir: Some(PathBuf::from("/tmp/cfg"))
             })
         );
         assert_eq!(
-            parse_command(&["logs", "example-daemon", "--lines", "20"]),
+            parse_command(&[
+                "logs",
+                "example-daemon",
+                "--lines",
+                "20",
+                "--ipc",
+                "tcp://127.0.0.1:41234"
+            ]),
             Ok(Command::Logs {
                 task: String::from("example-daemon"),
                 lines: 20,
                 state_dir: None,
+                ipc: Some(String::from("tcp://127.0.0.1:41234")),
             })
         );
         assert_eq!(
-            parse_command(&["install", "--dry-run", "--json"]),
+            parse_command(&["restart", "example-daemon", "--ipc", "tcp://127.0.0.1:9001"]),
+            Ok(Command::Restart {
+                task: String::from("example-daemon"),
+                ipc: Some(String::from("tcp://127.0.0.1:9001")),
+            })
+        );
+        assert_eq!(
+            parse_command(&["stop", "example-daemon"]),
+            Ok(Command::Stop {
+                task: String::from("example-daemon"),
+                ipc: None,
+            })
+        );
+        assert_eq!(
+            parse_command(&["reload", "--ipc", "tcp://127.0.0.1:9001"]),
+            Ok(Command::Reload {
+                ipc: Some(String::from("tcp://127.0.0.1:9001")),
+            })
+        );
+        assert_eq!(
+            parse_command(&["shutdown", "--ipc", "tcp://127.0.0.1:9001"]),
+            Ok(Command::Shutdown {
+                ipc: Some(String::from("tcp://127.0.0.1:9001")),
+            })
+        );
+        assert_eq!(
+            parse_command(&[
+                "install",
+                "--dry-run",
+                "--system",
+                "--root",
+                "/tmp/root",
+                "--json"
+            ]),
             Ok(Command::Install {
                 dry_run: true,
+                system: true,
+                root: Some(PathBuf::from("/tmp/root")),
                 json: true,
             })
         );
+        assert_eq!(
+            parse_command(&["uninstall", "--dry-run", "--root", "/tmp/root"]),
+            Ok(Command::Uninstall {
+                dry_run: true,
+                system: false,
+                root: Some(PathBuf::from("/tmp/root")),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_command(&[
+                "agent",
+                "--config",
+                "/tmp/cfg",
+                "--state-dir",
+                "/tmp/state",
+                "--ipc",
+                "tcp://127.0.0.1:0"
+            ]),
+            Ok(Command::Agent {
+                config_dir: Some(PathBuf::from("/tmp/cfg")),
+                state_dir: Some(PathBuf::from("/tmp/state")),
+                ipc: Some(String::from("tcp://127.0.0.1:0")),
+            })
+        );
         assert!(parse_command(&["unknown"]).is_err());
+        assert!(parse_command(&["restart"]).is_err());
+        assert!(parse_command(&["stop"]).is_err());
     }
 
     #[test]
@@ -426,7 +881,7 @@ after = ["example-daemon"]
     }
 
     #[test]
-    fn reads_task_logs_and_renders_install_dry_run() {
+    fn reads_task_logs_and_renders_bootstrap_dry_run_with_root() {
         let tmp = TempDir::new().expect("create temp dir");
         let logs_dir = tmp.path().join("logs");
         fs::create_dir_all(&logs_dir).expect("create logs dir");
@@ -436,15 +891,161 @@ after = ["example-daemon"]
             task: String::from("example-daemon"),
             lines: 2,
             state_dir: Some(tmp.path().to_path_buf()),
+            ipc: None,
         })
         .expect("logs succeeds");
         assert_eq!(out, "line2\nline3");
 
+        let bootstrap_root = tmp.path().join("bootstrap-root");
         let install_out = execute(Command::Install {
             dry_run: true,
+            system: true,
+            root: Some(bootstrap_root.clone()),
             json: false,
         })
         .expect("install dry-run succeeds");
-        assert!(install_out.contains("install plan (dry-run):"));
+        assert!(install_out.contains("install plan (dry-run)"));
+
+        let install_json = execute(Command::Install {
+            dry_run: true,
+            system: false,
+            root: Some(bootstrap_root.clone()),
+            json: true,
+        })
+        .expect("install dry-run json succeeds");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&install_json).expect("valid install json");
+        assert_eq!(parsed["dry_run"], true);
+        assert!(
+            !parsed["commands"]
+                .as_array()
+                .expect("commands array")
+                .is_empty()
+        );
+
+        let uninstall_out = execute(Command::Uninstall {
+            dry_run: true,
+            system: false,
+            root: Some(bootstrap_root.clone()),
+            json: false,
+        })
+        .expect("uninstall dry-run succeeds");
+        assert!(uninstall_out.contains("uninstall plan (dry-run)"));
+
+        // dry-run 绝不应实际创建单元文件
+        assert!(!bootstrap_root.exists());
+    }
+
+    /// CLI 与真实 `AgentRuntime` + 本机 IPC 的端到端控制流及离线回退验证。
+    #[test]
+    fn cli_controls_live_agent_over_ipc_and_falls_back_offline() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let logs_dir = state_dir.join("logs");
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::create_dir_all(&logs_dir).expect("create logs dir");
+
+        let main_cfg = cfg_dir.join("config.toml");
+        fs::write(
+            &main_cfg,
+            r#"
+[[tasks]]
+name = "example-daemon"
+command = "example-daemon"
+kind = "daemon"
+"#,
+        )
+        .expect("write initial config");
+        fs::write(
+            logs_dir.join("example-daemon.log"),
+            "[1][stdout] alpha\n[2][stdout] beta\n[3][stdout] gamma\n",
+        )
+        .expect("write log file");
+
+        let ctx = LoadContext::from_host(cfg_dir.clone(), state_dir.clone());
+        let handle = AgentRuntime::new(ctx, state_dir)
+            .expect("create agent runtime")
+            .into_handle();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let ipc_handle = handle.clone();
+        let ipc_stop = Arc::clone(&stop);
+        let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
+            Arc::new(move |req| dispatch_agent_request(&ipc_handle, req, &ipc_stop));
+
+        let server = spawn_ipc_server("tcp://127.0.0.1:0", handler, Arc::clone(&stop))
+            .expect("spawn ipc server");
+        let endpoint = server.bound_endpoint().to_string();
+
+        // 实时 status（纯文本与 JSON）
+        let live_status = execute(Command::Status {
+            config_dir: None,
+            ipc: Some(endpoint.clone()),
+            json: false,
+        })
+        .expect("live status succeeds");
+        assert!(live_status.contains("mode=live"));
+        assert!(live_status.contains("example-daemon"));
+
+        let live_status_json = execute(Command::Status {
+            config_dir: None,
+            ipc: Some(endpoint.clone()),
+            json: true,
+        })
+        .expect("live status json succeeds");
+        let status_val: serde_json::Value =
+            serde_json::from_str(&live_status_json).expect("valid status json");
+        assert_eq!(status_val["mode"], "live");
+        assert_eq!(status_val["task_count"], 1);
+
+        // 实时 logs
+        let live_logs = execute(Command::Logs {
+            task: String::from("example-daemon"),
+            lines: 2,
+            state_dir: None,
+            ipc: Some(endpoint.clone()),
+        })
+        .expect("live logs succeeds");
+        assert_eq!(live_logs, "[2][stdout] beta\n[3][stdout] gamma");
+
+        // 实时 reload / stop / restart / shutdown
+        let reload_out = execute(Command::Reload {
+            ipc: Some(endpoint.clone()),
+        })
+        .expect("reload succeeds");
+        assert_eq!(reload_out, "no changes");
+
+        let stop_out = execute(Command::Stop {
+            task: String::from("example-daemon"),
+            ipc: Some(endpoint.clone()),
+        })
+        .expect("stop succeeds");
+        assert!(stop_out.contains("stopped"));
+
+        let restart_out = execute(Command::Restart {
+            task: String::from("example-daemon"),
+            ipc: Some(endpoint.clone()),
+        })
+        .expect("restart succeeds");
+        assert!(restart_out.contains("restarted"));
+
+        let shutdown_out = execute(Command::Shutdown {
+            ipc: Some(endpoint.clone()),
+        })
+        .expect("shutdown succeeds");
+        assert!(shutdown_out.contains("shutting down"));
+        assert!(stop.load(Ordering::SeqCst));
+        server.join();
+
+        // Agent 退出后，status 应优雅回退至离线配置视图
+        let offline_status = execute(Command::Status {
+            config_dir: Some(cfg_dir),
+            ipc: Some(endpoint),
+            json: false,
+        })
+        .expect("offline fallback status succeeds");
+        assert!(offline_status.contains("tasks=1"));
+        assert!(!offline_status.contains("mode=live"));
     }
 }
