@@ -1,15 +1,17 @@
-//! 基于 `unbound-ui` `NavigationShell` 同源几何的三页视图无头布局验证。
+//! 基于 `unbound-ui` `NavigationShell` 同源几何的五页视图无头布局验证。
 //!
-//! 本模块直接消费 [`crate::scene::build_navigation_shell`] 与
-//! [`crate::scene::compute_content_layout`] 产出的真实几何，在无 GPU 与无显示服务器的 CI 环境中
-//! 毫秒级完成防重叠、防裁剪、交互目标最小尺寸与对比度几何断言。
+//! 本模块直接消费 [`crate::scene::build_navigation_shell`]、
+//! [`crate::scene::compute_content_layout`] 与 [`crate::scene::compute_page_toolbar_buttons`]
+//! 产出的真实几何，在无 GPU 与无显示服务器的 CI 环境中毫秒级完成防重叠、防裁剪、
+//! 交互目标最小尺寸与对比度几何断言。
 
 use unbound_headless::{Frame, FrameBuilder, Harness, NodeKind, Report};
 use unbound_math::{Rect, Vec2};
 use unbound_theme::{Palette, ThemeKind, Token};
 
 use crate::scene::{
-    OFFLINE_BANNER_TEXT, build_navigation_shell, compute_content_layout, page_header_title,
+    OFFLINE_BANNER_TEXT, build_navigation_shell, compute_content_layout,
+    compute_page_toolbar_buttons, page_content_below_toolbar, page_header_title,
 };
 use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
 
@@ -129,7 +131,6 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         "NavigationContent",
     );
 
-    // 顶部 28px 页头与右侧 Reload 按钮
     if let Some(header_rect) = content_layout.header_rect {
         b.open(NodeKind::Container, header_rect, "NavigationHeader");
         let title_right = content_layout
@@ -180,7 +181,6 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         b.close(); // 关闭 NavigationHeader
     }
 
-    // 离线只读降级横幅（OfflineFallback）
     if let Some(banner_rect) = content_layout.offline_banner_rect {
         b.open(NodeKind::Container, banner_rect, "OfflineBanner");
         let banner_text = inset_rect(banner_rect, 16.0, 8.0);
@@ -197,7 +197,6 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         b.close();
     }
 
-    // 异步操作反馈条
     if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
     {
         let msg = match feedback {
@@ -218,16 +217,72 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         b.close();
     }
 
-    // 3. 页面主体（滚动与裁剪容器）
+    // 3. 页面主体（包含同源工具栏与内容区）
     let body_rect = content_layout.page_body_rect;
     b.open(NodeKind::Container, body_rect, "PageBody");
     b.set_scrollable(true);
     b.set_clip(body_rect);
 
+    let toolbar_buttons = compute_page_toolbar_buttons(state, body_rect);
+    for btn in &toolbar_buttons {
+        b.open(
+            NodeKind::Interactive {
+                min_size: NodeKind::DEFAULT_MIN_SIZE,
+                occluded: false,
+            },
+            btn.rect,
+            &format!("Toolbar {}", btn.label),
+        );
+        let txt_rect = inset_rect(btn.rect, 8.0, 6.0);
+        b.open(
+            NodeKind::Text {
+                ink: txt_rect,
+                ellipsis: true,
+            },
+            txt_rect,
+            &btn.label,
+        );
+        b.set_text_colors(colors.text_primary, colors.card_bg);
+        b.close();
+        b.close();
+    }
+
+    let list_rect = page_content_below_toolbar(body_rect);
     match state.page {
-        NavPage::Tasks => build_tasks_page(&mut b, state, body_rect, colors),
-        NavPage::Logs => build_logs_page(&mut b, state, body_rect, colors),
-        NavPage::Config => build_config_page(&mut b, state, body_rect, colors),
+        NavPage::Tasks => build_tasks_page(&mut b, state, list_rect, colors),
+        NavPage::Logs => build_logs_page(&mut b, state, list_rect, colors),
+        NavPage::Config => build_info_list_page(
+            &mut b,
+            &[
+                format!("Config Dir: {}", state.config_overview.config_dir),
+                format!("State Dir: {}", state.config_overview.state_dir),
+                format!("Plan Items: {}", state.plan_items.len()),
+            ],
+            list_rect,
+            colors,
+            "ConfigRow",
+        ),
+        NavPage::Bootstrap => build_info_list_page(
+            &mut b,
+            &[
+                format!("Bootstrap Steps: {}", state.bootstrap_step_count),
+                format!("System Scope: {}", state.bootstrap_system_scope),
+            ],
+            list_rect,
+            colors,
+            "BootstrapRow",
+        ),
+        NavPage::System => build_info_list_page(
+            &mut b,
+            &[
+                format!("Version: {}", state.doctor.version),
+                format!("Backend: {}", state.doctor.backend),
+                format!("Agent IPC: {}", state.doctor.agent_endpoint),
+            ],
+            list_rect,
+            colors,
+            "SystemRow",
+        ),
     }
 
     b.close(); // 关闭 PageBody
@@ -258,7 +313,7 @@ fn build_tasks_page(
                 ellipsis: true,
             },
             text_rect,
-            "No managed tasks found in current configuration",
+            "No managed tasks match current filters",
         );
         b.set_text_colors(colors.text_secondary, colors.card_bg);
         b.close();
@@ -281,7 +336,7 @@ fn build_tasks_page(
         b.open(NodeKind::Container, row_rect, &row_label);
 
         let action_space = if state.controls_enabled() {
-            204.0
+            284.0
         } else {
             24.0
         };
@@ -308,9 +363,9 @@ fn build_tasks_page(
 
         if state.controls_enabled() {
             let restart_rect = Rect::new(
-                row_rect.origin.x + row_rect.size.x - 184.0,
+                row_rect.origin.x + row_rect.size.x - 176.0,
                 row_rect.origin.y + 6.0,
-                84.0,
+                80.0,
                 28.0,
             );
             b.open(
@@ -335,9 +390,9 @@ fn build_tasks_page(
             b.close();
 
             let stop_rect = Rect::new(
-                row_rect.origin.x + row_rect.size.x - 92.0,
+                row_rect.origin.x + row_rect.size.x - 88.0,
                 row_rect.origin.y + 6.0,
-                80.0,
+                76.0,
                 28.0,
             );
             b.open(
@@ -409,30 +464,13 @@ fn build_logs_page(b: &mut FrameBuilder, state: &UiState, body_rect: Rect, color
     }
 }
 
-fn build_config_page(
+fn build_info_list_page(
     b: &mut FrameBuilder,
-    state: &UiState,
+    rows: &[String],
     body_rect: Rect,
     colors: ResolvedColors,
+    prefix: &str,
 ) {
-    let rows = [
-        format!("Config Dir: {}", state.config_overview.config_dir),
-        format!("State Dir: {}", state.config_overview.state_dir),
-        format!(
-            "Active Profiles: {}",
-            if state.config_overview.active_profiles.is_empty() {
-                String::from("<default>")
-            } else {
-                state.config_overview.active_profiles.join(", ")
-            }
-        ),
-        format!(
-            "Strict Elevated ACL: {}",
-            state.config_overview.strict_elevated_acl
-        ),
-        format!("Bootstrap Steps: {}", state.bootstrap_step_count),
-    ];
-
     for (idx, text) in rows.iter().enumerate() {
         let y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
         if y + ROW_HEIGHT > body_rect.origin.y + body_rect.size.y {
@@ -444,7 +482,7 @@ fn build_config_page(
             body_rect.size.x.max(160.0),
             ROW_HEIGHT,
         );
-        b.open(NodeKind::Container, row_rect, &format!("ConfigRow {idx}"));
+        b.open(NodeKind::Container, row_rect, &format!("{prefix} {idx}"));
         let txt_rect = inset_rect(row_rect, 14.0, 10.0);
         b.open(
             NodeKind::Text {
@@ -478,7 +516,9 @@ pub fn verify_layout(state: &UiState, viewport: Rect) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{AggregatedStatus, ConfigOverview, ScopeConnectionState, TaskViewItem};
+    use crate::client::{
+        AggregatedStatus, ConfigOverview, DoctorSummary, ScopeConnectionState, TaskViewItem,
+    };
     use crate::state::{UiAction, reduce};
     use pengj_env_core::supervisor::TaskState;
     use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
@@ -493,7 +533,11 @@ mod tests {
                 } else {
                     ScopeConnectionState::Online
                 },
-                service_connection: ScopeConnectionState::Offline,
+                service_connection: if offline {
+                    ScopeConnectionState::Offline
+                } else {
+                    ScopeConnectionState::Online
+                },
                 offline_fallback: offline,
                 tasks: vec![
                     TaskViewItem {
@@ -528,6 +572,13 @@ mod tests {
                     validation_error: None,
                 },
                 bootstrap_steps: Vec::new(),
+                plan_items: Vec::new(),
+                doctor: DoctorSummary {
+                    version: String::from("0.5.1"),
+                    backend: String::from("linux"),
+                    agent_endpoint: String::from("unix:///tmp/agent.sock"),
+                    ..DoctorSummary::default()
+                },
             }),
         );
         reduce(
@@ -544,10 +595,16 @@ mod tests {
     }
 
     #[test]
-    fn all_pages_themes_and_offline_modes_pass_unbound_headless_harness() {
+    fn all_five_pages_themes_and_offline_modes_pass_unbound_headless_harness() {
         for offline in [false, true] {
             for theme in [ThemeMode::Dark, ThemeMode::Light] {
-                for page in [NavPage::Tasks, NavPage::Logs, NavPage::Config] {
+                for page in [
+                    NavPage::Tasks,
+                    NavPage::Logs,
+                    NavPage::Config,
+                    NavPage::Bootstrap,
+                    NavPage::System,
+                ] {
                     let mut state = populated_state(offline);
                     state.theme = theme;
                     state.page = page;

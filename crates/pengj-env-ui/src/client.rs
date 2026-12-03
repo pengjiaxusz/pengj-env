@@ -1,17 +1,28 @@
-//! 双作用域本机控制面聚合客户端与离线只读降级层（工单 #11）。
+//! 双作用域本机控制面聚合客户端与离线只读降级层。
 //!
 //! 负责聚合本机 `Agent`（`User`）与 `Service`（`System`）两个 NDJSON IPC 端点，
-//! 并在两者均不可连时自动进入 `OfflineFallback` 离线只读模式。
+//! 在两者均不可连时自动进入 `OfflineFallback` 离线只读模式，并完整覆盖
+//! `pengj-env-cli` 全部操作能力（状态、日志、启停/提权、校验/计划、开机引导、诊断与自更新）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use pengj_env_core::bootstrap::{
+    BootstrapExecutionReport, BootstrapOptions, SystemCommandExecutor, execute_install,
+    execute_uninstall,
+};
+use pengj_env_core::broker::read_ipc_token;
 use pengj_env_core::config::{LoadContext, load_from_dir};
 use pengj_env_core::ipc::{IpcRequest, IpcResponse, default_ipc_endpoint, send_ipc_request};
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_core::supervisor::TaskState;
+use pengj_env_core::updater::{
+    DEFAULT_GITHUB_REPO, SelfUpdateOptions, SystemArchiveExtractor, SystemReleaseTransport,
+    check_for_update, current_release_target, execute_self_update,
+};
 use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
 
 /// 单个作用域控制面端点的连接状态。
@@ -36,6 +47,16 @@ pub struct TaskViewItem {
     pub source_label: String,
 }
 
+/// 面向配置与启动计划页的拓扑任务项（对应 `pengj-env plan`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItemView {
+    pub name: String,
+    pub kind: TaskKind,
+    pub scope: RuntimeScope,
+    pub privilege: PrivilegeLevel,
+    pub fingerprint: String,
+}
+
 /// 面向配置与引导页的只读配置概览。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigOverview {
@@ -54,6 +75,39 @@ pub struct BootstrapStepView {
     pub detail: String,
 }
 
+/// 面向开机引导页的 Dry-Run 预览或实际执行报告（对应 `install` / `uninstall`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapPreviewView {
+    pub action: String,
+    pub system_scope: bool,
+    pub dry_run: bool,
+    pub lines: Vec<String>,
+}
+
+/// 面向系统与更新页的宿主环境诊断摘要（对应 `doctor` 与 `version`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorSummary {
+    pub version: String,
+    pub platform: String,
+    pub backend: String,
+    pub supports_system_service: bool,
+    pub supports_user_agent: bool,
+    pub supports_elevated_broker: bool,
+    pub config_dir: String,
+    pub state_dir: String,
+    pub agent_endpoint: String,
+    pub service_endpoint: String,
+}
+
+/// 面向系统与更新页的新版本检查结果（对应 `check-update`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckView {
+    pub current: String,
+    pub latest: String,
+    pub update_available: bool,
+    pub release_url: String,
+}
+
 /// 聚合 `Agent` + `Service` 与本地只读配置后的完整快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AggregatedStatus {
@@ -64,9 +118,13 @@ pub struct AggregatedStatus {
     pub tasks: Vec<TaskViewItem>,
     pub config_overview: ConfigOverview,
     pub bootstrap_steps: Vec<BootstrapStepView>,
+    #[serde(default)]
+    pub plan_items: Vec<PlanItemView>,
+    #[serde(default)]
+    pub doctor: DoctorSummary,
 }
 
-/// 高层测试接缝 1：桌面客户端访问后台控制面的统一抽象。
+/// 高层测试接缝 1：桌面客户端访问后台控制面与本机 CLI 能力的统一抽象。
 pub trait ControlPlaneClient: Send + Sync {
     fn fetch_status(&self) -> AggregatedStatus;
     fn fetch_logs(
@@ -78,6 +136,48 @@ pub trait ControlPlaneClient: Send + Sync {
     fn restart_task(&self, task: &str, scope: RuntimeScope) -> Result<String, String>;
     fn stop_task(&self, task: &str, scope: RuntimeScope) -> Result<String, String>;
     fn reload(&self, scope: RuntimeScope) -> Result<String, String>;
+
+    /// 优雅停止运行中的 `Agent` 或 `Service`（对应 `pengj-env shutdown`）。
+    fn shutdown(&self, _scope: RuntimeScope) -> Result<String, String> {
+        Err(String::from("shutdown is not supported by this client"))
+    }
+
+    /// 通过 `Service` 内置的 `ElevationBroker` 启动白名单提权任务（对应 `launch-elevated`）。
+    fn launch_elevated(&self, _task: &str) -> Result<String, String> {
+        Err(String::from(
+            "launch-elevated is not supported by this client",
+        ))
+    }
+
+    /// 后台独立拉起用户态 `pengj-env agent` 进程。
+    fn start_agent(&self) -> Result<String, String> {
+        Err(String::from("start-agent is not supported by this client"))
+    }
+
+    /// 校验 `config.toml`、`config.d/*.toml` 与依赖 DAG（对应 `pengj-env validate`）。
+    fn validate_config(&self) -> Result<String, String> {
+        Err(String::from("validate is not supported by this client"))
+    }
+
+    /// 预览或执行 OS 开机引导安装/卸载（对应 `install` / `uninstall`）。
+    fn run_bootstrap(
+        &self,
+        _install: bool,
+        _system_scope: bool,
+        _dry_run: bool,
+    ) -> Result<BootstrapPreviewView, String> {
+        Err(String::from("bootstrap is not supported by this client"))
+    }
+
+    /// 检查 GitHub Releases 是否存在更新版本（对应 `check-update`）。
+    fn check_update(&self) -> Result<UpdateCheckView, String> {
+        Err(String::from("check-update is not supported by this client"))
+    }
+
+    /// 预览或执行原子自更新（对应 `self update`）。
+    fn self_update(&self, _dry_run: bool, _force: bool, _restart: bool) -> Result<String, String> {
+        Err(String::from("self-update is not supported by this client"))
+    }
 }
 
 /// 生产环境双作用域本机 IPC 聚合客户端。
@@ -116,11 +216,69 @@ impl LocalControlPlaneClient {
             Err(err) => Err(err.to_string()),
         }
     }
+
+    /// 查找与当前可执行文件同目录的 `pengj-env` CLI 二进制路径，缺失时回退 PATH 名称。
+    fn resolve_cli_binary() -> PathBuf {
+        let cli_name = if cfg!(target_os = "windows") {
+            "pengj-env.exe"
+        } else {
+            "pengj-env"
+        };
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(cli_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        PathBuf::from(cli_name)
+    }
+
+    fn format_bootstrap_preview(
+        action: &str,
+        system_scope: bool,
+        report: &BootstrapExecutionReport,
+    ) -> BootstrapPreviewView {
+        let mode = if report.dry_run { "dry-run" } else { "applied" };
+        let scope = if system_scope { "system" } else { "user" };
+        let mut lines = vec![format!(
+            "{action} ({scope}, {mode}, platform={:?}):",
+            report.platform
+        )];
+        for path in &report.written_files {
+            lines.push(format!("+ write: {}", path.display()));
+        }
+        for path in &report.removed_files {
+            lines.push(format!("- remove: {}", path.display()));
+        }
+        for cmd in &report.commands {
+            lines.push(format!("> run: {} {}", cmd.program, cmd.args.join(" ")));
+        }
+        if lines.len() == 1 {
+            lines.push(String::from("No filesystem or command changes required."));
+        }
+        BootstrapPreviewView {
+            action: action.to_owned(),
+            system_scope,
+            dry_run: report.dry_run,
+            lines,
+        }
+    }
+
+    fn install_dir_for_self_update() -> Result<PathBuf, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed to locate current executable: {e}"))?;
+        exe.parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| String::from("cannot determine installation directory"))
+    }
 }
 
 impl ControlPlaneClient for LocalControlPlaneClient {
     fn fetch_status(&self) -> AggregatedStatus {
         let backend = HostBackend;
+        let caps = backend.capabilities();
         let ctx = LoadContext::from_host(self.config_dir.clone(), self.state_dir.clone());
         let loaded_res = load_from_dir(&ctx);
 
@@ -136,6 +294,7 @@ impl ControlPlaneClient for LocalControlPlaneClient {
         let mut declared_meta: std::collections::HashMap<String, (PrivilegeLevel, String)> =
             std::collections::HashMap::new();
         let mut offline_tasks = Vec::new();
+        let mut plan_items = Vec::new();
 
         match &loaded_res {
             Ok(cfg) => {
@@ -150,6 +309,13 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| String::from("config.toml"));
                     declared_meta.insert(task.name.clone(), (task.privilege, src.clone()));
+                    plan_items.push(PlanItemView {
+                        name: task.name.clone(),
+                        kind: task.kind,
+                        scope: task.scope,
+                        privilege: task.privilege,
+                        fingerprint: task.fingerprint().as_str().to_owned(),
+                    });
                     offline_tasks.push(TaskViewItem {
                         name: task.name.clone(),
                         kind: task.kind,
@@ -168,17 +334,9 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             }
         }
 
-        let cli_name = if cfg!(target_os = "windows") {
-            "pengj-env.exe"
-        } else {
-            "pengj-env"
-        };
-        let exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join(cli_name)))
-            .unwrap_or_else(|| PathBuf::from(cli_name));
+        let cli_bin = Self::resolve_cli_binary();
         let bootstrap_steps = backend
-            .bootstrap_plan(&exe)
+            .bootstrap_plan(&cli_bin)
             .install_steps
             .into_iter()
             .map(|step| BootstrapStepView {
@@ -186,6 +344,19 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                 detail: step.content_or_command,
             })
             .collect();
+
+        let doctor = DoctorSummary {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            platform: format!("{:?}", caps.platform),
+            backend: backend.name().to_owned(),
+            supports_system_service: caps.supports_system_service,
+            supports_user_agent: caps.supports_user_agent,
+            supports_elevated_broker: caps.supports_elevated_broker,
+            config_dir: self.config_dir.display().to_string(),
+            state_dir: self.state_dir.display().to_string(),
+            agent_endpoint: self.agent_endpoint.clone(),
+            service_endpoint: self.service_endpoint.clone(),
+        };
 
         let mut live_tasks = Vec::new();
         let agent_connection = match send_ipc_request(&self.agent_endpoint, &IpcRequest::Status) {
@@ -251,6 +422,8 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             },
             config_overview,
             bootstrap_steps,
+            plan_items,
+            doctor,
         }
     }
 
@@ -295,6 +468,138 @@ impl ControlPlaneClient for LocalControlPlaneClient {
 
     fn reload(&self, scope: RuntimeScope) -> Result<String, String> {
         self.send_ack_command(scope, IpcRequest::Reload)
+    }
+
+    fn shutdown(&self, scope: RuntimeScope) -> Result<String, String> {
+        self.send_ack_command(scope, IpcRequest::Shutdown)
+    }
+
+    fn launch_elevated(&self, task: &str) -> Result<String, String> {
+        let auth_token = read_ipc_token(&self.state_dir);
+        self.send_ack_command(
+            RuntimeScope::System,
+            IpcRequest::LaunchElevated {
+                task: task.to_string(),
+                auth_token,
+            },
+        )
+    }
+
+    fn start_agent(&self) -> Result<String, String> {
+        let cli_bin = Self::resolve_cli_binary();
+        let child = Command::new(&cli_bin)
+            .arg("agent")
+            .arg("--config")
+            .arg(&self.config_dir)
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .arg("--ipc")
+            .arg(&self.agent_endpoint)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("failed to launch `{}` agent: {err}", cli_bin.display()))?;
+        Ok(format!(
+            "started pengj-env agent (pid={}) on {}",
+            child.id(),
+            self.agent_endpoint
+        ))
+    }
+
+    fn validate_config(&self) -> Result<String, String> {
+        let ctx = LoadContext::from_host(self.config_dir.clone(), self.state_dir.clone());
+        let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "config valid: {} active task(s), strict_elevated_acl={}",
+            loaded.tasks.len(),
+            loaded.runtime.strict_elevated_acl
+        ))
+    }
+
+    fn run_bootstrap(
+        &self,
+        install: bool,
+        system_scope: bool,
+        dry_run: bool,
+    ) -> Result<BootstrapPreviewView, String> {
+        let caps = HostBackend.capabilities();
+        let opts = BootstrapOptions {
+            binary_path: Self::resolve_cli_binary(),
+            system_scope,
+            dry_run,
+            root_override: None,
+        };
+        let executor = SystemCommandExecutor;
+        let report = if install {
+            execute_install(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
+        } else {
+            execute_uninstall(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
+        };
+        let action = if install { "install" } else { "uninstall" };
+        Ok(Self::format_bootstrap_preview(
+            action,
+            system_scope,
+            &report,
+        ))
+    }
+
+    fn check_update(&self) -> Result<UpdateCheckView, String> {
+        let res = check_for_update(
+            &SystemReleaseTransport,
+            DEFAULT_GITHUB_REPO,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(UpdateCheckView {
+            current: res.current,
+            latest: res.latest,
+            update_available: res.update_available,
+            release_url: res.release_url,
+        })
+    }
+
+    fn self_update(&self, dry_run: bool, force: bool, restart: bool) -> Result<String, String> {
+        let install_dir = Self::install_dir_for_self_update()?;
+        let target = current_release_target().map_err(|e| e.to_string())?;
+        let report = execute_self_update(
+            &SystemReleaseTransport,
+            &SystemArchiveExtractor,
+            target,
+            &SelfUpdateOptions {
+                repo: String::from(DEFAULT_GITHUB_REPO),
+                current_version: String::from(env!("CARGO_PKG_VERSION")),
+                target_version: None,
+                force,
+                dry_run,
+                install_dir,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        if report.skipped_up_to_date {
+            return Ok(format!(
+                "pengj-env {} is already up to date (target: {})",
+                report.current_version, report.target_tag
+            ));
+        }
+        if report.dry_run {
+            return Ok(format!(
+                "dry-run: would update {} -> {} (asset={}, files={})",
+                report.current_version,
+                report.target_tag,
+                report.asset_name,
+                report.replaced_files.len()
+            ));
+        }
+        if restart {
+            let _ = send_ipc_request(&self.agent_endpoint, &IpcRequest::Shutdown);
+        }
+        Ok(format!(
+            "updated pengj-env {} -> {} ({} file(s) replaced)",
+            report.current_version,
+            report.target_tag,
+            report.replaced_files.len()
+        ))
     }
 }
 
@@ -347,6 +652,11 @@ kind = "daemon"
         assert_eq!(status.tasks.len(), 1);
         assert_eq!(status.tasks[0].name, "example-daemon");
         assert_eq!(status.config_overview.task_order, vec!["example-daemon"]);
+        assert_eq!(status.plan_items.len(), 1);
+        assert_eq!(status.doctor.version, env!("CARGO_PKG_VERSION"));
+
+        let validation = client.validate_config().expect("validate config");
+        assert!(validation.contains("1 active task(s)"));
 
         let logs = client
             .fetch_logs("example-daemon", RuntimeScope::User, 10)
@@ -406,8 +716,8 @@ kind = "daemon"
             .stop_task("example-daemon", RuntimeScope::User)
             .expect("stop");
         assert!(!stop_msg.is_empty());
-
-        let _ = send_ipc_request(&endpoint, &IpcRequest::Shutdown);
+        let shutdown_msg = client.shutdown(RuntimeScope::User).expect("shutdown");
+        assert!(!shutdown_msg.is_empty());
         server.join();
     }
 }

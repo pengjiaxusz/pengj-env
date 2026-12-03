@@ -1,13 +1,16 @@
-//! 桌面客户端纯函数状态机与筛选归约逻辑（工单 #11）。
+//! 桌面客户端纯函数状态机与筛选归约逻辑。
 
 use serde::{Deserialize, Serialize};
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::supervisor::TaskState;
 
-use crate::client::{AggregatedStatus, ConfigOverview, ScopeConnectionState, TaskViewItem};
+use crate::client::{
+    AggregatedStatus, BootstrapPreviewView, BootstrapStepView, ConfigOverview, DoctorSummary,
+    PlanItemView, ScopeConnectionState, TaskViewItem, UpdateCheckView,
+};
 
-/// 桌面客户端三大主导航页。
+/// 桌面客户端五大主导航页（完整覆盖 CLI 功能域）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavPage {
@@ -15,6 +18,8 @@ pub enum NavPage {
     Tasks,
     Logs,
     Config,
+    Bootstrap,
+    System,
 }
 
 /// 界面明暗主题模式。
@@ -51,6 +56,40 @@ pub enum FeedbackBanner {
     Error(String),
 }
 
+/// 需要二次点击确认的高风险副作用动作（防误触）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    ShutdownAgent,
+    ShutdownService,
+    InstallBootstrap { system_scope: bool },
+    UninstallBootstrap { system_scope: bool },
+    SelfUpdate,
+}
+
+impl ConfirmAction {
+    /// 返回用于提示条的人类可读二次确认说明。
+    #[must_use]
+    pub const fn prompt_label(self) -> &'static str {
+        match self {
+            Self::ShutdownAgent => "Click again to confirm shutting down the running Agent",
+            Self::ShutdownService => "Click again to confirm shutting down the running Service",
+            Self::InstallBootstrap { system_scope: true } => {
+                "Click again to confirm installing System OS bootstrap"
+            }
+            Self::InstallBootstrap {
+                system_scope: false,
+            } => "Click again to confirm installing User OS bootstrap",
+            Self::UninstallBootstrap { system_scope: true } => {
+                "Click again to confirm uninstalling System OS bootstrap"
+            }
+            Self::UninstallBootstrap {
+                system_scope: false,
+            } => "Click again to confirm uninstalling User OS bootstrap",
+            Self::SelfUpdate => "Click again to confirm atomic self-update",
+        }
+    }
+}
+
 /// 桌面客户端完整视图状态。
 #[derive(Debug, Clone)]
 pub struct UiState {
@@ -60,6 +99,7 @@ pub struct UiState {
     pub state_filter: StateFilter,
     pub selected_task: Option<String>,
     pub log_query: String,
+    pub logs_errors_only: bool,
     pub log_limit: usize,
     pub logs: Vec<String>,
     pub agent_connection: ScopeConnectionState,
@@ -67,7 +107,16 @@ pub struct UiState {
     pub offline_fallback: bool,
     pub tasks: Vec<TaskViewItem>,
     pub config_overview: ConfigOverview,
+    pub plan_items: Vec<PlanItemView>,
+    pub bootstrap_steps: Vec<BootstrapStepView>,
     pub bootstrap_step_count: usize,
+    pub bootstrap_system_scope: bool,
+    pub bootstrap_preview: Option<BootstrapPreviewView>,
+    pub doctor: DoctorSummary,
+    pub validation_summary: Option<String>,
+    pub update_status: Option<UpdateCheckView>,
+    pub update_preview: Option<String>,
+    pub pending_confirm: Option<ConfirmAction>,
     pub feedback: Option<FeedbackBanner>,
 }
 
@@ -80,6 +129,7 @@ impl Default for UiState {
             state_filter: StateFilter::All,
             selected_task: None,
             log_query: String::new(),
+            logs_errors_only: false,
             log_limit: 100,
             logs: Vec::new(),
             agent_connection: ScopeConnectionState::Offline,
@@ -87,7 +137,19 @@ impl Default for UiState {
             offline_fallback: true,
             tasks: Vec::new(),
             config_overview: ConfigOverview::default(),
+            plan_items: Vec::new(),
+            bootstrap_steps: Vec::new(),
             bootstrap_step_count: 0,
+            bootstrap_system_scope: false,
+            bootstrap_preview: None,
+            doctor: DoctorSummary {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                ..DoctorSummary::default()
+            },
+            validation_summary: None,
+            update_status: None,
+            update_preview: None,
+            pending_confirm: None,
             feedback: None,
         }
     }
@@ -101,10 +163,18 @@ pub enum UiAction {
     SetScopeFilter(ScopeFilter),
     SetStateFilter(StateFilter),
     SelectTask(Option<String>),
+    CycleSelectedTask(isize),
     SetLogQuery(String),
+    SetLogsErrorsOnly(bool),
     SetLogLimit(usize),
+    SetBootstrapSystemScope(bool),
     ApplyStatus(AggregatedStatus),
     ApplyLogs { task: String, lines: Vec<String> },
+    SetValidationSummary(String),
+    SetBootstrapPreview(BootstrapPreviewView),
+    SetUpdateStatus(UpdateCheckView),
+    SetUpdatePreview(String),
+    SetPendingConfirm(Option<ConfirmAction>),
     SetFeedback(FeedbackBanner),
     ClearFeedback,
 }
@@ -112,30 +182,69 @@ pub enum UiAction {
 /// 纯函数状态归约器：输入动作更新 `UiState`，不含任何 I/O 副作用。
 pub fn reduce(state: &mut UiState, action: UiAction) {
     match action {
-        UiAction::Navigate(page) => state.page = page,
+        UiAction::Navigate(page) => {
+            state.page = page;
+            state.pending_confirm = None;
+        }
         UiAction::ToggleTheme => {
             state.theme = match state.theme {
                 ThemeMode::Dark => ThemeMode::Light,
                 ThemeMode::Light => ThemeMode::Dark,
             };
         }
-        UiAction::SetScopeFilter(filter) => state.scope_filter = filter,
-        UiAction::SetStateFilter(filter) => state.state_filter = filter,
+        UiAction::SetScopeFilter(filter) => {
+            state.scope_filter = filter;
+            state.pending_confirm = None;
+        }
+        UiAction::SetStateFilter(filter) => {
+            state.state_filter = filter;
+            state.pending_confirm = None;
+        }
         UiAction::SelectTask(name) => {
             if state.selected_task != name {
                 state.logs.clear();
             }
             state.selected_task = name;
+            state.pending_confirm = None;
+        }
+        UiAction::CycleSelectedTask(delta) => {
+            if state.tasks.is_empty() {
+                state.selected_task = None;
+                return;
+            }
+            let current = state
+                .selected_task
+                .as_deref()
+                .and_then(|sel| state.tasks.iter().position(|t| t.name == sel))
+                .unwrap_or(0);
+            let len = state.tasks.len() as isize;
+            let next = ((current as isize + delta).rem_euclid(len)) as usize;
+            let next_name = Some(state.tasks[next].name.clone());
+            if state.selected_task != next_name {
+                state.logs.clear();
+            }
+            state.selected_task = next_name;
+            state.pending_confirm = None;
         }
         UiAction::SetLogQuery(query) => state.log_query = query,
+        UiAction::SetLogsErrorsOnly(only) => state.logs_errors_only = only,
         UiAction::SetLogLimit(limit) => state.log_limit = limit.max(10),
+        UiAction::SetBootstrapSystemScope(system_scope) => {
+            state.bootstrap_system_scope = system_scope;
+            state.pending_confirm = None;
+        }
         UiAction::ApplyStatus(status) => {
             state.agent_connection = status.agent_connection;
             state.service_connection = status.service_connection;
             state.offline_fallback = status.offline_fallback;
             state.tasks = status.tasks;
             state.config_overview = status.config_overview;
+            state.plan_items = status.plan_items;
             state.bootstrap_step_count = status.bootstrap_steps.len();
+            state.bootstrap_steps = status.bootstrap_steps;
+            if !status.doctor.version.is_empty() || !status.doctor.backend.is_empty() {
+                state.doctor = status.doctor;
+            }
 
             // 若当前选中任务为空或已消失，自动选中首个可见任务便于无缝查看日志
             let selected_exists = state
@@ -151,6 +260,11 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
                 state.logs = lines;
             }
         }
+        UiAction::SetValidationSummary(summary) => state.validation_summary = Some(summary),
+        UiAction::SetBootstrapPreview(preview) => state.bootstrap_preview = Some(preview),
+        UiAction::SetUpdateStatus(update) => state.update_status = Some(update),
+        UiAction::SetUpdatePreview(preview) => state.update_preview = Some(preview),
+        UiAction::SetPendingConfirm(confirm) => state.pending_confirm = confirm,
         UiAction::SetFeedback(banner) => state.feedback = Some(banner),
         UiAction::ClearFeedback => state.feedback = None,
     }
@@ -179,19 +293,38 @@ impl UiState {
             .collect()
     }
 
-    /// 返回按日志关键字（大小写不敏感）过滤后的日志行。
+    /// 返回按日志关键字与错误级别过滤后的日志行。
     pub fn filtered_logs(&self) -> Vec<&str> {
         let query = self.log_query.trim().to_ascii_lowercase();
         self.logs
             .iter()
             .map(String::as_str)
-            .filter(|line| query.is_empty() || line.to_ascii_lowercase().contains(&query))
+            .filter(|line| {
+                if self.logs_errors_only {
+                    let lower = line.to_ascii_lowercase();
+                    if !(lower.contains("err") || lower.contains("warn") || lower.contains("fail"))
+                    {
+                        return false;
+                    }
+                }
+                query.is_empty() || line.to_ascii_lowercase().contains(&query)
+            })
             .collect()
     }
 
     /// 离线只读降级时禁用在线控制操作（`Restart` / `Stop` / `Reload`）。
     pub fn controls_enabled(&self) -> bool {
         !self.offline_fallback
+    }
+
+    /// `Service` 端点是否在线（决定是否允许 `Launch Elevated` 与 `Shutdown Service`）。
+    pub fn service_online(&self) -> bool {
+        self.service_connection == ScopeConnectionState::Online
+    }
+
+    /// `Agent` 端点是否在线。
+    pub fn agent_online(&self) -> bool {
+        self.agent_connection == ScopeConnectionState::Online
     }
 
     /// 统计处于告警状态（退避、熔断或失败）的任务总数。
@@ -248,6 +381,8 @@ mod tests {
             ],
             config_overview: ConfigOverview::default(),
             bootstrap_steps: Vec::new(),
+            plan_items: Vec::new(),
+            doctor: DoctorSummary::default(),
         }
     }
 
@@ -260,6 +395,11 @@ mod tests {
         assert!(state.controls_enabled());
         assert_eq!(state.selected_task.as_deref(), Some("example-daemon"));
         assert_eq!(state.attention_count(), 1);
+
+        reduce(&mut state, UiAction::CycleSelectedTask(1));
+        assert_eq!(state.selected_task.as_deref(), Some("example-service"));
+        reduce(&mut state, UiAction::CycleSelectedTask(-1));
+        assert_eq!(state.selected_task.as_deref(), Some("example-daemon"));
 
         reduce(&mut state, UiAction::SetScopeFilter(ScopeFilter::System));
         assert_eq!(state.visible_tasks().len(), 1);
@@ -280,8 +420,19 @@ mod tests {
                 ],
             },
         );
+        reduce(&mut state, UiAction::SetLogsErrorsOnly(true));
+        assert_eq!(state.filtered_logs(), vec!["[101][stderr] ERROR timeout"]);
+        reduce(&mut state, UiAction::SetLogsErrorsOnly(false));
         reduce(&mut state, UiAction::SetLogQuery(String::from("error")));
         assert_eq!(state.filtered_logs(), vec!["[101][stderr] ERROR timeout"]);
+
+        reduce(
+            &mut state,
+            UiAction::SetPendingConfirm(Some(ConfirmAction::SelfUpdate)),
+        );
+        assert_eq!(state.pending_confirm, Some(ConfirmAction::SelfUpdate));
+        reduce(&mut state, UiAction::Navigate(NavPage::System));
+        assert_eq!(state.pending_confirm, None);
 
         reduce(&mut state, UiAction::ToggleTheme);
         assert_eq!(state.theme, ThemeMode::Light);

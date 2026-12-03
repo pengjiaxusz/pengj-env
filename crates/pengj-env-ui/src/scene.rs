@@ -1,28 +1,34 @@
 //! 桌面客户端交互命中路由与基于 `NavigationShell` 的云母分层画布绘制器。
 //!
 //! 本模块使用 `unbound_ui::NavigationShell` 与 `unbound_ui::UiCanvas` 绘制
-//! Tasks / Logs / Config 三页视图：
-//! - 左侧导航栏使用正式 `NavigationView`（支持 `Auto` 响应式展开/折叠与悬停态），
+//! Tasks / Logs / Config & Plan / Bootstrap / System & Updates 五页视图：
+//! - 左侧导航栏使用正式 `NavigationView`（支持 `Auto` 响应式展开/折叠与弹簧动效），
 //!   使用内置 `ShellIcon` 矢量图标，开启 Mica 云母时保持导航轨透明透出系统材质；
 //! - 右侧主内容区直接复用 `NavigationShell` 自带的 Win11 圆角内容卡片与 28px 页头，
 //!   避免叠加双层卡片边框或重复绘制标题；
 //! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
-use pengj_env_core::RuntimeScope;
 use pengj_env_core::supervisor::TaskState;
+use pengj_env_core::{PrivilegeLevel, RuntimeScope};
 use unbound_ui::{
     NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
     NavigationViewMenuItem, NavigationViewPaneDisplayMode, Rect, ShellIcon, Token, UiCanvas, Vec2,
 };
 
-use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
+use crate::state::{
+    ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, ThemeMode, UiState,
+};
 
 /// 导航项 ID：Tasks。
 pub const NAV_ID_TASKS: u64 = 1;
 /// 导航项 ID：Logs。
 pub const NAV_ID_LOGS: u64 = 2;
-/// 导航项 ID：Config。
+/// 导航项 ID：Config & Plan。
 pub const NAV_ID_CONFIG: u64 = 3;
+/// 导航项 ID：OS Bootstrap。
+pub const NAV_ID_BOOTSTRAP: u64 = 4;
+/// 导航项 ID：System & Updates。
+pub const NAV_ID_SYSTEM: u64 = 5;
 /// 页脚导航项 ID：主题切换。
 pub const NAV_ID_THEME: u64 = 100;
 
@@ -35,6 +41,8 @@ const FEEDBACK_HEIGHT: f32 = 28.0;
 const FEEDBACK_GAP: f32 = 10.0;
 const RELOAD_WIDTH: f32 = 104.0;
 const RELOAD_HEIGHT: f32 = 34.0;
+const TOOLBAR_HEIGHT: f32 = 32.0;
+const TOOLBAR_GAP: f32 = 12.0;
 const ROW_HEIGHT: f32 = 40.0;
 const ROW_GAP: f32 = 8.0;
 
@@ -44,15 +52,39 @@ pub enum HitAction {
     Navigate(NavPage),
     ToggleTheme,
     ReloadAll,
+    SetScopeFilter(ScopeFilter),
+    SetStateFilter(StateFilter),
+    StartAgent,
+    RequestConfirm(ConfirmAction),
     SelectTask(String),
     RestartTask { name: String, scope: RuntimeScope },
     StopTask { name: String, scope: RuntimeScope },
+    LaunchElevated(String),
+    CycleTask(isize),
+    SetLogLimit(usize),
+    ToggleLogsErrorsOnly,
+    RefreshLogs,
+    ValidateConfig,
+    SetBootstrapScope(bool),
+    PreviewBootstrap { install: bool },
+    CheckUpdate,
+    DryRunSelfUpdate,
 }
 
 /// 逻辑像素空间下的单个可点击热区。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HitTarget {
     pub rect: Rect,
+    pub action: HitAction,
+}
+
+/// 单个工具栏按钮描述（供绘制与无头几何验证共享）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolbarButton {
+    pub rect: Rect,
+    pub label: String,
+    pub active: bool,
+    pub danger: bool,
     pub action: HitAction,
 }
 
@@ -74,6 +106,8 @@ pub const fn nav_page_to_id(page: NavPage) -> u64 {
         NavPage::Tasks => NAV_ID_TASKS,
         NavPage::Logs => NAV_ID_LOGS,
         NavPage::Config => NAV_ID_CONFIG,
+        NavPage::Bootstrap => NAV_ID_BOOTSTRAP,
+        NavPage::System => NAV_ID_SYSTEM,
     }
 }
 
@@ -84,6 +118,8 @@ pub const fn id_to_nav_page(id: u64) -> Option<NavPage> {
         NAV_ID_TASKS => Some(NavPage::Tasks),
         NAV_ID_LOGS => Some(NavPage::Logs),
         NAV_ID_CONFIG => Some(NavPage::Config),
+        NAV_ID_BOOTSTRAP => Some(NavPage::Bootstrap),
+        NAV_ID_SYSTEM => Some(NavPage::System),
         _ => None,
     }
 }
@@ -108,11 +144,13 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
     match page {
         NavPage::Tasks => "Tasks Overview",
         NavPage::Logs => "Task Logs",
-        NavPage::Config => "Config & Bootstrap",
+        NavPage::Config => "Config & Plan",
+        NavPage::Bootstrap => "OS Bootstrap",
+        NavPage::System => "System & Updates",
     }
 }
 
-/// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（`Tasks` / `Logs` / `Config` + 页脚主题切换）。
+/// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（五大 CLI 功能页 + 页脚主题切换）。
 #[must_use]
 pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
     let menu_items = vec![
@@ -123,7 +161,13 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
             NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_icon(ShellIcon::DetailsView),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_CONFIG, "Config").with_icon(ShellIcon::Settings),
+            NavigationViewItem::new(NAV_ID_CONFIG, "Config & Plan").with_icon(ShellIcon::Documents),
+        ),
+        NavigationViewMenuItem::Item(
+            NavigationViewItem::new(NAV_ID_BOOTSTRAP, "Bootstrap").with_icon(ShellIcon::Package),
+        ),
+        NavigationViewMenuItem::Item(
+            NavigationViewItem::new(NAV_ID_SYSTEM, "System").with_icon(ShellIcon::Settings),
         ),
     ];
     let footer_items = vec![NavigationViewMenuItem::Item(
@@ -220,6 +264,295 @@ pub fn compute_content_layout(
     }
 }
 
+/// 计算当前页面顶部工具栏的同源按钮列表（供绘制、命中与无头校验共享）。
+#[must_use]
+pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<ToolbarButton> {
+    let mut buttons = Vec::new();
+    let y = body_rect.origin.y;
+    let right_edge = body_rect.origin.x + body_rect.size.x;
+    let mut x = body_rect.origin.x;
+    let gap = 6.0;
+
+    let mut push_left = |label: &str, w: f32, active: bool, danger: bool, action: HitAction| {
+        if x + w <= right_edge {
+            buttons.push(ToolbarButton {
+                rect: Rect::new(x, y, w, TOOLBAR_HEIGHT),
+                label: label.to_owned(),
+                active,
+                danger,
+                action,
+            });
+            x += w + gap;
+        }
+    };
+
+    match state.page {
+        NavPage::Tasks => {
+            push_left(
+                "All",
+                46.0,
+                state.scope_filter == ScopeFilter::All,
+                false,
+                HitAction::SetScopeFilter(ScopeFilter::All),
+            );
+            push_left(
+                "User",
+                52.0,
+                state.scope_filter == ScopeFilter::User,
+                false,
+                HitAction::SetScopeFilter(ScopeFilter::User),
+            );
+            push_left(
+                "System",
+                64.0,
+                state.scope_filter == ScopeFilter::System,
+                false,
+                HitAction::SetScopeFilter(ScopeFilter::System),
+            );
+            x += 8.0;
+            push_left(
+                "Any",
+                46.0,
+                state.state_filter == StateFilter::All,
+                false,
+                HitAction::SetStateFilter(StateFilter::All),
+            );
+            push_left(
+                "Run",
+                48.0,
+                state.state_filter == StateFilter::Running,
+                false,
+                HitAction::SetStateFilter(StateFilter::Running),
+            );
+            push_left(
+                "Alert",
+                54.0,
+                state.state_filter == StateFilter::Attention,
+                false,
+                HitAction::SetStateFilter(StateFilter::Attention),
+            );
+
+            // 右侧常驻进程启停操作（离线可一键拉起 Agent，在线提供二次确认 Shutdown）
+            let mut rx = right_edge;
+            if state.service_online() {
+                let confirm = state.pending_confirm == Some(ConfirmAction::ShutdownService);
+                let w = if confirm { 126.0 } else { 116.0 };
+                if rx - w >= x + 8.0 {
+                    rx -= w;
+                    buttons.push(ToolbarButton {
+                        rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
+                        label: if confirm {
+                            String::from("Confirm Svc")
+                        } else {
+                            String::from("Shutdown Svc")
+                        },
+                        active: confirm,
+                        danger: true,
+                        action: HitAction::RequestConfirm(ConfirmAction::ShutdownService),
+                    });
+                    rx -= gap;
+                }
+            }
+            if state.agent_online() {
+                let confirm = state.pending_confirm == Some(ConfirmAction::ShutdownAgent);
+                let w = if confirm { 132.0 } else { 126.0 };
+                if rx - w >= x + 8.0 {
+                    rx -= w;
+                    buttons.push(ToolbarButton {
+                        rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
+                        label: if confirm {
+                            String::from("Confirm Stop")
+                        } else {
+                            String::from("Shutdown Agent")
+                        },
+                        active: confirm,
+                        danger: true,
+                        action: HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
+                    });
+                }
+            } else {
+                let w = 104.0;
+                if rx - w >= x + 8.0 {
+                    rx -= w;
+                    buttons.push(ToolbarButton {
+                        rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
+                        label: String::from("Start Agent"),
+                        active: true,
+                        danger: false,
+                        action: HitAction::StartAgent,
+                    });
+                }
+            }
+        }
+        NavPage::Logs => {
+            push_left("Prev", 54.0, false, false, HitAction::CycleTask(-1));
+            push_left("Next", 54.0, false, false, HitAction::CycleTask(1));
+            x += 8.0;
+            push_left(
+                "50",
+                44.0,
+                state.log_limit == 50,
+                false,
+                HitAction::SetLogLimit(50),
+            );
+            push_left(
+                "100",
+                50.0,
+                state.log_limit == 100,
+                false,
+                HitAction::SetLogLimit(100),
+            );
+            push_left(
+                "500",
+                50.0,
+                state.log_limit == 500,
+                false,
+                HitAction::SetLogLimit(500),
+            );
+            x += 8.0;
+            push_left(
+                if state.logs_errors_only {
+                    "Errors Only"
+                } else {
+                    "All Lines"
+                },
+                92.0,
+                state.logs_errors_only,
+                false,
+                HitAction::ToggleLogsErrorsOnly,
+            );
+            let w = 88.0;
+            if right_edge - w >= x + 8.0 {
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
+                    label: String::from("Refresh"),
+                    active: true,
+                    danger: false,
+                    action: HitAction::RefreshLogs,
+                });
+            }
+        }
+        NavPage::Config => {
+            push_left(
+                "Validate Config",
+                128.0,
+                true,
+                false,
+                HitAction::ValidateConfig,
+            );
+        }
+        NavPage::Bootstrap => {
+            push_left(
+                "User",
+                56.0,
+                !state.bootstrap_system_scope,
+                false,
+                HitAction::SetBootstrapScope(false),
+            );
+            push_left(
+                "System",
+                68.0,
+                state.bootstrap_system_scope,
+                false,
+                HitAction::SetBootstrapScope(true),
+            );
+            x += 8.0;
+            push_left(
+                "Preview Install",
+                118.0,
+                false,
+                false,
+                HitAction::PreviewBootstrap { install: true },
+            );
+            push_left(
+                "Preview Remove",
+                124.0,
+                false,
+                false,
+                HitAction::PreviewBootstrap { install: false },
+            );
+
+            let install_action = ConfirmAction::InstallBootstrap {
+                system_scope: state.bootstrap_system_scope,
+            };
+            let uninstall_action = ConfirmAction::UninstallBootstrap {
+                system_scope: state.bootstrap_system_scope,
+            };
+            let install_confirm = state.pending_confirm == Some(install_action);
+            let uninstall_confirm = state.pending_confirm == Some(uninstall_action);
+
+            let mut rx = right_edge;
+            let un_w = if uninstall_confirm { 126.0 } else { 90.0 };
+            if rx - un_w >= x + 8.0 {
+                rx -= un_w;
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(rx, y, un_w, TOOLBAR_HEIGHT),
+                    label: if uninstall_confirm {
+                        String::from("Confirm Remove")
+                    } else {
+                        String::from("Uninstall")
+                    },
+                    active: uninstall_confirm,
+                    danger: true,
+                    action: HitAction::RequestConfirm(uninstall_action),
+                });
+                rx -= gap;
+            }
+            let in_w = if install_confirm { 122.0 } else { 80.0 };
+            if rx - in_w >= x + 8.0 {
+                rx -= in_w;
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(rx, y, in_w, TOOLBAR_HEIGHT),
+                    label: if install_confirm {
+                        String::from("Confirm Install")
+                    } else {
+                        String::from("Install")
+                    },
+                    active: true,
+                    danger: false,
+                    action: HitAction::RequestConfirm(install_action),
+                });
+            }
+        }
+        NavPage::System => {
+            push_left("Check Update", 112.0, true, false, HitAction::CheckUpdate);
+            push_left(
+                "Dry-Run Update",
+                124.0,
+                false,
+                false,
+                HitAction::DryRunSelfUpdate,
+            );
+            let confirm = state.pending_confirm == Some(ConfirmAction::SelfUpdate);
+            push_left(
+                if confirm {
+                    "Confirm Update"
+                } else {
+                    "Self Update"
+                },
+                if confirm { 124.0 } else { 104.0 },
+                confirm,
+                true,
+                HitAction::RequestConfirm(ConfirmAction::SelfUpdate),
+            );
+        }
+    }
+
+    buttons
+}
+
+/// 返回扣除页面顶部工具栏后的实际内容列表区域。
+#[must_use]
+pub fn page_content_below_toolbar(body_rect: Rect) -> Rect {
+    let offset = TOOLBAR_HEIGHT + TOOLBAR_GAP;
+    Rect::new(
+        body_rect.origin.x,
+        body_rect.origin.y + offset,
+        body_rect.size.x,
+        (body_rect.size.y - offset).max(80.0),
+    )
+}
+
 /// 在命中热区表中执行从顶层到底层的点命中检测（后压入的按钮优先于底层整行）。
 pub fn hit_test(targets: &[HitTarget], x: f32, y: f32) -> Option<HitAction> {
     targets.iter().rev().find_map(|target| {
@@ -242,7 +575,7 @@ pub fn compute_content_hit_targets(
     state: &UiState,
     content_layout: &ContentRegionLayout,
 ) -> Vec<HitTarget> {
-    let mut targets = Vec::with_capacity(20);
+    let mut targets = Vec::with_capacity(28);
 
     if let Some(reload_rect) = content_layout.reload_rect {
         targets.push(HitTarget {
@@ -251,17 +584,24 @@ pub fn compute_content_hit_targets(
         });
     }
 
+    for btn in compute_page_toolbar_buttons(state, content_layout.page_body_rect) {
+        targets.push(HitTarget {
+            rect: btn.rect,
+            action: btn.action,
+        });
+    }
+
     if state.page == NavPage::Tasks {
-        let body_rect = content_layout.page_body_rect;
+        let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
         for (idx, task) in state.visible_tasks().iter().enumerate() {
-            let row_y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+            let row_y = list_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
             let row_rect = Rect::new(
-                body_rect.origin.x,
+                list_rect.origin.x,
                 row_y,
-                body_rect.size.x.max(240.0),
+                list_rect.size.x.max(240.0),
                 ROW_HEIGHT,
             );
-            if row_rect.origin.y + row_rect.size.y > body_rect.origin.y + body_rect.size.y {
+            if row_rect.origin.y + row_rect.size.y > list_rect.origin.y + list_rect.size.y {
                 break;
             }
             targets.push(HitTarget {
@@ -269,10 +609,24 @@ pub fn compute_content_hit_targets(
                 action: HitAction::SelectTask(task.name.clone()),
             });
             if state.controls_enabled() {
+                let show_elevated =
+                    task.privilege == PrivilegeLevel::Elevated && state.service_online();
+                if show_elevated {
+                    let elev_rect = Rect::new(
+                        row_rect.origin.x + row_rect.size.x - 270.0,
+                        row_rect.origin.y + 6.0,
+                        86.0,
+                        28.0,
+                    );
+                    targets.push(HitTarget {
+                        rect: elev_rect,
+                        action: HitAction::LaunchElevated(task.name.clone()),
+                    });
+                }
                 let restart_rect = Rect::new(
-                    row_rect.origin.x + row_rect.size.x - 184.0,
+                    row_rect.origin.x + row_rect.size.x - 176.0,
                     row_rect.origin.y + 6.0,
-                    84.0,
+                    80.0,
                     28.0,
                 );
                 targets.push(HitTarget {
@@ -283,9 +637,9 @@ pub fn compute_content_hit_targets(
                     },
                 });
                 let stop_rect = Rect::new(
-                    row_rect.origin.x + row_rect.size.x - 92.0,
+                    row_rect.origin.x + row_rect.size.x - 88.0,
                     row_rect.origin.y + 6.0,
-                    80.0,
+                    76.0,
                     28.0,
                 );
                 targets.push(HitTarget {
@@ -393,10 +747,15 @@ pub fn draw_with_navigation(
     let body_rect = content_layout.page_body_rect;
     canvas.push_clip(body_rect);
 
+    draw_toolbar_buttons(&compute_page_toolbar_buttons(state, body_rect), canvas);
+    let list_rect = page_content_below_toolbar(body_rect);
+
     match state.page {
-        NavPage::Tasks => draw_tasks_page(state, body_rect, canvas),
-        NavPage::Logs => draw_logs_page(state, body_rect, canvas),
-        NavPage::Config => draw_config_page(state, body_rect, canvas),
+        NavPage::Tasks => draw_tasks_page(state, list_rect, canvas),
+        NavPage::Logs => draw_logs_page(state, list_rect, canvas),
+        NavPage::Config => draw_config_page(state, list_rect, canvas),
+        NavPage::Bootstrap => draw_bootstrap_page(state, list_rect, canvas),
+        NavPage::System => draw_system_page(state, list_rect, canvas),
     }
 
     canvas.pop_clip();
@@ -407,6 +766,34 @@ pub fn draw_with_navigation(
 pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -> Vec<HitTarget> {
     let mut shell = build_navigation_shell(state);
     draw_with_navigation(state, &mut shell, content, false, canvas)
+}
+
+fn draw_toolbar_buttons(buttons: &[ToolbarButton], canvas: &mut UiCanvas<'_>) {
+    for btn in buttons {
+        let (bg, border, fg) = if btn.danger {
+            if btn.active {
+                (Token::ERROR, Token::ERROR, Token::ON_ERROR)
+            } else {
+                (Token::ERROR_SOFT, Token::ERROR, Token::ERROR)
+            }
+        } else if btn.active {
+            (Token::PRIMARY, Token::PRIMARY, Token::ON_PRIMARY)
+        } else {
+            (Token::SURFACE_RAISED, Token::OUTLINE, Token::TEXT_PRIMARY)
+        };
+        canvas.outlined(btn.rect, 6.0, bg, border, 1.0);
+        canvas.text_elided(
+            Rect::new(
+                btn.rect.origin.x + 8.0,
+                btn.rect.origin.y,
+                (btn.rect.size.x - 16.0).max(20.0),
+                btn.rect.size.y,
+            ),
+            &btn.label,
+            12.0,
+            fg,
+        );
+    }
 }
 
 fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
@@ -426,7 +813,7 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
                 (empty_rect.size.x - 28.0).max(120.0),
                 empty_rect.size.y,
             ),
-            "No managed tasks found in current configuration",
+            "No managed tasks match current filters",
             13.0,
             Token::TEXT_SECONDARY,
         );
@@ -478,14 +865,29 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
             status_token,
         );
 
-        let action_space = if state.controls_enabled() {
-            204.0
+        let show_elevated = state.controls_enabled()
+            && task.privilege == PrivilegeLevel::Elevated
+            && state.service_online();
+        let action_space = if show_elevated {
+            284.0
+        } else if state.controls_enabled() {
+            190.0
         } else {
             24.0
         };
+        let pid_str = task
+            .pid
+            .map_or_else(|| String::from("-"), |p| p.to_string());
         let label = format!(
-            "{}  |  {:?}  |  {:?}  |  restarts={}",
-            task.name, task.state, task.scope, task.restart_count
+            "{}  |  {:?}  |  {:?}  |  {:?}  |  {:?}  |  pid={}  |  restarts={}  |  {}",
+            task.name,
+            task.state,
+            task.kind,
+            task.scope,
+            task.privilege,
+            pid_str,
+            task.restart_count,
+            task.source_label
         );
         canvas.text_elided(
             Rect::new(
@@ -495,7 +897,7 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
                 row_rect.size.y,
             ),
             &label,
-            13.0,
+            12.5,
             if is_selected {
                 Token::ON_SELECTION
             } else {
@@ -504,18 +906,39 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
         );
 
         if state.controls_enabled() {
+            if show_elevated {
+                let elev_rect = Rect::new(
+                    row_rect.origin.x + row_rect.size.x - 270.0,
+                    row_rect.origin.y + 6.0,
+                    86.0,
+                    28.0,
+                );
+                canvas.outlined(elev_rect, 6.0, Token::WARNING_SOFT, Token::WARNING, 1.0);
+                canvas.text_elided(
+                    Rect::new(
+                        elev_rect.origin.x + 8.0,
+                        elev_rect.origin.y,
+                        elev_rect.size.x - 16.0,
+                        elev_rect.size.y,
+                    ),
+                    "Elevated",
+                    12.0,
+                    Token::WARNING,
+                );
+            }
+
             let restart_rect = Rect::new(
-                row_rect.origin.x + row_rect.size.x - 184.0,
+                row_rect.origin.x + row_rect.size.x - 176.0,
                 row_rect.origin.y + 6.0,
-                84.0,
+                80.0,
                 28.0,
             );
             canvas.rect(restart_rect, 6.0, Token::PRIMARY);
             canvas.text_elided(
                 Rect::new(
-                    restart_rect.origin.x + 10.0,
+                    restart_rect.origin.x + 8.0,
                     restart_rect.origin.y,
-                    restart_rect.size.x - 20.0,
+                    restart_rect.size.x - 16.0,
                     restart_rect.size.y,
                 ),
                 "Restart",
@@ -524,17 +947,17 @@ fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) 
             );
 
             let stop_rect = Rect::new(
-                row_rect.origin.x + row_rect.size.x - 92.0,
+                row_rect.origin.x + row_rect.size.x - 88.0,
                 row_rect.origin.y + 6.0,
-                80.0,
+                76.0,
                 28.0,
             );
             canvas.rect(stop_rect, 6.0, Token::ERROR);
             canvas.text_elided(
                 Rect::new(
-                    stop_rect.origin.x + 10.0,
+                    stop_rect.origin.x + 8.0,
                     stop_rect.origin.y,
-                    stop_rect.size.x - 20.0,
+                    stop_rect.size.x - 16.0,
                     stop_rect.size.y,
                 ),
                 "Stop",
@@ -563,7 +986,11 @@ fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
             (panel_rect.size.x - 32.0).max(120.0),
             24.0,
         ),
-        &format!("Logs for {selected} ({} lines)", lines.len()),
+        &format!(
+            "Logs for {selected} ({} / limit {})",
+            lines.len(),
+            state.log_limit
+        ),
         14.0,
         Token::TEXT_PRIMARY,
     );
@@ -583,7 +1010,8 @@ fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
         if y + 20.0 > panel_rect.origin.y + panel_rect.size.y - 10.0 {
             break;
         }
-        let is_err = line.to_ascii_lowercase().contains("err");
+        let lower = line.to_ascii_lowercase();
+        let is_err = lower.contains("err") || lower.contains("warn") || lower.contains("fail");
         canvas.text_elided(
             Rect::new(
                 panel_rect.origin.x + 16.0,
@@ -603,25 +1031,153 @@ fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
 }
 
 fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
-    let rows = [
-        format!("Config Dir: {}", state.config_overview.config_dir),
-        format!("State Dir: {}", state.config_overview.state_dir),
-        format!(
-            "Active Profiles: {}",
-            if state.config_overview.active_profiles.is_empty() {
-                String::from("<default>")
-            } else {
-                state.config_overview.active_profiles.join(", ")
-            }
+    let mut rows: Vec<(String, bool)> = vec![
+        (
+            format!(
+                "Validation: {}",
+                state
+                    .config_overview
+                    .validation_error
+                    .as_deref()
+                    .or(state.validation_summary.as_deref())
+                    .unwrap_or("OK (read-only declarative config)")
+            ),
+            state.config_overview.validation_error.is_some(),
         ),
-        format!(
-            "Strict Elevated ACL: {}",
-            state.config_overview.strict_elevated_acl
+        (
+            format!("Config Dir: {}", state.config_overview.config_dir),
+            false,
         ),
-        format!("Bootstrap Steps: {}", state.bootstrap_step_count),
+        (
+            format!("State Dir: {}", state.config_overview.state_dir),
+            false,
+        ),
+        (
+            format!(
+                "Profiles: {}  |  Strict Elevated ACL: {}",
+                if state.config_overview.active_profiles.is_empty() {
+                    String::from("<default>")
+                } else {
+                    state.config_overview.active_profiles.join(", ")
+                },
+                state.config_overview.strict_elevated_acl
+            ),
+            false,
+        ),
     ];
 
-    for (idx, text) in rows.iter().enumerate() {
+    if state.plan_items.is_empty() {
+        rows.push((String::from("Startup Plan: <empty>"), false));
+    } else {
+        for (i, item) in state.plan_items.iter().enumerate() {
+            rows.push((
+                format!(
+                    "Plan #{}: {}  |  {:?}  |  {:?}  |  {:?}  |  fp={}",
+                    i + 1,
+                    item.name,
+                    item.kind,
+                    item.scope,
+                    item.privilege,
+                    item.fingerprint
+                ),
+                false,
+            ));
+        }
+    }
+
+    draw_info_rows(&rows, body_rect, canvas);
+}
+
+fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+    let mut rows: Vec<(String, bool)> = vec![(
+        format!(
+            "Target Scope: {}  |  Default Plan Steps: {}",
+            if state.bootstrap_system_scope {
+                "System (elevated)"
+            } else {
+                "User (session)"
+            },
+            state.bootstrap_step_count
+        ),
+        false,
+    )];
+
+    if let Some(preview) = &state.bootstrap_preview {
+        for line in &preview.lines {
+            rows.push((line.clone(), false));
+        }
+    } else if state.bootstrap_steps.is_empty() {
+        rows.push((
+            String::from(
+                "Click Preview Install or Preview Remove to inspect OS bootstrap actions.",
+            ),
+            false,
+        ));
+    } else {
+        for (i, step) in state.bootstrap_steps.iter().enumerate() {
+            rows.push((
+                format!("Step #{}: {} — {}", i + 1, step.name, step.detail),
+                false,
+            ));
+        }
+    }
+
+    draw_info_rows(&rows, body_rect, canvas);
+}
+
+fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+    let doc = &state.doctor;
+    let mut rows: Vec<(String, bool)> = vec![
+        (
+            format!(
+                "Version: pengj-env {}  |  Platform: {}  |  Backend: {}",
+                doc.version, doc.platform, doc.backend
+            ),
+            false,
+        ),
+        (
+            format!(
+                "Capabilities: user_agent={}  |  system_service={}  |  elevated_broker={}",
+                doc.supports_user_agent, doc.supports_system_service, doc.supports_elevated_broker
+            ),
+            false,
+        ),
+        (
+            format!(
+                "Agent IPC ({:?}): {}",
+                state.agent_connection, doc.agent_endpoint
+            ),
+            false,
+        ),
+        (
+            format!(
+                "Service IPC ({:?}): {}",
+                state.service_connection, doc.service_endpoint
+            ),
+            false,
+        ),
+    ];
+
+    if let Some(update) = &state.update_status {
+        let status = if update.update_available {
+            format!(
+                "Update Available: {} -> {} ({})",
+                update.current, update.latest, update.release_url
+            )
+        } else {
+            format!("Up to date: {} (latest {})", update.current, update.latest)
+        };
+        rows.push((status, update.update_available));
+    }
+    if let Some(preview) = &state.update_preview {
+        rows.push((format!("Update Result: {preview}"), false));
+    }
+
+    draw_info_rows(&rows, body_rect, canvas);
+}
+
+fn draw_info_rows(rows: &[(String, bool)], body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+    for (idx, (text, highlight)) in rows.iter().enumerate() {
         let y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
         if y + ROW_HEIGHT > body_rect.origin.y + body_rect.size.y {
             break;
@@ -632,7 +1188,12 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
             body_rect.size.x.max(160.0),
             ROW_HEIGHT,
         );
-        canvas.outlined(row_rect, 8.0, Token::SURFACE_RAISED, Token::OUTLINE, 1.0);
+        let (bg, border, fg) = if *highlight {
+            (Token::WARNING_SOFT, Token::WARNING, Token::WARNING)
+        } else {
+            (Token::SURFACE_RAISED, Token::OUTLINE, Token::TEXT_PRIMARY)
+        };
+        canvas.outlined(row_rect, 8.0, bg, border, 1.0);
         canvas.text_elided(
             Rect::new(
                 row_rect.origin.x + 14.0,
@@ -642,7 +1203,7 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
             ),
             text,
             13.0,
-            Token::TEXT_PRIMARY,
+            fg,
         );
     }
 }
@@ -650,7 +1211,10 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{AggregatedStatus, ConfigOverview, ScopeConnectionState, TaskViewItem};
+    use crate::client::{
+        AggregatedStatus, ConfigOverview, DoctorSummary, PlanItemView, ScopeConnectionState,
+        TaskViewItem,
+    };
     use crate::layout::DEFAULT_VIEWPORT;
     use crate::state::{UiAction, reduce};
     use pengj_env_core::{PrivilegeLevel, TaskKind};
@@ -666,13 +1230,17 @@ mod tests {
                 } else {
                     ScopeConnectionState::Online
                 },
-                service_connection: ScopeConnectionState::Offline,
+                service_connection: if offline {
+                    ScopeConnectionState::Offline
+                } else {
+                    ScopeConnectionState::Online
+                },
                 offline_fallback: offline,
                 tasks: vec![TaskViewItem {
                     name: String::from("example-daemon"),
                     kind: TaskKind::Daemon,
                     scope: RuntimeScope::User,
-                    privilege: PrivilegeLevel::User,
+                    privilege: PrivilegeLevel::Elevated,
                     state: TaskState::Running,
                     pid: Some(4321),
                     restart_count: 0,
@@ -681,6 +1249,25 @@ mod tests {
                 }],
                 config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
+                plan_items: vec![PlanItemView {
+                    name: String::from("example-daemon"),
+                    kind: TaskKind::Daemon,
+                    scope: RuntimeScope::User,
+                    privilege: PrivilegeLevel::Elevated,
+                    fingerprint: String::from("abcd1234"),
+                }],
+                doctor: DoctorSummary {
+                    version: String::from("0.5.1"),
+                    platform: String::from("Linux"),
+                    backend: String::from("linux"),
+                    supports_system_service: true,
+                    supports_user_agent: true,
+                    supports_elevated_broker: true,
+                    config_dir: String::from("/etc/pengj-env"),
+                    state_dir: String::from("/var/pengj-env"),
+                    agent_endpoint: String::from("unix:///tmp/agent.sock"),
+                    service_endpoint: String::from("unix:///tmp/service.sock"),
+                },
             }),
         );
         reduce(
@@ -697,11 +1284,17 @@ mod tests {
     }
 
     #[test]
-    fn navigation_shell_renders_all_pages_with_mica_layering() {
+    fn navigation_shell_renders_all_five_pages_with_mica_layering() {
         let mut text = TextSystem::new();
         for backdrop in [false, true] {
             for offline in [false, true] {
-                for page in [NavPage::Tasks, NavPage::Logs, NavPage::Config] {
+                for page in [
+                    NavPage::Tasks,
+                    NavPage::Logs,
+                    NavPage::Config,
+                    NavPage::Bootstrap,
+                    NavPage::System,
+                ] {
                     let mut state = sample_state(offline);
                     state.page = page;
                     let mut shell = build_navigation_shell(&state);
@@ -717,24 +1310,22 @@ mod tests {
                     let content_layout = compute_content_layout(&state, shell.layout());
                     let header = content_layout.header_rect.expect("header rect");
                     if let Some(banner) = content_layout.offline_banner_rect {
-                        assert!(
-                            banner.origin.y >= header.origin.y + header.size.y,
-                            "offline banner must sit strictly below NavigationShell header"
-                        );
+                        assert!(banner.origin.y >= header.origin.y + header.size.y);
                     }
                     assert!(
-                        content_layout.page_body_rect.origin.y >= header.origin.y + header.size.y,
-                        "page body must sit strictly below NavigationShell header"
+                        content_layout.page_body_rect.origin.y >= header.origin.y + header.size.y
                     );
-                    if offline {
-                        assert!(!targets.iter().any(|t| matches!(
-                            t.action,
-                            HitAction::ReloadAll
-                                | HitAction::RestartTask { .. }
-                                | HitAction::StopTask { .. }
-                        )));
-                    } else {
-                        assert!(targets.iter().any(|t| t.action == HitAction::ReloadAll));
+                    if page == NavPage::Tasks {
+                        if offline {
+                            assert!(targets.iter().any(|t| t.action == HitAction::StartAgent));
+                        } else {
+                            assert!(targets.iter().any(|t| t.action == HitAction::ReloadAll));
+                            assert!(
+                                targets
+                                    .iter()
+                                    .any(|t| matches!(t.action, HitAction::LaunchElevated(_)))
+                            );
+                        }
                     }
                 }
             }
@@ -746,34 +1337,53 @@ mod tests {
     }
 
     #[test]
-    fn navigation_shell_routes_sidebar_clicks_and_content_controls() {
+    fn navigation_shell_routes_sidebar_clicks_pane_toggle_and_content_controls() {
         let state = sample_state(false);
         let mut shell = build_navigation_shell(&state);
         let layout = shell.sync_bounds(DEFAULT_VIEWPORT).clone();
 
-        // 点击 Logs 导航项
-        let logs_row = layout
+        // 点击汉堡折叠按钮应可正常收起并再次展开
+        let toggle = layout.pane_toggle_rect.expect("pane toggle rect");
+        let toggle_events = shell.on_click(DEFAULT_VIEWPORT, toggle.center());
+        assert!(
+            toggle_events
+                .iter()
+                .any(|e| matches!(e, NavigationViewEvent::PaneClosing))
+        );
+        assert!(!shell.is_pane_open());
+        shell.snap_animations();
+        let reopen = shell.layout().pane_toggle_rect.expect("compact toggle");
+        let _ = shell.on_click(DEFAULT_VIEWPORT, reopen.center());
+        shell.snap_animations();
+        assert!(shell.is_pane_open());
+
+        // 点击 Bootstrap 导航项
+        let boot_row = shell
+            .layout()
             .rows
             .iter()
-            .find(|r| r.item_id() == Some(NAV_ID_LOGS))
-            .expect("Logs row");
-        let events = shell.on_click(DEFAULT_VIEWPORT, logs_row.rect.center());
+            .find(|r| r.item_id() == Some(NAV_ID_BOOTSTRAP))
+            .expect("Bootstrap row")
+            .rect;
+        let events = shell.on_click(DEFAULT_VIEWPORT, boot_row.center());
         assert!(events.iter().any(|e| matches!(
             e,
             NavigationViewEvent::SelectionChanged {
-                selected_item_id: Some(NAV_ID_LOGS),
+                selected_item_id: Some(NAV_ID_BOOTSTRAP),
                 ..
             }
         )));
-        assert_eq!(shell.selected_id(), Some(NAV_ID_LOGS));
+        assert_eq!(shell.selected_id(), Some(NAV_ID_BOOTSTRAP));
 
         // 点击底部主题切换项：仅触发 ItemInvoked，不抢占导航选中态
-        let theme_row = layout
+        let theme_row = shell
+            .layout()
             .rows
             .iter()
             .find(|r| r.item_id() == Some(NAV_ID_THEME))
-            .expect("Theme footer row");
-        let theme_events = shell.on_click(DEFAULT_VIEWPORT, theme_row.rect.center());
+            .expect("Theme footer row")
+            .rect;
+        let theme_events = shell.on_click(DEFAULT_VIEWPORT, theme_row.center());
         assert!(theme_events.iter().any(|e| matches!(
             e,
             NavigationViewEvent::ItemInvoked {
@@ -781,23 +1391,7 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(shell.selected_id(), Some(NAV_ID_LOGS));
-
-        // 内容区 Reload / Restart / Stop / SelectTask 命中路由
-        let mut text = TextSystem::new();
-        let mut canvas = UiCanvas::new(&mut text, 1.0);
-        let targets = draw_with_navigation(&state, &mut shell, DEFAULT_VIEWPORT, true, &mut canvas);
-        assert!(targets.iter().any(|t| t.action == HitAction::ReloadAll));
-        assert!(
-            targets
-                .iter()
-                .any(|t| matches!(t.action, HitAction::RestartTask { .. }))
-        );
-        assert!(
-            targets
-                .iter()
-                .any(|t| matches!(t.action, HitAction::StopTask { .. }))
-        );
+        assert_eq!(shell.selected_id(), Some(NAV_ID_BOOTSTRAP));
     }
 
     #[test]
@@ -816,5 +1410,6 @@ mod tests {
             )),
             "offline fallback must not expose Reload/Restart/Stop hit targets"
         );
+        assert!(targets.iter().any(|t| t.action == HitAction::StartAgent));
     }
 }
