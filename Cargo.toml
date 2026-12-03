@@ -18,6 +18,11 @@ repository = "https://github.com/pengjiaxusz/pengj-env"
 [workspace.dependencies]
 pengj-env-core = { path = "crates/pengj-env-core" }
 pengj-env-ui = { path = "crates/pengj-env-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+tempfile = "3"
 
 # 测试构建瘦身：工作区 crate 采用 opt-level = 0 压低编译耗时与 CI 内存峰值（本机保留行号表维持完整 panic 堆栈）；第三方依赖保持最高优化且关闭调试信息。
 [profile.test]
