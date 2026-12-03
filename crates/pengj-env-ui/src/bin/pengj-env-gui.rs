@@ -1,7 +1,8 @@
-//! `pengj-env-gui` 独立桌面客户端二进制入口（工单 #13，ADR-0006）。
+//! `pengj-env-gui` 独立桌面客户端二进制入口（工单 #13 / #18，ADR-0006）。
 //!
 //! 本进程按需启动、关闭即退出，通过本机 NDJSON IPC 聚合连接 `Agent` 与 `Service`，
-//! 并在无后台运行时自动进入 `OfflineFallback` 离线只读模式。
+//! 并在无后台运行时自动进入 `OfflineFallback` 离线只读模式；默认启动原生跨平台窗口，
+//! `--headless-check` 用于无显示服务器的 CI 布局几何校验。
 
 use std::env;
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_ui::client::{ControlPlaneClient, LocalControlPlaneClient};
 use pengj_env_ui::layout::{DEFAULT_VIEWPORT, verify_layout};
 use pengj_env_ui::state::{NavPage, ThemeMode, UiAction, UiState, reduce};
+use pengj_env_ui::window::{WindowHostConfig, run_windowed};
 
 /// `pengj-env-gui` 命令行运行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,12 +153,12 @@ fn build_client(args: &GuiArgs) -> LocalControlPlaneClient {
     }
 }
 
-fn run_gui(args: GuiArgs) -> Result<String, String> {
+fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
     if args.show_help {
-        return Ok(usage().to_string());
+        return Ok(Some(usage().to_string()));
     }
     if args.show_version {
-        return Ok(format!("pengj-env-gui {}", env!("CARGO_PKG_VERSION")));
+        return Ok(Some(format!("pengj-env-gui {}", env!("CARGO_PKG_VERSION"))));
     }
 
     let client = build_client(&args);
@@ -212,36 +214,27 @@ fn run_gui(args: GuiArgs) -> Result<String, String> {
         });
         let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
         if all_clean {
-            return Ok(text);
+            return Ok(Some(text));
         }
         return Err(format!(
             "unbound-headless layout verification failed:\n{text}"
         ));
     }
 
-    // 标准交互启动前校验首帧布局，返回当前窗口会话摘要（无 GPU 环境亦可安全执行）
-    let report = verify_layout(&state, DEFAULT_VIEWPORT);
-    if !report.is_clean() {
-        return Err(format!("initial frame layout failed: {}", report.to_json()));
-    }
-    Ok(format!(
-        "pengj-env-gui session ready: page={:?} theme={:?} offline_fallback={} tasks={} nodes={}",
-        state.page,
-        state.theme,
-        state.offline_fallback,
-        state.tasks.len(),
-        report.nodes
-    ))
+    // 默认路径：启动原生可交互桌面窗口（Windows Win32 / Linux Wayland+X11 + Vulkan 1.3）
+    run_windowed(client, state, WindowHostConfig::default())?;
+    Ok(None)
 }
 
 fn main() -> ExitCode {
     let raw: Vec<String> = env::args().skip(1).collect();
     let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
     match parse_args(&refs).and_then(run_gui) {
-        Ok(out) => {
+        Ok(Some(out)) => {
             println!("{out}");
             ExitCode::SUCCESS
         }
+        Ok(None) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::from(1)
@@ -299,7 +292,9 @@ kind = "daemon"
             ..GuiArgs::default()
         };
 
-        let out = run_gui(args).expect("headless check succeeds");
+        let out = run_gui(args)
+            .expect("headless check succeeds")
+            .expect("json output");
         let val: serde_json::Value = serde_json::from_str(&out).expect("valid json");
         assert_eq!(val["framework"], "unbound-ui");
         assert_eq!(val["all_clean"], true);

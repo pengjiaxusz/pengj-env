@@ -12,6 +12,7 @@ path = "src/bin/pengj-env-gui.rs"
 
 [dependencies]
 pengj-env-core.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
 unbound-gpu = { path = "../../submodules/unbound-ui/crates/unbound-gpu" }

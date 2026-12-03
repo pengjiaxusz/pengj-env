@@ -1,12 +1,13 @@
 //! `pengj-env` 的桌面客户端 UI crate（基于 `submodules/unbound-ui`）。
 //!
-//! 本 crate 将图形界面状态机、双作用域控制面聚合客户端与 `unbound-ui`
-//! 视图布局、GPU 场景生成及无头几何验证清晰隔离于无头核心之外（ADR-0006）。
+//! 本 crate 将图形界面状态机、双作用域控制面聚合客户端、`unbound-ui`
+//! 视图布局、GPU 场景生成、原生跨平台窗口宿主及无头几何验证清晰隔离于无头核心之外（ADR-0006）。
 
 pub mod client;
 pub mod layout;
 pub mod scene;
 pub mod state;
+pub mod window;
 
 use pengj_env_core::{PlatformKind, current_platform};
 
