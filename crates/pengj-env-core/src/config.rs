@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::env_sync::EnvSyncConfig;
+use crate::shims::{LauncherType, ShimsConfig};
 use crate::{
     CoreError, LogConfig, ManagedTask, PlatformKind, PrivilegeLevel, ReadinessProbe, RestartPolicy,
     RuntimeScope, TaskKind, current_platform,
@@ -107,6 +109,47 @@ pub struct LocalProfileConfig {
 struct RawConfigFile {
     pub runtime: RuntimeSettings,
     pub tasks: Vec<RawTaskSpec>,
+    pub env: Option<RawEnvConfig>,
+    pub shims: Option<RawShimsConfig>,
+}
+
+/// 原始 TOML 中的 `[env]` 分片声明（支持按 `os`/`hosts`/`profiles` 条件生效）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawEnvConfig {
+    pub os: Vec<PlatformKind>,
+    pub hosts: Vec<String>,
+    pub profiles: Vec<String>,
+    pub prune_missing_path: Option<bool>,
+    pub clean_user_shadows: Option<bool>,
+    pub system: Option<RawEnvScopeConfig>,
+    pub user: Option<RawEnvScopeConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawEnvScopeConfig {
+    pub expand_values: Option<bool>,
+    pub vars: BTreeMap<String, String>,
+    pub path: Vec<String>,
+}
+
+/// 原始 TOML 中的 `[shims]` 分片声明（支持按 `os`/`hosts`/`profiles` 条件生效）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawShimsConfig {
+    pub os: Vec<PlatformKind>,
+    pub hosts: Vec<String>,
+    pub profiles: Vec<String>,
+    pub roots: Vec<String>,
+    pub output_dir: Option<String>,
+    pub launcher_type: Option<LauncherType>,
+    pub skip_existing_start_menu: Option<bool>,
+    pub sync_start_menu: Option<bool>,
+    pub startup_apps: Vec<String>,
+    pub ignore: Vec<String>,
+    pub pin: BTreeMap<String, String>,
+    pub extra: BTreeMap<String, String>,
 }
 
 /// 原始 TOML 中的任务声明。
@@ -171,6 +214,12 @@ pub struct LoadedConfig {
     pub active_profiles: BTreeSet<String>,
     /// 已按 DAG 依赖拓扑序排好的本机生效任务列表。
     pub tasks: Vec<ManagedTask>,
+    /// 合并后的生效 `[env]` 声明式环境变量同步配置。
+    pub env: EnvSyncConfig,
+    /// 合并后的生效 `[shims]` 声明式应用发现与启动器同步配置。
+    pub shims: ShimsConfig,
+    /// 用于下游模块（如 `EnvSync`/`ShimSync`）展开变量占位符的完整变量上下文。
+    pub expansion_vars: BTreeMap<String, String>,
 }
 
 impl LoadedConfig {
@@ -218,6 +267,8 @@ pub fn load_from_dirs(
     }
 
     let mut runtime = RuntimeSettings::default();
+    let mut env_cfg = EnvSyncConfig::default();
+    let mut shims_cfg = ShimsConfig::default();
     let mut seen_names: HashMap<String, PathBuf> = HashMap::new();
     let mut filtered_tasks: Vec<ManagedTask> = Vec::new();
 
@@ -230,6 +281,28 @@ pub fn load_from_dirs(
             })?;
         if raw.runtime.strict_elevated_acl {
             runtime.strict_elevated_acl = true;
+        }
+        if let Some(raw_env) = raw.env
+            && matches_condition_lists(
+                &raw_env.os,
+                &raw_env.hosts,
+                &raw_env.profiles,
+                ctx,
+                &active_profiles,
+            )
+        {
+            merge_env_config(&mut env_cfg, raw_env);
+        }
+        if let Some(raw_shims) = raw.shims
+            && matches_condition_lists(
+                &raw_shims.os,
+                &raw_shims.hosts,
+                &raw_shims.profiles,
+                ctx,
+                &active_profiles,
+            )
+        {
+            merge_shims_config(&mut shims_cfg, raw_shims);
         }
 
         for spec in raw.tasks {
@@ -259,6 +332,9 @@ pub fn load_from_dirs(
         runtime,
         active_profiles,
         tasks: sorted_tasks,
+        env: env_cfg,
+        shims: shims_cfg,
+        expansion_vars: vars,
     })
 }
 
@@ -296,26 +372,74 @@ fn collect_fragments(
     Ok(())
 }
 
+fn matches_condition_lists(
+    os: &[PlatformKind],
+    hosts: &[String],
+    profiles: &[String],
+    ctx: &LoadContext,
+    active_profiles: &BTreeSet<String>,
+) -> bool {
+    if !os.is_empty() && !os.contains(&ctx.platform) {
+        return false;
+    }
+    if !hosts.is_empty() && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&ctx.hostname)) {
+        return false;
+    }
+    if !profiles.is_empty() && !profiles.iter().any(|p| active_profiles.contains(p)) {
+        return false;
+    }
+    true
+}
+
 fn matches_filters(
     spec: &RawTaskSpec,
     ctx: &LoadContext,
     active_profiles: &BTreeSet<String>,
 ) -> bool {
-    if !spec.os.is_empty() && !spec.os.contains(&ctx.platform) {
-        return false;
+    matches_condition_lists(&spec.os, &spec.hosts, &spec.profiles, ctx, active_profiles)
+}
+
+fn merge_env_config(target: &mut EnvSyncConfig, raw: RawEnvConfig) {
+    if let Some(v) = raw.prune_missing_path {
+        target.prune_missing_path = v;
     }
-    if !spec.hosts.is_empty()
-        && !spec
-            .hosts
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case(&ctx.hostname))
-    {
-        return false;
+    if let Some(v) = raw.clean_user_shadows {
+        target.clean_user_shadows = v;
     }
-    if !spec.profiles.is_empty() && !spec.profiles.iter().any(|p| active_profiles.contains(p)) {
-        return false;
+    if let Some(sys) = raw.system {
+        if let Some(v) = sys.expand_values {
+            target.system.expand_values = v;
+        }
+        target.system.vars.extend(sys.vars);
+        target.system.path.extend(sys.path);
     }
-    true
+    if let Some(usr) = raw.user {
+        if let Some(v) = usr.expand_values {
+            target.user.expand_values = v;
+        }
+        target.user.vars.extend(usr.vars);
+        target.user.path.extend(usr.path);
+    }
+}
+
+fn merge_shims_config(target: &mut ShimsConfig, raw: RawShimsConfig) {
+    target.roots.extend(raw.roots);
+    if let Some(dir) = raw.output_dir {
+        target.output_dir = Some(dir);
+    }
+    if let Some(lt) = raw.launcher_type {
+        target.launcher_type = Some(lt);
+    }
+    if let Some(v) = raw.skip_existing_start_menu {
+        target.skip_existing_start_menu = v;
+    }
+    if let Some(v) = raw.sync_start_menu {
+        target.sync_start_menu = v;
+    }
+    target.startup_apps.extend(raw.startup_apps);
+    target.ignore.extend(raw.ignore);
+    target.pin.extend(raw.pin);
+    target.extra.extend(raw.extra);
 }
 
 fn build_managed_task(

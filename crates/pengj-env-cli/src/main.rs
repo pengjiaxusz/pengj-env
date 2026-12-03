@@ -17,6 +17,10 @@ use pengj_env_core::broker::{
     load_or_create_ipc_token, read_ipc_token,
 };
 use pengj_env_core::config::{LoadContext, load_from_dir};
+use pengj_env_core::env_sync::{
+    EnvChangeKind, EnvScope, EnvSyncPlan, EnvSyncReport, SystemEnvStore, apply_env_sync,
+    import_legacy_yaml_to_toml, plan_env_sync,
+};
 use pengj_env_core::ipc::{
     IpcRequest, IpcResponse, default_ipc_endpoint, dispatch_agent_request,
     dispatch_service_request, send_ipc_request, spawn_ipc_server,
@@ -24,6 +28,10 @@ use pengj_env_core::ipc::{
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_core::runtime::AgentRuntime;
+use pengj_env_core::shims::{
+    DiscoveryReport, ShimActionKind, ShimSyncReport, SystemShimBackend, apply_shim_sync,
+    discover_apps,
+};
 use pengj_env_core::updater::{
     DEFAULT_GITHUB_REPO, SelfUpdateOptions, SelfUpdateReport, SystemArchiveExtractor,
     SystemReleaseTransport, check_for_update, current_release_target, execute_self_update,
@@ -109,6 +117,31 @@ enum Command {
         restart: bool,
         ipc: Option<String>,
     },
+    EnvPlan {
+        config_dir: Option<PathBuf>,
+        scope: EnvScope,
+        json: bool,
+    },
+    EnvSync {
+        config_dir: Option<PathBuf>,
+        scope: EnvScope,
+        dry_run: bool,
+        json: bool,
+    },
+    EnvImport {
+        yaml_path: PathBuf,
+    },
+    ShimsScan {
+        config_dir: Option<PathBuf>,
+        explain: bool,
+        json: bool,
+    },
+    ShimsSync {
+        config_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+        dry_run: bool,
+        json: bool,
+    },
     Doctor,
 }
 
@@ -191,6 +224,8 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
         }),
         "check-update" => parse_check_update_flags(rest),
         "self" => parse_self_subcommand(rest),
+        "env" => parse_env_subcommand(rest),
+        "shims" => parse_shims_subcommand(rest),
         "doctor" => Ok(Command::Doctor),
         other => Err(format!("unknown subcommand: {other}")),
     }
@@ -523,6 +558,327 @@ fn parse_self_subcommand(args: &[&str]) -> Result<Command, String> {
     })
 }
 
+fn parse_env_scope_value(raw: &str) -> Result<EnvScope, String> {
+    match raw {
+        "user" => Ok(EnvScope::User),
+        "system" => Ok(EnvScope::System),
+        "all" => Ok(EnvScope::All),
+        other => Err(format!(
+            "invalid --scope value `{other}` (expected: user, system, or all)"
+        )),
+    }
+}
+
+fn parse_env_subcommand(args: &[&str]) -> Result<Command, String> {
+    let Some(&sub) = args.first() else {
+        return Err(String::from(
+            "env requires a subcommand: plan, sync, or import",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "plan" => {
+            let mut config_dir = None;
+            let mut scope = EnvScope::All;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--scope" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--scope requires user|system|all"))?;
+                        scope = parse_env_scope_value(val)?;
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for env plan: {other}")),
+                }
+            }
+            Ok(Command::EnvPlan {
+                config_dir,
+                scope,
+                json,
+            })
+        }
+        "sync" => {
+            let mut config_dir = None;
+            let mut scope = EnvScope::All;
+            let mut dry_run = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--scope" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--scope requires user|system|all"))?;
+                        scope = parse_env_scope_value(val)?;
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for env sync: {other}")),
+                }
+            }
+            Ok(Command::EnvSync {
+                config_dir,
+                scope,
+                dry_run,
+                json,
+            })
+        }
+        "import" => {
+            let Some(&path) = rest.first() else {
+                return Err(String::from("env import requires a <yaml-file> path"));
+            };
+            if rest.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument for env import: {}",
+                    rest[1]
+                ));
+            }
+            Ok(Command::EnvImport {
+                yaml_path: PathBuf::from(path),
+            })
+        }
+        other => Err(format!(
+            "unknown env subcommand: {other} (expected: plan, sync, or import)"
+        )),
+    }
+}
+
+fn parse_shims_subcommand(args: &[&str]) -> Result<Command, String> {
+    let Some(&sub) = args.first() else {
+        return Err(String::from("shims requires a subcommand: scan or sync"));
+    };
+    let rest = &args[1..];
+    match sub {
+        "scan" => {
+            let mut config_dir = None;
+            let mut explain = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--explain" => {
+                        explain = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for shims scan: {other}")),
+                }
+            }
+            Ok(Command::ShimsScan {
+                config_dir,
+                explain,
+                json,
+            })
+        }
+        "sync" => {
+            let mut config_dir = None;
+            let mut state_dir = None;
+            let mut dry_run = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--state-dir" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--state-dir requires a directory path"))?;
+                        state_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for shims sync: {other}")),
+                }
+            }
+            Ok(Command::ShimsSync {
+                config_dir,
+                state_dir,
+                dry_run,
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown shims subcommand: {other} (expected: scan or sync)"
+        )),
+    }
+}
+
+fn format_env_plan(plan: &EnvSyncPlan, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(plan).map_err(|e| e.to_string());
+    }
+    let mut lines = vec![format!(
+        "env plan (platform={:?} scope={:?} changes={} unchanged={}):",
+        plan.platform,
+        plan.scope_filter,
+        plan.changes.len(),
+        plan.unchanged_count
+    )];
+    for ch in &plan.changes {
+        let tag = match ch.kind {
+            EnvChangeKind::Add => "ADD",
+            EnvChangeKind::Update => "SET",
+            EnvChangeKind::UpdatePath => "PATH",
+            EnvChangeKind::RemoveShadow => "DEL-SHADOW",
+        };
+        let detail = ch.new_value.as_deref().unwrap_or("<removed>");
+        lines.push(format!(
+            "- [{tag}][{}] {} = {detail}",
+            ch.scope.as_str(),
+            ch.key
+        ));
+    }
+    for warn in &plan.warnings {
+        lines.push(format!("warning: {warn}"));
+    }
+    Ok(lines.join(
+        "
+",
+    ))
+}
+
+fn format_env_report(report: &EnvSyncReport, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let mode = if report.dry_run { " (dry-run)" } else { "" };
+    let mut out = format!(
+        "env sync{mode}: applied={} broadcasted={}
+",
+        report.applied_count, report.broadcasted
+    );
+    out.push_str(&format_env_plan(&report.plan, false)?);
+    Ok(out)
+}
+
+fn format_discovery_report(
+    report: &DiscoveryReport,
+    explain: bool,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let mut lines = vec![format!(
+        "shims scan: {} app(s) across {} root(s)",
+        report.apps.len(),
+        report.roots.len()
+    )];
+    for app in &report.apps {
+        lines.push(format!(
+            "- {} -> {} (score={})",
+            app.shim_name,
+            app.executable.display(),
+            app.score
+        ));
+        if explain {
+            if !app.reasons.is_empty() {
+                lines.push(format!("    reasons: {}", app.reasons.join(", ")));
+            }
+            for ru in &app.runner_ups {
+                lines.push(format!(
+                    "    runner-up: {} (score={}, {})",
+                    ru.path.display(),
+                    ru.total,
+                    ru.reasons.join(", ")
+                ));
+            }
+        }
+    }
+    for warn in &report.warnings {
+        lines.push(format!("warning: {warn}"));
+    }
+    Ok(lines.join(
+        "
+",
+    ))
+}
+
+fn format_shims_report(report: &ShimSyncReport, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let mode = if report.dry_run { " (dry-run)" } else { "" };
+    let mut lines = vec![format!(
+        "shims sync{mode} (output={} type={:?}): create={} update={} remove={} keep={} skip={}",
+        report.plan.output_dir.display(),
+        report.plan.launcher_type,
+        report.created,
+        report.updated,
+        report.removed,
+        report.kept,
+        report.skipped
+    )];
+    for item in &report.plan.items {
+        let tag = match item.action {
+            ShimActionKind::Create => "CREATE",
+            ShimActionKind::Update => "UPDATE",
+            ShimActionKind::Remove => "REMOVE",
+            ShimActionKind::Keep => "KEEP",
+            ShimActionKind::SkipStartMenu => "SKIP",
+        };
+        lines.push(format!("- [{tag}] {} ({})", item.file_name, item.reason));
+    }
+    for warn in &report.plan.warnings {
+        lines.push(format!("warning: {warn}"));
+    }
+    Ok(lines.join(
+        "
+",
+    ))
+}
+
 /// 返回命令行帮助文案。
 fn usage() -> &'static str {
     "pengj-env - Cross-platform environment orchestrator\n\
@@ -555,6 +911,15 @@ fn usage() -> &'static str {
        check-update [--json]                         Check GitHub Releases for a newer version\n\
        self update [--version <tag>] [--force] [--dry-run] [--restart]\n\
                                                      Verify SHA-256 and atomically upgrade binaries\n\
+       env plan [--config <dir>] [--scope user|system|all] [--json]\n\
+                                                     Preview declarative [env] changes and PATH cleanup\n\
+       env sync [--config <dir>] [--scope user|system|all] [--dry-run] [--json]\n\
+                                                     Apply declarative [env] variables and PATH cleanup\n\
+       env import <yaml-file>                        Convert legacy environment_variables.yaml to TOML\n\
+       shims scan [--config <dir>] [--explain] [--json]\n\
+                                                     Discover portable app executables with PE scoring\n\
+       shims sync [--config <dir>] [--state-dir <dir>] [--dry-run] [--json]\n\
+                                                     Incrementally reconcile managed shims and shortcuts\n\
        doctor                                        Verify host environment readiness\n\
        version                                       Print version information\n\
        help                                          Print this help message"
@@ -976,6 +1341,72 @@ fn execute(command: Command) -> Result<String, String> {
                 &agent_endpoint,
                 &service_endpoint,
             ))
+        }
+        Command::EnvPlan {
+            config_dir,
+            scope,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let ctx = LoadContext::from_host(cfg_dir, paths.state_dir);
+            let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+            let store = SystemEnvStore::new();
+            let plan = plan_env_sync(&loaded.env, &loaded.expansion_vars, scope, &store)
+                .map_err(|e| e.to_string())?;
+            format_env_plan(&plan, json)
+        }
+        Command::EnvSync {
+            config_dir,
+            scope,
+            dry_run,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let ctx = LoadContext::from_host(cfg_dir, paths.state_dir);
+            let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+            let store = SystemEnvStore::new();
+            let report =
+                apply_env_sync(&loaded.env, &loaded.expansion_vars, scope, dry_run, &store)
+                    .map_err(|e| e.to_string())?;
+            format_env_report(&report, json)
+        }
+        Command::EnvImport { yaml_path } => {
+            let raw = std::fs::read_to_string(&yaml_path)
+                .map_err(|e| format!("failed to read `{}`: {e}", yaml_path.display()))?;
+            import_legacy_yaml_to_toml(&raw).map_err(|e| e.to_string())
+        }
+        Command::ShimsScan {
+            config_dir,
+            explain,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let ctx = LoadContext::from_host(cfg_dir, paths.state_dir);
+            let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+            let report = discover_apps(&loaded.shims, &loaded.expansion_vars, caps.platform)
+                .map_err(|e| e.to_string())?;
+            format_discovery_report(&report, explain, json)
+        }
+        Command::ShimsSync {
+            config_dir,
+            state_dir,
+            dry_run,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let st_dir = state_dir.unwrap_or(paths.state_dir);
+            let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
+            let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+            let shim_backend = SystemShimBackend::new();
+            let report = apply_shim_sync(
+                &loaded.shims,
+                &loaded.expansion_vars,
+                &st_dir,
+                dry_run,
+                &shim_backend,
+            )
+            .map_err(|e| e.to_string())?;
+            format_shims_report(&report, json)
         }
         Command::Doctor => Ok(format!(
             "doctor ok: backend={} config_dir={} state_dir={}",
@@ -1702,5 +2133,108 @@ privilege = "elevated"
         assert!(stop.load(Ordering::SeqCst));
 
         server.join();
+    }
+
+    #[test]
+    fn parses_and_executes_env_and_shims_subcommands() {
+        assert_eq!(
+            parse_command(&["env", "plan", "--scope", "user", "--json"]),
+            Ok(Command::EnvPlan {
+                config_dir: None,
+                scope: EnvScope::User,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_command(&["env", "sync", "--scope", "system", "--dry-run"]),
+            Ok(Command::EnvSync {
+                config_dir: None,
+                scope: EnvScope::System,
+                dry_run: true,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_command(&["env", "import", "legacy.yaml"]),
+            Ok(Command::EnvImport {
+                yaml_path: PathBuf::from("legacy.yaml"),
+            })
+        );
+        assert_eq!(
+            parse_command(&["shims", "scan", "--explain", "--json"]),
+            Ok(Command::ShimsScan {
+                config_dir: None,
+                explain: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_command(&["shims", "sync", "--dry-run"]),
+            Ok(Command::ShimsSync {
+                config_dir: None,
+                state_dir: None,
+                dry_run: true,
+                json: false,
+            })
+        );
+        assert!(parse_command(&["env"]).is_err());
+        assert!(parse_command(&["shims"]).is_err());
+
+        let tmp = TempDir::new().expect("temp dir");
+        let app_dir = tmp.path().join("Apps").join("DemoApp");
+        fs::create_dir_all(&app_dir).expect("create app dir");
+        let exe_path = app_dir.join("DemoApp.sh");
+        fs::write(
+            &exe_path,
+            "#!/usr/bin/env sh
+echo hi
+",
+        )
+        .expect("write app");
+
+        let cfg_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::write(
+            cfg_dir.join("config.toml"),
+            format!(
+                r#"
+[env.user]
+vars = {{ DEMO_ROOT = "{}" }}
+
+[shims]
+roots = ["{}"]
+output_dir = "{}"
+"#,
+                tmp.path().display().to_string().replace('\\', "\\\\"),
+                tmp.path()
+                    .join("Apps")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\"),
+                tmp.path()
+                    .join("_Shims")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\"),
+            ),
+        )
+        .expect("write config");
+
+        let env_plan_out = execute(Command::EnvPlan {
+            config_dir: Some(cfg_dir.clone()),
+            scope: EnvScope::User,
+            json: false,
+        })
+        .expect("env plan succeeds");
+        assert!(env_plan_out.contains("DEMO_ROOT"));
+
+        let shims_dry = execute(Command::ShimsSync {
+            config_dir: Some(cfg_dir),
+            state_dir: Some(tmp.path().join("state")),
+            dry_run: true,
+            json: false,
+        })
+        .expect("shims sync dry-run succeeds");
+        assert!(shims_dry.contains("shims sync (dry-run)"));
     }
 }
