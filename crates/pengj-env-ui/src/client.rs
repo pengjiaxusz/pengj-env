@@ -168,7 +168,15 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             }
         }
 
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
+        let cli_name = if cfg!(target_os = "windows") {
+            "pengj-env.exe"
+        } else {
+            "pengj-env"
+        };
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join(cli_name)))
+            .unwrap_or_else(|| PathBuf::from(cli_name));
         let bootstrap_steps = backend
             .bootstrap_plan(&exe)
             .install_steps

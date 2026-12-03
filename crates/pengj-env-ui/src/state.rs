@@ -121,7 +121,12 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         }
         UiAction::SetScopeFilter(filter) => state.scope_filter = filter,
         UiAction::SetStateFilter(filter) => state.state_filter = filter,
-        UiAction::SelectTask(name) => state.selected_task = name,
+        UiAction::SelectTask(name) => {
+            if state.selected_task != name {
+                state.logs.clear();
+            }
+            state.selected_task = name;
+        }
         UiAction::SetLogQuery(query) => state.log_query = query,
         UiAction::SetLogLimit(limit) => state.log_limit = limit.max(10),
         UiAction::ApplyStatus(status) => {
