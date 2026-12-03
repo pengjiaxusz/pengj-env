@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.4.0...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* **ui:** 升级桌面客户端至 NavigationShell、云母分层、专属图标与启动画面 ([#33](https://github.com/pengjiaxusz/pengj-env/issues/33)) ([0ab2268](https://github.com/pengjiaxusz/pengj-env/commit/0ab2268275357bb100c524adfc1d990b2c6ac4b5))
+
 ## [0.4.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.3.0...v0.4.0) (2026-12-03)
 
 
