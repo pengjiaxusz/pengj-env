@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/pengjiaxusz/pengj-env/compare/v0.5.0...v0.5.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **ui:** 修复 NavigationShell 侧栏裁剪消失、页头重叠并同源化无头布局校验 ([#36](https://github.com/pengjiaxusz/pengj-env/issues/36)) ([4402a67](https://github.com/pengjiaxusz/pengj-env/commit/4402a675c9d5cc8b483ef135136e2db0fabd94b5))
+
 ## [0.5.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
