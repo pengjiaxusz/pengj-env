@@ -9,7 +9,7 @@
   - **System Scope (`Service`)**：以系统服务运行（Windows Service / Linux `systemd` system unit），内置 `ElevationBroker` 与 `<state_dir>/service.token` 鉴权，支持按声明式白名单安全代启提权任务。
 - **声明式配置与热重载**：
   - 支持 `config.toml` + `config.d/*.toml` + `local.toml` 分层合并。
-  - 支持 `${VAR}` / `%VAR%` 环境变量展开（含循环检测）、按 `os` / `hosts` / `profiles` 自动过滤、以及基于 `depends_on` 的 DAG 拓扑排序。
+  - 支持 `${VAR}` / `%VAR%` 环境变量展开（含循环检测）、按 `os` / `hosts` / `profiles` 自动过滤、以及基于 `after` 的 DAG 拓扑排序。
   - 运行期轮询目录摘要热重载，仅对变更或移除的守护进程执行最小差分调和；新配置非法时自动保留旧配置继续运行。
 - **进程守护与日志轮转**：
   - `Daemon` 支持指数退避重启与连续失败熔断；`GuiApp` 启动前探活防重复拉起且不自动重启。
@@ -57,7 +57,6 @@ cargo test --workspace
 
 ```toml
 [runtime]
-active_profiles = ["desktop"]
 strict_elevated_acl = false
 
 [[tasks]]
@@ -74,11 +73,11 @@ name = "example-app"
 command = "example-app"
 kind = "gui_app"
 scope = "user"
-depends_on = ["example-daemon"]
+after = ["example-daemon"]
 profiles = ["desktop"]
 ```
 
-可选在同目录放置 `local.toml` 覆盖本机参数或通过 `exclude_tasks = ["example-app"]` 在单台主机排除特定任务。
+可选在同目录放置 `local.toml` 激活本机 profile（如 `profiles = ["desktop"]`）、覆盖变量或通过 `exclude_tasks = ["example-app"]` 在单台主机排除特定任务。
 
 ## CLI 命令一览
 
@@ -89,7 +88,7 @@ pengj-env plan
 
 # 查看实时任务状态与日志
 pengj-env status
-pengj-env logs example-daemon --tail 100
+pengj-env logs example-daemon --lines 100
 
 # 在线控制正在运行的 Agent / Service
 pengj-env restart example-daemon
@@ -102,9 +101,9 @@ pengj-env agent
 pengj-env service
 
 # 安装或预览跨平台自启引导（默认支持 --dry-run 预览）
-pengj-env bootstrap install --dry-run
-pengj-env bootstrap install
-pengj-env bootstrap uninstall
+pengj-env install --dry-run
+pengj-env install
+pengj-env uninstall
 ```
 
 ## 桌面客户端（`pengj-env-gui`）

@@ -4,6 +4,7 @@
 //! 呈现管线与交换链、将鼠标点击事件经 `scene::hit_test` 派发至 `UiState` 与
 //! `ControlPlaneClient`，并在窗口关闭时安全释放所有 GPU 资源后退出进程。
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pengj_env_core::RuntimeScope;
@@ -57,6 +58,7 @@ struct WindowGpuState {
 impl Drop for WindowGpuState {
     fn drop(&mut self) {
         if let Some(renderer) = self.renderer.take() {
+            renderer.gpu.wait_idle();
             if let Some(swapchain) = self.swapchain.take() {
                 swapchain.destroy(&renderer.gpu);
             }
@@ -83,7 +85,7 @@ pub struct DesktopWindowApp<C: ControlPlaneClient> {
     last_refresh: Instant,
     refresh_interval: Duration,
     gpu: Option<WindowGpuState>,
-    init_error: Option<String>,
+    init_error: Arc<Mutex<Option<String>>>,
 }
 
 impl<C: ControlPlaneClient> DesktopWindowApp<C> {
@@ -105,7 +107,7 @@ impl<C: ControlPlaneClient> DesktopWindowApp<C> {
             last_refresh: Instant::now(),
             refresh_interval,
             gpu: None,
-            init_error: None,
+            init_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -115,8 +117,14 @@ impl<C: ControlPlaneClient> DesktopWindowApp<C> {
     }
 
     /// 返回最近一次 GPU 初始化失败信息（若无错误则为 `None`）。
-    pub fn init_error(&self) -> Option<&str> {
-        self.init_error.as_deref()
+    pub fn init_error(&self) -> Option<String> {
+        self.init_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn record_init_error(&mut self, msg: String) {
+        if let Ok(mut guard) = self.init_error.lock() {
+            *guard = Some(msg);
+        }
     }
 
     /// 从本机双作用域控制面刷新任务状态与当前选中任务日志。
@@ -279,7 +287,7 @@ impl<C: ControlPlaneClient> PlatformApp for DesktopWindowApp<C> {
                     err.diagnostic_report()
                 );
                 eprintln!("{msg}");
-                self.init_error = Some(msg);
+                self.record_init_error(msg);
                 window.request_close();
                 return;
             }
@@ -294,7 +302,7 @@ impl<C: ControlPlaneClient> PlatformApp for DesktopWindowApp<C> {
                 );
                 eprintln!("{msg}");
                 gpu.destroy();
-                self.init_error = Some(msg);
+                self.record_init_error(msg);
                 window.request_close();
                 return;
             }
@@ -322,13 +330,14 @@ impl<C: ControlPlaneClient> PlatformApp for DesktopWindowApp<C> {
                 eprintln!("{msg}");
                 surface.destroy(&gpu);
                 gpu.destroy();
-                self.init_error = Some(msg);
+                self.record_init_error(msg);
                 window.request_close();
                 return;
             }
         };
 
-        let mut renderer = match Renderer::new(gpu, width, height) {
+        let gpu = Arc::new(gpu);
+        let mut renderer = match Renderer::new_shared(Arc::clone(&gpu), width, height) {
             Ok(renderer) => renderer,
             Err(err) => {
                 let msg = format!(
@@ -336,7 +345,12 @@ impl<C: ControlPlaneClient> PlatformApp for DesktopWindowApp<C> {
                     err.diagnostic_report()
                 );
                 eprintln!("{msg}");
-                self.init_error = Some(msg);
+                swapchain.destroy(&gpu);
+                surface.destroy(&gpu);
+                if let Ok(owned_gpu) = Arc::try_unwrap(gpu) {
+                    owned_gpu.destroy();
+                }
+                self.record_init_error(msg);
                 window.request_close();
                 return;
             }
@@ -418,7 +432,7 @@ impl<C: ControlPlaneClient> PlatformApp for DesktopWindowApp<C> {
     }
 
     fn frame(&mut self, state: &mut PlatformState, window: &NativeWindow) -> Flow {
-        if self.init_error.is_some() {
+        if self.init_error().is_some() {
             return Flow::Exit;
         }
 
@@ -548,14 +562,20 @@ pub fn run_windowed<C: ControlPlaneClient>(
     let window = PlatformWindow::new(&win_cfg)
         .map_err(|err| format!("failed to open native desktop window: {err}"))?;
     let app = DesktopWindowApp::new(client, initial_state, config.refresh_interval);
+    let init_error_slot = Arc::clone(&app.init_error);
     window
         .run(app)
-        .map_err(|err| format!("desktop window event loop error: {err}"))
+        .map_err(|err| format!("desktop window event loop error: {err}"))?;
+    if let Ok(mut guard) = init_error_slot.lock()
+        && let Some(err) = guard.take()
+    {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use super::*;
     use crate::client::{AggregatedStatus, ConfigOverview, TaskViewItem};
