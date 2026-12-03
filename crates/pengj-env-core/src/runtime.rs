@@ -321,6 +321,12 @@ impl RuntimeHandle {
         guard.step()
     }
 
+    /// 优雅终止全部受管 `Daemon` 子进程，防止退出残留孤儿进程。
+    pub fn shutdown_daemons(&self) -> Result<(), CoreError> {
+        let mut guard = self.lock_runtime()?;
+        guard.supervisor.shutdown_daemons()
+    }
+
     /// 克隆当前生效配置。
     pub fn active_config(&self) -> Result<LoadedConfig, CoreError> {
         let guard = self.lock_runtime()?;

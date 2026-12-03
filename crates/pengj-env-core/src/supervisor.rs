@@ -545,6 +545,21 @@ where
         Ok(())
     }
 
+    /// 优雅关闭全部受管 `Daemon` 子进程（保持 `GuiApp` 窗口不强杀）。
+    pub fn shutdown_daemons(&mut self) -> Result<(), CoreError> {
+        for entry in self.entries.values_mut() {
+            if entry.task.kind == TaskKind::Daemon
+                && let Some(child) = entry.child.as_mut()
+            {
+                child.terminate()?;
+                entry.child = None;
+                entry.next_restart_at_ms = None;
+                entry.state = TaskState::Stopped;
+            }
+        }
+        Ok(())
+    }
+
     /// 返回按拓扑序排列的全部任务状态快照。
     pub fn snapshots(&self) -> Vec<TaskSnapshot> {
         self.order

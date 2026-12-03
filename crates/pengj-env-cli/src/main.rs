@@ -14,6 +14,7 @@ use pengj_env_core::bootstrap::{
 };
 use pengj_env_core::broker::{
     CallerIdentity, ElevationBroker, SystemElevatedLauncher, current_principal_id,
+    load_or_create_ipc_token, read_ipc_token,
 };
 use pengj_env_core::config::{LoadContext, load_from_dir};
 use pengj_env_core::ipc::{
@@ -691,7 +692,12 @@ fn execute(command: Command) -> Result<String, String> {
         Command::Reload { ipc } => send_control_command("agent", ipc, IpcRequest::Reload),
         Command::Shutdown { ipc } => send_control_command("agent", ipc, IpcRequest::Shutdown),
         Command::LaunchElevated { task, ipc } => {
-            send_control_command("service", ipc, IpcRequest::LaunchElevated { task })
+            let auth_token = read_ipc_token(&paths.state_dir);
+            send_control_command(
+                "service",
+                ipc,
+                IpcRequest::LaunchElevated { task, auth_token },
+            )
         }
         Command::Install {
             dry_run,
@@ -740,6 +746,7 @@ fn execute(command: Command) -> Result<String, String> {
             let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("service"));
             let log_dir = st_dir.join("logs");
 
+            let token = load_or_create_ipc_token(&st_dir).map_err(|e| e.to_string())?;
             let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
             let handle = AgentRuntime::new_system(ctx, system_dir, st_dir)
                 .map_err(|e| e.to_string())?
@@ -759,7 +766,14 @@ fn execute(command: Command) -> Result<String, String> {
             let ipc_stop = Arc::clone(&stop);
             let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
                 Arc::new(move |req| {
-                    dispatch_service_request(&ipc_handle, &ipc_broker, &caller, req, &ipc_stop)
+                    dispatch_service_request(
+                        &ipc_handle,
+                        &ipc_broker,
+                        &caller,
+                        Some(token.as_str()),
+                        req,
+                        &ipc_stop,
+                    )
                 });
 
             let server = spawn_ipc_server(&endpoint, handler, Arc::clone(&stop))
@@ -776,6 +790,7 @@ fn execute(command: Command) -> Result<String, String> {
                 thread::sleep(AGENT_STEP_INTERVAL);
             }
 
+            let _ = handle.shutdown_daemons();
             server.join();
             Ok(format!("service stopped gracefully (ipc={bound})"))
         }
@@ -813,6 +828,7 @@ fn execute(command: Command) -> Result<String, String> {
                 thread::sleep(AGENT_STEP_INTERVAL);
             }
 
+            let _ = handle.shutdown_daemons();
             server.join();
             Ok(format!("agent stopped gracefully (ipc={bound})"))
         }
@@ -1292,7 +1308,7 @@ privilege = "elevated"
         let ipc_broker = Arc::clone(&broker);
         let ipc_stop = Arc::clone(&stop);
         let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> = Arc::new(move |req| {
-            dispatch_service_request(&ipc_handle, &ipc_broker, &caller, req, &ipc_stop)
+            dispatch_service_request(&ipc_handle, &ipc_broker, &caller, None, req, &ipc_stop)
         });
 
         let server = spawn_ipc_server("tcp://127.0.0.1:0", handler, Arc::clone(&stop))

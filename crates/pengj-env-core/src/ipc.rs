@@ -31,10 +31,21 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 pub enum IpcRequest {
     Status,
     Reload,
-    Restart { task: String },
-    Stop { task: String },
-    Logs { task: String, lines: usize },
-    LaunchElevated { task: String },
+    Restart {
+        task: String,
+    },
+    Stop {
+        task: String,
+    },
+    Logs {
+        task: String,
+        lines: usize,
+    },
+    LaunchElevated {
+        task: String,
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
     Shutdown,
 }
 
@@ -94,7 +105,11 @@ pub fn read_ndjson<R: Read, T: for<'de> Deserialize<'de>>(
 pub fn default_ipc_endpoint(scope_name: &str) -> String {
     #[cfg(target_os = "windows")]
     {
-        format!(r"\\.\pipe\pengj-env-{scope_name}")
+        // v0.1 Windows 默认使用确定性本机回环端点，与 spawn_ipc_server/send_ipc_request 保持一致
+        match scope_name {
+            "service" => String::from("tcp://127.0.0.1:47911"),
+            _ => String::from("tcp://127.0.0.1:47910"),
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -123,6 +138,8 @@ pub fn spawn_ipc_server(
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                             handle_connection(&stream, &stream, &handler);
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -158,6 +175,8 @@ pub fn spawn_ipc_server(
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                             handle_connection(&stream, &stream, &handler);
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -291,7 +310,7 @@ pub fn dispatch_agent_request(
                 message: String::from("shutting down"),
             }
         }
-        IpcRequest::LaunchElevated { task } => IpcResponse::Error {
+        IpcRequest::LaunchElevated { task, .. } => IpcResponse::Error {
             code: String::from("unsupported_scope"),
             message: format!("elevated launch for `{task}` must be handled by system service"),
         },
@@ -305,12 +324,23 @@ pub fn dispatch_agent_request(
 pub fn dispatch_service_request<L: ElevatedLauncher>(
     handle: &RuntimeHandle,
     broker: &ElevationBroker<L>,
-    caller: &CallerIdentity,
+    authorized_caller: &CallerIdentity,
+    expected_token: Option<&str>,
     req: IpcRequest,
     stop: &Arc<AtomicBool>,
 ) -> IpcResponse {
     match req {
-        IpcRequest::LaunchElevated { task } => {
+        IpcRequest::LaunchElevated { task, auth_token } => {
+            // 若配置了本机鉴权令牌，则仅令牌精确匹配时才授予合法调用方身份
+            let effective_caller = match expected_token {
+                Some(expected) if auth_token.as_deref() == Some(expected) => {
+                    authorized_caller.clone()
+                }
+                Some(_) => CallerIdentity {
+                    principal_id: String::from("unauthenticated"),
+                },
+                None => authorized_caller.clone(),
+            };
             let cfg = match handle.active_config() {
                 Ok(cfg) => cfg,
                 Err(err) => {
@@ -323,7 +353,7 @@ pub fn dispatch_service_request<L: ElevatedLauncher>(
             let launch_req = ElevatedLaunchRequest {
                 task_name: task.clone(),
             };
-            match broker.handle_request(caller, &cfg, &launch_req) {
+            match broker.handle_request(&effective_caller, &cfg, &launch_req) {
                 Ok(pid) => IpcResponse::Ack {
                     message: format!("launched elevated task `{task}` pid={pid}"),
                 },
@@ -654,6 +684,7 @@ kind = "gui_app"
             &endpoint,
             &IpcRequest::LaunchElevated {
                 task: String::from("example-daemon"),
+                auth_token: Some(String::from("test-secret-token")),
             },
         )
         .expect("send launch elevated");
@@ -738,6 +769,7 @@ privilege = "elevated"
                 &handler_handle,
                 &handler_broker,
                 &caller,
+                Some("test-secret-token"),
                 req,
                 &handler_stop,
             )
@@ -752,6 +784,7 @@ privilege = "elevated"
             &endpoint,
             &IpcRequest::LaunchElevated {
                 task: String::from("example-admin"),
+                auth_token: Some(String::from("test-secret-token")),
             },
         )
         .expect("send elevated launch");
@@ -770,6 +803,7 @@ privilege = "elevated"
             &endpoint,
             &IpcRequest::LaunchElevated {
                 task: String::from("example-daemon"),
+                auth_token: Some(String::from("test-secret-token")),
             },
         )
         .expect("send user privilege launch");
@@ -782,6 +816,7 @@ privilege = "elevated"
             &endpoint,
             &IpcRequest::LaunchElevated {
                 task: String::from("unregistered-admin"),
+                auth_token: Some(String::from("test-secret-token")),
             },
         )
         .expect("send unknown task launch");
@@ -805,6 +840,7 @@ privilege = "elevated"
             &endpoint,
             &IpcRequest::LaunchElevated {
                 task: String::from("example-admin"),
+                auth_token: Some(String::from("test-secret-token")),
             },
         )
         .expect("send user-dir task under strict acl");
@@ -817,6 +853,7 @@ privilege = "elevated"
             &endpoint,
             &IpcRequest::LaunchElevated {
                 task: String::from("example-sys-admin"),
+                auth_token: Some(String::from("test-secret-token")),
             },
         )
         .expect("send system-dir task under strict acl");
@@ -921,5 +958,71 @@ kind = "daemon"
             !sock_path.exists(),
             "unix socket file should be removed after graceful shutdown"
         );
+    }
+
+    #[test]
+    fn service_ipc_rejects_missing_or_wrong_auth_token() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[[tasks]]
+name = "example-admin"
+command = "echo"
+kind = "oneshot_script"
+scope = "system"
+privilege = "elevated"
+"#,
+        )
+        .expect("write config");
+
+        let ctx = LoadContext::from_host(cfg_dir, state_dir.clone());
+        let handle = AgentRuntime::new_system(ctx, None, state_dir.clone())
+            .expect("init system runtime")
+            .into_handle();
+        let principal = String::from("test-principal");
+        let broker = ElevationBroker::new(
+            principal.clone(),
+            crate::broker::SystemElevatedLauncher::default(),
+        );
+        let caller = CallerIdentity {
+            principal_id: principal,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let resp_missing = dispatch_service_request(
+            &handle,
+            &broker,
+            &caller,
+            Some("expected-secret"),
+            IpcRequest::LaunchElevated {
+                task: String::from("example-admin"),
+                auth_token: None,
+            },
+            &stop,
+        );
+        assert!(matches!(
+            resp_missing,
+            IpcResponse::Error { ref code, .. } if code == "elevation_denied"
+        ));
+
+        let resp_wrong = dispatch_service_request(
+            &handle,
+            &broker,
+            &caller,
+            Some("expected-secret"),
+            IpcRequest::LaunchElevated {
+                task: String::from("example-admin"),
+                auth_token: Some(String::from("wrong-secret")),
+            },
+            &stop,
+        );
+        assert!(matches!(
+            resp_wrong,
+            IpcResponse::Error { ref code, .. } if code == "elevation_denied"
+        ));
     }
 }

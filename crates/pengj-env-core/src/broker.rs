@@ -3,7 +3,10 @@
 //! `ElevationBroker` 仅接受经本机 ACL 鉴权的具名提权任务请求，
 //! 严禁透传任意未声明命令或参数覆盖。
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::LoadedConfig;
 use crate::supervisor::{ProcessSpawner, SystemProcessSpawner};
@@ -46,8 +49,51 @@ impl SystemElevatedLauncher {
 
 impl ElevatedLauncher for SystemElevatedLauncher {
     fn launch_elevated(&self, task: &ManagedTask) -> Result<u32, CoreError> {
-        let child = self.spawner.spawn(task)?;
-        Ok(child.pid())
+        let mut child = self.spawner.spawn(task)?;
+        let pid = child.pid();
+        // 在独立收割线程中回收退出状态，防止 Linux 下残留僵尸进程（<defunct>）
+        let _ = thread::Builder::new()
+            .name(format!("pengj-env-reap-{pid}"))
+            .spawn(move || {
+                while let Ok(None) = child.try_wait() {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            });
+        Ok(pid)
+    }
+}
+
+/// 生成或读取本机提权 IPC 共享鉴权令牌（落盘于 `<state_dir>/service.token`，Unix 权限 0600）。
+pub fn load_or_create_ipc_token(state_dir: &Path) -> Result<String, CoreError> {
+    if let Some(existing) = read_ipc_token(state_dir) {
+        return Ok(existing);
+    }
+    fs::create_dir_all(state_dir)?;
+    let token_path = state_dir.join("service.token");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let addr_entropy = (&token_path as *const PathBuf) as usize;
+    let token = format!("{nanos:032x}{pid:08x}{addr_entropy:016x}");
+    fs::write(&token_path, &token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(token)
+}
+
+/// 读取 `<state_dir>/service.token` 中的本机鉴权令牌（不存在或为空时返回 None）。
+pub fn read_ipc_token(state_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(state_dir.join("service.token")).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
