@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::config::{LoadContext, LoadedConfig, load_from_dir};
+use crate::config::{LoadContext, LoadedConfig, load_from_dirs};
 use crate::supervisor::{
     HostProcessProbe, Supervisor, SystemClock, SystemProcessSpawner, TaskSnapshot,
     TcpReadinessChecker,
@@ -34,25 +34,19 @@ pub struct ConfigDirDigest {
 impl ConfigDirDigest {
     /// 扫描 `config.toml`、`config.d/*.toml` 与 `local.toml`，生成排序后的确定性摘要。
     pub fn scan(config_dir: &Path) -> Result<Self, CoreError> {
+        Self::scan_with_system_dir(config_dir, None)
+    }
+
+    /// 扫描用户配置目录与可选系统仅管理员可写目录，生成排序后的确定性摘要。
+    pub fn scan_with_system_dir(
+        config_dir: &Path,
+        system_only_dir: Option<&Path>,
+    ) -> Result<Self, CoreError> {
         let mut entries = Vec::new();
-
-        collect_file_stamp(config_dir, "config.toml", &mut entries)?;
-        collect_file_stamp(config_dir, "local.toml", &mut entries)?;
-
-        let fragments_dir = config_dir.join("config.d");
-        if fragments_dir.is_dir() {
-            for entry in fs::read_dir(&fragments_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
-                    let rel = format!("config.d/{}", entry.file_name().to_string_lossy());
-                    if let Some(stamp) = build_file_stamp(&path, rel)? {
-                        entries.push(stamp);
-                    }
-                }
-            }
+        collect_dir_stamps(config_dir, "", true, &mut entries)?;
+        if let Some(sys_dir) = system_only_dir {
+            collect_dir_stamps(sys_dir, "system/", false, &mut entries)?;
         }
-
         entries.sort();
         Ok(Self { entries })
     }
@@ -68,14 +62,47 @@ impl ConfigDirDigest {
     }
 }
 
+fn collect_dir_stamps(
+    config_dir: &Path,
+    prefix: &str,
+    include_local: bool,
+    out: &mut Vec<FileStamp>,
+) -> Result<(), CoreError> {
+    collect_file_stamp(config_dir, "config.toml", prefix, out)?;
+    if include_local {
+        collect_file_stamp(config_dir, "local.toml", prefix, out)?;
+    }
+
+    let fragments_dir = config_dir.join("config.d");
+    if fragments_dir.is_dir() {
+        for entry in fs::read_dir(&fragments_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+                let rel = format!("{prefix}config.d/{}", entry.file_name().to_string_lossy());
+                if let Some(stamp) = build_file_stamp(&path, rel)? {
+                    out.push(stamp);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_file_stamp(
     config_dir: &Path,
     relative_name: &str,
+    prefix: &str,
     out: &mut Vec<FileStamp>,
 ) -> Result<(), CoreError> {
     let path = config_dir.join(relative_name);
+    let label = if prefix.is_empty() {
+        relative_name.to_string()
+    } else {
+        format!("{prefix}{relative_name}")
+    };
     if path.is_file()
-        && let Some(stamp) = build_file_stamp(&path, relative_name.to_string())?
+        && let Some(stamp) = build_file_stamp(&path, label)?
     {
         out.push(stamp);
     }
@@ -105,9 +132,10 @@ fn build_file_stamp(path: &Path, relative_path: String) -> Result<Option<FileSta
 pub type HostSupervisor =
     Supervisor<SystemClock, SystemProcessSpawner, HostProcessProbe, TcpReadinessChecker>;
 
-/// 常驻用户态 Agent 运行时，负责配置热重载与子进程持续守护。
+/// 常驻运行时，负责配置热重载与子进程持续守护（支持 `User` 与 `System` 作用域）。
 pub struct AgentRuntime {
     ctx: LoadContext,
+    system_only_dir: Option<PathBuf>,
     state_dir: PathBuf,
     supervisor: HostSupervisor,
     active_config: LoadedConfig,
@@ -117,7 +145,16 @@ pub struct AgentRuntime {
 impl AgentRuntime {
     /// 初始化 `User` 作用域的常驻运行时并完成首次配置加载与差异收敛。
     pub fn new(ctx: LoadContext, state_dir: PathBuf) -> Result<Self, CoreError> {
-        Self::with_scope(ctx, state_dir, RuntimeScope::User)
+        Self::with_scope_and_system_dir(ctx, None, state_dir, RuntimeScope::User)
+    }
+
+    /// 初始化 `System` 作用域的常驻运行时，同时加载用户目录与可选系统仅管理员可写目录。
+    pub fn new_system(
+        ctx: LoadContext,
+        system_only_dir: Option<PathBuf>,
+        state_dir: PathBuf,
+    ) -> Result<Self, CoreError> {
+        Self::with_scope_and_system_dir(ctx, system_only_dir, state_dir, RuntimeScope::System)
     }
 
     /// 初始化指定作用域的常驻运行时并完成首次配置加载与差异收敛。
@@ -126,8 +163,18 @@ impl AgentRuntime {
         state_dir: PathBuf,
         scope: RuntimeScope,
     ) -> Result<Self, CoreError> {
-        let active_config = load_from_dir(&ctx)?;
-        let last_digest = ConfigDirDigest::scan(&ctx.config_dir)?;
+        Self::with_scope_and_system_dir(ctx, None, state_dir, scope)
+    }
+
+    fn with_scope_and_system_dir(
+        ctx: LoadContext,
+        system_only_dir: Option<PathBuf>,
+        state_dir: PathBuf,
+        scope: RuntimeScope,
+    ) -> Result<Self, CoreError> {
+        let active_config = load_from_dirs(&ctx, system_only_dir.as_deref())?;
+        let last_digest =
+            ConfigDirDigest::scan_with_system_dir(&ctx.config_dir, system_only_dir.as_deref())?;
         let log_dir = state_dir.join("logs");
 
         let mut supervisor = Supervisor::new(
@@ -141,6 +188,7 @@ impl AgentRuntime {
 
         Ok(Self {
             ctx,
+            system_only_dir,
             state_dir,
             supervisor,
             active_config,
@@ -148,17 +196,20 @@ impl AgentRuntime {
         })
     }
 
-    /// 检查配置目录摘要是否变化；若有变化则重新加载并执行 `DiffReconcile`。
+    /// 检查配置目录（含可选 `system_only_dir`）摘要是否变化；若有变化则重新加载并执行 `DiffReconcile`。
     ///
     /// 返回 `Ok(true)` 表示已完成热重载，返回 `Ok(false)` 表示配置未变化。
     /// 若新配置解析或校验失败，将保留旧配置与运行中的任务并返回错误。
     pub fn reconcile_from_disk(&mut self) -> Result<bool, CoreError> {
-        let current_digest = ConfigDirDigest::scan(&self.ctx.config_dir)?;
+        let current_digest = ConfigDirDigest::scan_with_system_dir(
+            &self.ctx.config_dir,
+            self.system_only_dir.as_deref(),
+        )?;
         if current_digest == self.last_digest {
             return Ok(false);
         }
 
-        let new_config = load_from_dir(&self.ctx)?;
+        let new_config = load_from_dirs(&self.ctx, self.system_only_dir.as_deref())?;
         self.supervisor.reconcile(&new_config)?;
         self.active_config = new_config;
         self.last_digest = current_digest;
@@ -402,6 +453,80 @@ kind = "daemon"
         assert!(runtime.reconcile_from_disk().is_err());
         assert_eq!(runtime.active_config().tasks.len(), 2);
         assert_eq!(runtime.snapshots().len(), 2);
+    }
+
+    #[test]
+    fn system_runtime_loads_and_hot_reloads_system_only_dir() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("config");
+        let sys_dir = tmp.path().join("system");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::create_dir_all(&sys_dir).expect("create system dir");
+
+        fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[[tasks]]
+name = "example-daemon"
+command = "example-daemon"
+kind = "daemon"
+scope = "system"
+"#,
+        )
+        .expect("write user config");
+
+        let sys_cfg = sys_dir.join("config.toml");
+        fs::write(
+            &sys_cfg,
+            r#"
+[[tasks]]
+name = "example-admin"
+command = "example-admin"
+kind = "oneshot_script"
+scope = "system"
+privilege = "elevated"
+"#,
+        )
+        .expect("write system config");
+
+        let ctx = test_load_context(cfg_dir, state_dir.clone());
+        let mut runtime =
+            AgentRuntime::new_system(ctx, Some(sys_dir), state_dir).expect("create system runtime");
+
+        let admin = runtime
+            .active_config()
+            .find_task("example-admin")
+            .expect("system task loaded");
+        assert!(admin.from_system_only_dir);
+        let daemon = runtime
+            .active_config()
+            .find_task("example-daemon")
+            .expect("user dir task loaded");
+        assert!(!daemon.from_system_only_dir);
+
+        // 修改 system_only_dir 配置后热重载必须同步感知
+        fs::write(
+            &sys_cfg,
+            r#"
+[[tasks]]
+name = "example-admin"
+command = "example-admin"
+args = ["--check"]
+kind = "oneshot_script"
+scope = "system"
+privilege = "elevated"
+"#,
+        )
+        .expect("update system config");
+
+        assert!(runtime.reconcile_from_disk().expect("reload system dir"));
+        let updated = runtime
+            .active_config()
+            .find_task("example-admin")
+            .expect("updated system task");
+        assert_eq!(updated.args, vec![String::from("--check")]);
+        assert!(updated.from_system_only_dir);
     }
 
     #[test]

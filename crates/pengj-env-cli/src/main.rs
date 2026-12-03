@@ -12,17 +12,20 @@ use pengj_env_core::bootstrap::{
     BootstrapExecutionReport, BootstrapOptions, SystemCommandExecutor, execute_install,
     execute_uninstall,
 };
+use pengj_env_core::broker::{
+    CallerIdentity, ElevationBroker, SystemElevatedLauncher, current_principal_id,
+};
 use pengj_env_core::config::{LoadContext, load_from_dir};
 use pengj_env_core::ipc::{
-    IpcRequest, IpcResponse, default_ipc_endpoint, dispatch_agent_request, send_ipc_request,
-    spawn_ipc_server,
+    IpcRequest, IpcResponse, default_ipc_endpoint, dispatch_agent_request,
+    dispatch_service_request, send_ipc_request, spawn_ipc_server,
 };
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_core::runtime::AgentRuntime;
 use pengj_env_ui::{UiShellConfig, bootstrap_status};
 
-/// 常驻 Agent 主循环的单步调度间隔。
+/// 常驻 Agent/Service 主循环的单步调度间隔。
 const AGENT_STEP_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 支持的一级子命令及其参数。
@@ -62,6 +65,10 @@ enum Command {
     Shutdown {
         ipc: Option<String>,
     },
+    LaunchElevated {
+        task: String,
+        ipc: Option<String>,
+    },
     Install {
         dry_run: bool,
         system: bool,
@@ -74,7 +81,12 @@ enum Command {
         root: Option<PathBuf>,
         json: bool,
     },
-    Service,
+    Service {
+        config_dir: Option<PathBuf>,
+        system_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+        ipc: Option<String>,
+    },
     Agent {
         config_dir: Option<PathBuf>,
         state_dir: Option<PathBuf>,
@@ -127,6 +139,10 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
             let ipc = parse_optional_ipc_flag(rest)?;
             Ok(Command::Shutdown { ipc })
         }
+        "launch-elevated" => {
+            let (task, ipc) = parse_task_ipc_flags("launch-elevated", rest)?;
+            Ok(Command::LaunchElevated { task, ipc })
+        }
         "install" => {
             let (dry_run, system, root, json) = parse_bootstrap_flags(rest)?;
             Ok(Command::Install {
@@ -145,7 +161,7 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
                 json,
             })
         }
-        "service" => Ok(Command::Service),
+        "service" => parse_service_flags(rest),
         "agent" => {
             let (config_dir, state_dir, ipc) = parse_agent_flags(rest)?;
             Ok(Command::Agent {
@@ -307,6 +323,53 @@ fn parse_optional_ipc_flag(args: &[&str]) -> Result<Option<String>, String> {
     Ok(ipc)
 }
 
+fn parse_service_flags(args: &[&str]) -> Result<Command, String> {
+    let mut config_dir = None;
+    let mut system_dir = None;
+    let mut state_dir = None;
+    let mut ipc = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--config" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--config requires a directory path"))?;
+                config_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--system-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--system-dir requires a directory path"))?;
+                system_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--state-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--state-dir requires a directory path"))?;
+                state_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--ipc" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                ipc = Some((*val).to_string());
+                i += 2;
+            }
+            other => return Err(format!("unknown flag for service: {other}")),
+        }
+    }
+    Ok(Command::Service {
+        config_dir,
+        system_dir,
+        state_dir,
+        ipc,
+    })
+}
+
 type AgentFlags = (Option<PathBuf>, Option<PathBuf>, Option<String>);
 
 fn parse_agent_flags(args: &[&str]) -> Result<AgentFlags, String> {
@@ -394,11 +457,14 @@ fn usage() -> &'static str {
        stop <task> [--ipc <endpoint>]                Stop a managed task in the running agent\n\
        reload [--ipc <endpoint>]                     Trigger hot reload in the running agent\n\
        shutdown [--ipc <endpoint>]                   Gracefully stop the running agent\n\
+       launch-elevated <task> [--ipc <endpoint>]\n\
+                                                     Delegate an allowlisted elevated task to service\n\
        install [--dry-run] [--system] [--root <dir>] [--json]\n\
                                                      Install or preview OS service/agent bootstrap\n\
        uninstall [--dry-run] [--system] [--root <dir>] [--json]\n\
                                                      Remove or preview OS service/agent bootstrap\n\
-       service                                       Run system-scoped background service shell\n\
+       service [--config <dir>] [--system-dir <dir>] [--state-dir <dir>] [--ipc <endpoint>]\n\
+                                                     Run system-scoped background service with broker\n\
        agent [--config <dir>] [--state-dir <dir>] [--ipc <endpoint>]\n\
                                                      Run user-scoped session agent loop with IPC\n\
        ui                                            Launch desktop UI shell (unbound-ui)\n\
@@ -407,11 +473,15 @@ fn usage() -> &'static str {
        help                                          Print this help message"
 }
 
-/// 向运行中的 Agent 发送控制命令并格式化响应。
-fn send_control_command(ipc: Option<String>, req: IpcRequest) -> Result<String, String> {
-    let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
+/// 向运行中的 Agent 或 Service 发送控制命令并格式化响应。
+fn send_control_command(
+    default_scope: &str,
+    ipc: Option<String>,
+    req: IpcRequest,
+) -> Result<String, String> {
+    let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint(default_scope));
     let resp = send_ipc_request(&endpoint, &req)
-        .map_err(|e| format!("failed to contact agent at {endpoint}: {e}"))?;
+        .map_err(|e| format!("failed to contact {default_scope} at {endpoint}: {e}"))?;
     match resp {
         IpcResponse::Ack { message } => Ok(message),
         IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
@@ -612,10 +682,17 @@ fn execute(command: Command) -> Result<String, String> {
                 Ok(content.join("\n"))
             }
         }
-        Command::Restart { task, ipc } => send_control_command(ipc, IpcRequest::Restart { task }),
-        Command::Stop { task, ipc } => send_control_command(ipc, IpcRequest::Stop { task }),
-        Command::Reload { ipc } => send_control_command(ipc, IpcRequest::Reload),
-        Command::Shutdown { ipc } => send_control_command(ipc, IpcRequest::Shutdown),
+        Command::Restart { task, ipc } => {
+            send_control_command("agent", ipc, IpcRequest::Restart { task })
+        }
+        Command::Stop { task, ipc } => {
+            send_control_command("agent", ipc, IpcRequest::Stop { task })
+        }
+        Command::Reload { ipc } => send_control_command("agent", ipc, IpcRequest::Reload),
+        Command::Shutdown { ipc } => send_control_command("agent", ipc, IpcRequest::Shutdown),
+        Command::LaunchElevated { task, ipc } => {
+            send_control_command("service", ipc, IpcRequest::LaunchElevated { task })
+        }
         Command::Install {
             dry_run,
             system,
@@ -652,11 +729,56 @@ fn execute(command: Command) -> Result<String, String> {
                 execute_uninstall(caps.platform, &opts, &executor).map_err(|e| e.to_string())?;
             format_bootstrap_report("uninstall", &report, json)
         }
-        Command::Service => Ok(format!(
-            "service runtime ready on {} (ipc={})",
-            backend.name(),
-            default_ipc_endpoint("service")
-        )),
+        Command::Service {
+            config_dir,
+            system_dir,
+            state_dir,
+            ipc,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let st_dir = state_dir.unwrap_or(paths.state_dir);
+            let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("service"));
+            let log_dir = st_dir.join("logs");
+
+            let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
+            let handle = AgentRuntime::new_system(ctx, system_dir, st_dir)
+                .map_err(|e| e.to_string())?
+                .into_handle();
+            let principal = current_principal_id();
+            let broker = Arc::new(ElevationBroker::new(
+                principal.clone(),
+                SystemElevatedLauncher::with_log_dir(log_dir),
+            ));
+            let caller = CallerIdentity {
+                principal_id: principal,
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let ipc_handle = handle.clone();
+            let ipc_broker = Arc::clone(&broker);
+            let ipc_stop = Arc::clone(&stop);
+            let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
+                Arc::new(move |req| {
+                    dispatch_service_request(&ipc_handle, &ipc_broker, &caller, req, &ipc_stop)
+                });
+
+            let server = spawn_ipc_server(&endpoint, handler, Arc::clone(&stop))
+                .map_err(|e| e.to_string())?;
+            let bound = server.bound_endpoint().to_string();
+
+            while !stop.load(Ordering::SeqCst) {
+                if let Err(err) = handle.step() {
+                    eprintln!("warning: service step failed: {err}");
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(AGENT_STEP_INTERVAL);
+            }
+
+            server.join();
+            Ok(format!("service stopped gracefully (ipc={bound})"))
+        }
         Command::Agent {
             config_dir,
             state_dir,
@@ -732,6 +854,17 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    fn short_echo_command_toml() -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            "command = \"cmd\"\nargs = [\"/C\", \"echo ok\"]"
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "command = \"sh\"\nargs = [\"-c\", \"echo ok\"]"
+        }
+    }
+
     #[test]
     fn parses_all_cli_subcommands_and_flags() {
         assert_eq!(parse_command(&[]), Ok(Command::Help));
@@ -801,6 +934,25 @@ mod tests {
         );
         assert_eq!(
             parse_command(&[
+                "launch-elevated",
+                "example-admin",
+                "--ipc",
+                "tcp://127.0.0.1:9002"
+            ]),
+            Ok(Command::LaunchElevated {
+                task: String::from("example-admin"),
+                ipc: Some(String::from("tcp://127.0.0.1:9002")),
+            })
+        );
+        assert_eq!(
+            parse_command(&["launch-elevated", "example-admin"]),
+            Ok(Command::LaunchElevated {
+                task: String::from("example-admin"),
+                ipc: None,
+            })
+        );
+        assert_eq!(
+            parse_command(&[
                 "install",
                 "--dry-run",
                 "--system",
@@ -825,6 +977,34 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_command(&["service"]),
+            Ok(Command::Service {
+                config_dir: None,
+                system_dir: None,
+                state_dir: None,
+                ipc: None,
+            })
+        );
+        assert_eq!(
+            parse_command(&[
+                "service",
+                "--config",
+                "/tmp/cfg",
+                "--system-dir",
+                "/tmp/sys",
+                "--state-dir",
+                "/tmp/state",
+                "--ipc",
+                "tcp://127.0.0.1:0"
+            ]),
+            Ok(Command::Service {
+                config_dir: Some(PathBuf::from("/tmp/cfg")),
+                system_dir: Some(PathBuf::from("/tmp/sys")),
+                state_dir: Some(PathBuf::from("/tmp/state")),
+                ipc: Some(String::from("tcp://127.0.0.1:0")),
+            })
+        );
+        assert_eq!(
             parse_command(&[
                 "agent",
                 "--config",
@@ -843,6 +1023,7 @@ mod tests {
         assert!(parse_command(&["unknown"]).is_err());
         assert!(parse_command(&["restart"]).is_err());
         assert!(parse_command(&["stop"]).is_err());
+        assert!(parse_command(&["launch-elevated"]).is_err());
     }
 
     #[test]
@@ -1047,5 +1228,100 @@ kind = "daemon"
         .expect("offline fallback status succeeds");
         assert!(offline_status.contains("tasks=1"));
         assert!(!offline_status.contains("mode=live"));
+    }
+
+    /// CLI `launch-elevated` 与真实 `service` 作用域 + `ElevationBroker` 的端到端委托验证。
+    #[test]
+    fn cli_delegates_elevated_launch_to_live_service_over_ipc() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("config");
+        let sys_dir = tmp.path().join("system");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::create_dir_all(&sys_dir).expect("create system dir");
+
+        let short_cmd = short_echo_command_toml();
+        fs::write(
+            cfg_dir.join("config.toml"),
+            format!(
+                r#"
+[runtime]
+strict_elevated_acl = true
+
+[[tasks]]
+name = "example-daemon"
+{short_cmd}
+kind = "oneshot_script"
+scope = "system"
+privilege = "elevated"
+"#
+            ),
+        )
+        .expect("write user config");
+
+        fs::write(
+            sys_dir.join("config.toml"),
+            format!(
+                r#"
+[[tasks]]
+name = "example-admin"
+{short_cmd}
+kind = "oneshot_script"
+scope = "system"
+privilege = "elevated"
+"#
+            ),
+        )
+        .expect("write system config");
+
+        let ctx = LoadContext::from_host(cfg_dir, state_dir.clone());
+        let handle = AgentRuntime::new_system(ctx, Some(sys_dir), state_dir.clone())
+            .expect("create system runtime")
+            .into_handle();
+        let principal = current_principal_id();
+        let broker = Arc::new(ElevationBroker::new(
+            principal.clone(),
+            SystemElevatedLauncher::with_log_dir(state_dir.join("logs")),
+        ));
+        let caller = CallerIdentity {
+            principal_id: principal,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let ipc_handle = handle.clone();
+        let ipc_broker = Arc::clone(&broker);
+        let ipc_stop = Arc::clone(&stop);
+        let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> = Arc::new(move |req| {
+            dispatch_service_request(&ipc_handle, &ipc_broker, &caller, req, &ipc_stop)
+        });
+
+        let server = spawn_ipc_server("tcp://127.0.0.1:0", handler, Arc::clone(&stop))
+            .expect("spawn service ipc server");
+        let endpoint = server.bound_endpoint().to_string();
+
+        // 1. system-only 目录声明的提权任务放行并返回 pid
+        let launch_ok = execute(Command::LaunchElevated {
+            task: String::from("example-admin"),
+            ipc: Some(endpoint.clone()),
+        })
+        .expect("elevated launch should succeed");
+        assert!(launch_ok.contains("launched elevated task `example-admin` pid="));
+
+        // 2. 开启 strict_elevated_acl 时用户目录中的任务必须被拒绝
+        let launch_denied = execute(Command::LaunchElevated {
+            task: String::from("example-daemon"),
+            ipc: Some(endpoint.clone()),
+        })
+        .expect_err("user-dir elevated task must be denied under strict acl");
+        assert!(launch_denied.contains("elevation_denied"));
+
+        // 3. 优雅关闭服务
+        let shutdown_out = execute(Command::Shutdown {
+            ipc: Some(endpoint),
+        })
+        .expect("service shutdown succeeds");
+        assert!(shutdown_out.contains("shutting down"));
+        assert!(stop.load(Ordering::SeqCst));
+        server.join();
     }
 }
