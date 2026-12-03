@@ -1,5 +1,6 @@
 name: Rust 工作区 CI
 
+# 薄调用壳：将声明式测试分区、双层缓存与定向调试重跑委托给上游可复用工作流统一维护。
 on:
   pull_request:
     paths-ignore: &docs_only
@@ -13,198 +14,32 @@ on:
     branches: [main, master]
     paths-ignore: *docs_only
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: "定向重跑的作业或测试分区名（逗号分隔，留空按默认变更计划运行）"
+        required: false
+        type: string
+        default: ""
+      test_filter:
+        description: "透传给 cargo nextest run -E 的测试过滤表达式（非空时跳过 clippy 与 doctest）"
+        required: false
+        type: string
+        default: ""
 
+# 定向调试重跑使用独立并发组，避免打断正在进行的常规 PR 全量 CI。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ (inputs.jobs != '' || inputs.test_filter != '') && format('{0}-adhoc-{1}', github.workflow, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ inputs.jobs == '' && inputs.test_filter == '' }}
 
 permissions:
   contents: read
 
-env:
-  CI_RUST_TOOLCHAIN: stable
-  CARGO_INCREMENTAL: 0
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-  SCCACHE_GHA_ENABLED: "true"
-
 jobs:
-  plan:
-    name: plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      has_partitions: ${{ steps.plan.outputs.has_partitions }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          submodules: true
-      - name: 安装 pengj-templates-cli
-        run: |
-          curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
-          echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
-      - name: 计算受影响的测试分区矩阵
-        id: plan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            MATRIX=$(pengj-templates-cli test-part plan --dir . --base "$PR_BASE_SHA" --head HEAD --format gha-matrix)
-            SUMMARY=$(pengj-templates-cli test-part plan --dir . --base "$PR_BASE_SHA" --head HEAD --format names | tr '\n' ' ')
-          else
-            # push: main / merge_group / workflow_dispatch 强制全量回归并刷新主干缓存
-            MATRIX=$(pengj-templates-cli test-part plan --dir . --force-all --format gha-matrix)
-            SUMMARY=$(pengj-templates-cli test-part plan --dir . --force-all --format names | tr '\n' ' ')
-          fi
-          echo "Selected partitions: ${SUMMARY:-<none>}"
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          if [ "$MATRIX" = '{"include":[]}' ]; then
-            echo "has_partitions=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_partitions=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  linux-clippy:
-    name: linux-clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - name: 安装 lld 链接器（供 build.rs 与 proc-macro 链接）
-        run: |
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
-          sudo apt-get install -y -o Acquire::Retries=3 lld
-      - name: 安装并锁定 Rust 工具链
-        run: |
-          rustup toolchain install "$CI_RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
-          rustup override set "$CI_RUST_TOOLCHAIN"
-          rustc -vV
-      - name: 启用 sccache 编译缓存
-        uses: mozilla-actions/sccache-action@v0.0.11
-      - name: 复用第三方依赖 Cargo 缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: pengj-env-linux-clippy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: 全量 Clippy 门禁
-        env:
-          RUSTC_WRAPPER: sccache
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: 输出 sccache 命中统计
-        if: always()
-        run: sccache --show-stats
-
-  linux-test-partition:
-    name: linux-test (${{ matrix.name }})
-    needs: plan
-    if: needs.plan.outputs.has_partitions == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
-    env:
-      # CI 测试构建关闭调试符号，显著压低链接 I/O 与缓存体积（本机仍保留 line-tables-only）
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - name: 安装 pengj-templates-cli
-        run: |
-          curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
-          echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
-      - name: 安装 lld 与本分区声明的系统依赖
-        env:
-          EXTRA_APT: ${{ matrix.apt_packages }}
-        run: |
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
-          # shellcheck disable=SC2086
-          sudo apt-get install -y -o Acquire::Retries=3 lld $EXTRA_APT
-      - name: 安装并锁定 Rust 工具链
-        run: |
-          rustup toolchain install "$CI_RUST_TOOLCHAIN" --profile minimal --component rustfmt
-          rustup override set "$CI_RUST_TOOLCHAIN"
-          rustc -vV
-      - name: 安装 cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-      - name: 启用 sccache 编译缓存
-        uses: mozilla-actions/sccache-action@v0.0.11
-      - name: 复用第三方依赖 Cargo 缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: pengj-env-linux-test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: 执行分区测试与文档测试
-        env:
-          RUSTC_WRAPPER: sccache
-        run: pengj-templates-cli test-part run --dir . --partition "${{ matrix.name }}" --profile ci --with-doc
-      - name: 输出 sccache 命中统计
-        if: always()
-        run: sccache --show-stats
-
-  linux-test:
-    # 固定名称的聚合门禁：屏蔽动态分区矩阵带来的 job 名波动，确保分支保护稳定引用
-    name: linux-test
-    needs: [plan, linux-test-partition]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: 校验所有已调度测试分区结果
-        env:
-          PLAN_RESULT: ${{ needs.plan.result }}
-          PARTITIONS_RESULT: ${{ needs.linux-test-partition.result }}
-          HAS_PARTITIONS: ${{ needs.plan.outputs.has_partitions }}
-        run: |
-          echo "plan=$PLAN_RESULT partitions=$PARTITIONS_RESULT has_partitions=$HAS_PARTITIONS"
-          if [ "$PLAN_RESULT" != "success" ]; then
-            echo "::error::Test partition planning job failed ($PLAN_RESULT)."
-            exit 1
-          fi
-          if [ "$HAS_PARTITIONS" = "true" ] && [ "$PARTITIONS_RESULT" != "success" ]; then
-            echo "::error::One or more linux-test partitions failed ($PARTITIONS_RESULT)."
-            exit 1
-          fi
-
-  windows-check:
-    name: windows-check
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - name: 安装并锁定 Rust 工具链
-        shell: pwsh
-        run: |
-          rustup toolchain install "$env:CI_RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
-          rustup override set "$env:CI_RUST_TOOLCHAIN"
-          rustc -vV
-      - name: 启用 sccache 编译缓存
-        uses: mozilla-actions/sccache-action@v0.0.11
-      - name: 复用第三方依赖 Cargo 缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: pengj-env-windows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Windows 平台全量编译检查与测试
-        env:
-          RUSTC_WRAPPER: sccache
-          CARGO_PROFILE_TEST_DEBUG: "0"
-        run: |
-          cargo check --workspace --all-targets --all-features
-          cargo test --workspace --no-fail-fast
-      - name: 输出 sccache 命中统计
-        if: always()
-        run: sccache --show-stats
+  rust-ci:
+    uses: pengjiaxusz/pengj-templates/.github/workflows/rust-ci-reusable.yml@main
+    with:
+      project_slug: pengj-env
+      rust_toolchain: stable
+      submodules: true
+      jobs: ${{ inputs.jobs || '' }}
+      test_filter: ${{ inputs.test_filter || '' }}
