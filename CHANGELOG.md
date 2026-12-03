@@ -1,0 +1,12 @@
+# Changelog
+
+## [0.2.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.1.0...v0.2.0) (2026-12-03)
+
+
+### Features
+
+* **core:** 实现 v0.1 跨平台运行时核心与确定性测试闭环 ([#3](https://github.com/pengjiaxusz/pengj-env/issues/3)) ([71b54df](https://github.com/pengjiaxusz/pengj-env/commit/71b54dfedbe0349d9be8cfe9c058f5220ab2f6ea))
+* **runtime:** 实现 v0.1 端到端常驻运行时、IPC 控制面与原生引导 ([#9](https://github.com/pengjiaxusz/pengj-env/issues/9)) ([5f6d9f2](https://github.com/pengjiaxusz/pengj-env/commit/5f6d9f2fd79cce84e4281c77b5e6fc1c62aa4db1))
+* **ui:** 基于 unbound-ui 实现独立跨平台桌面客户端（ADR-0006） ([#15](https://github.com/pengjiaxusz/pengj-env/issues/15)) ([9145a09](https://github.com/pengjiaxusz/pengj-env/commit/9145a09aebd77dd12b2332663cd972c2e6f09107))
+* **ui:** 接入 unbound-platform 与 unbound-gpu 实现原生可交互窗口及发版收尾 ([#20](https://github.com/pengjiaxusz/pengj-env/issues/20)) ([d25e0b6](https://github.com/pengjiaxusz/pengj-env/commit/d25e0b64fbeefd83315c24bfdf976babb0627d0a))
+* 初始化跨平台项目骨架与自动发布工作流 ([2198035](https://github.com/pengjiaxusz/pengj-env/commit/2198035354e6e61237ada9fb16063f6df5742d3d))
