@@ -44,21 +44,25 @@ jobs:
             os: windows
             arch: x86_64
             rust_target: x86_64-pc-windows-msvc
+            gui_target: x86_64-pc-windows-msvc
           - id: windows-arm64
             runner: windows-11-arm
             os: windows
             arch: arm64
             rust_target: aarch64-pc-windows-msvc
+            gui_target: aarch64-pc-windows-msvc
           - id: linux-x64
             runner: ubuntu-latest
             os: linux
             arch: x86_64
             rust_target: x86_64-unknown-linux-musl
+            gui_target: x86_64-unknown-linux-gnu
           - id: linux-arm64
             runner: ubuntu-24.04-arm
             os: linux
             arch: arm64
             rust_target: aarch64-unknown-linux-musl
+            gui_target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -73,7 +77,12 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - name: 添加目标平台 Rust 工具链
-        run: rustup target add ${{ matrix.rust_target }}
+        run: |
+          rustup target add ${{ matrix.rust_target }}
+          if [ "${{ matrix.gui_target }}" != "${{ matrix.rust_target }}" ]; then
+            rustup target add ${{ matrix.gui_target }}
+          fi
+        shell: bash
       - name: 安装 Linux 链接与 musl 构建工具
         if: runner.os == 'Linux'
         run: |
@@ -83,18 +92,22 @@ jobs:
         with:
           shared-key: pengj-env-release-${{ matrix.id }}
           cache-on-failure: true
-      - name: 构建发布版二进制
+      - name: 构建无头核心二进制（pengj-env）
         run: cargo build --release -p pengj-env-cli --target ${{ matrix.rust_target }}
+      - name: 构建原生桌面客户端二进制（pengj-env-gui）
+        run: cargo build --release -p pengj-env-ui --bin pengj-env-gui --target ${{ matrix.gui_target }}
       - name: 打包产物（Windows）
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
           $VER = ("${{ needs.release-please.outputs.tag_name }}" -replace '^v', '').Trim()
           $R = "$env:GITHUB_WORKSPACE\target\${{ matrix.rust_target }}\release"
+          $GUI_R = "$env:GITHUB_WORKSPACE\target\${{ matrix.gui_target }}\release"
           $STAGE = "$env:GITHUB_WORKSPACE\stage-${{ matrix.id }}"
           Remove-Item $STAGE -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path "$STAGE\pengj-env" | Out-Null
           Copy-Item "$R\pengj-env.exe" "$STAGE\pengj-env\pengj-env.exe"
+          Copy-Item "$GUI_R\pengj-env-gui.exe" "$STAGE\pengj-env\pengj-env-gui.exe"
           Compress-Archive -Path "$STAGE\pengj-env" -DestinationPath "$env:GITHUB_WORKSPACE\pengj-env-${{ matrix.os }}-${{ matrix.arch }}.zip" -Force
           Compress-Archive -Path "$STAGE\pengj-env" -DestinationPath "$env:GITHUB_WORKSPACE\pengj-env_${VER}_${{ matrix.os }}-${{ matrix.arch }}_portable.zip" -Force
           Remove-Item $STAGE -Recurse -Force -ErrorAction SilentlyContinue
@@ -105,10 +118,12 @@ jobs:
           set -e
           VER=$(echo "${{ needs.release-please.outputs.tag_name }}" | sed 's/^v//')
           R="$GITHUB_WORKSPACE/target/${{ matrix.rust_target }}/release"
+          GUI_R="$GITHUB_WORKSPACE/target/${{ matrix.gui_target }}/release"
           STAGE="$GITHUB_WORKSPACE/stage-${{ matrix.id }}"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/pengj-env"
           cp "$R/pengj-env" "$STAGE/pengj-env/pengj-env"
+          cp "$GUI_R/pengj-env-gui" "$STAGE/pengj-env/pengj-env-gui"
           tar -czf "$GITHUB_WORKSPACE/pengj-env-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" -C "$STAGE" pengj-env
           tar -czf "$GITHUB_WORKSPACE/pengj-env_${VER}_${{ matrix.os }}-${{ matrix.arch }}_portable.tar.gz" -C "$STAGE" pengj-env
           rm -rf "$STAGE"
