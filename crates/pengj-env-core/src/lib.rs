@@ -3,11 +3,13 @@
 //! 本 crate 统一承载配置解析与合并、DAG 依赖排序、轮转日志、进程守护状态机、
 //! NDJSON 本机 IPC 协议、提权代理安全校验以及 Windows/Linux 系统引导计划。
 
+pub mod bootstrap;
 pub mod broker;
 pub mod config;
 pub mod ipc;
 pub mod log_rotator;
 pub mod platform;
+pub mod runtime;
 pub mod supervisor;
 
 use std::collections::BTreeMap;
