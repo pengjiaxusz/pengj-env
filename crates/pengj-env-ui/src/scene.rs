@@ -273,22 +273,30 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
     let mut x = body_rect.origin.x;
     let gap = 6.0;
 
-    let mut push_left = |label: &str, w: f32, active: bool, danger: bool, action: HitAction| {
-        if x + w <= right_edge {
+    let push_left = |buttons: &mut Vec<ToolbarButton>,
+                     x: &mut f32,
+                     label: &str,
+                     w: f32,
+                     active: bool,
+                     danger: bool,
+                     action: HitAction| {
+        if *x + w <= right_edge {
             buttons.push(ToolbarButton {
-                rect: Rect::new(x, y, w, TOOLBAR_HEIGHT),
+                rect: Rect::new(*x, y, w, TOOLBAR_HEIGHT),
                 label: label.to_owned(),
                 active,
                 danger,
                 action,
             });
-            x += w + gap;
+            *x += w + gap;
         }
     };
 
     match state.page {
         NavPage::Tasks => {
             push_left(
+                &mut buttons,
+                &mut x,
                 "All",
                 46.0,
                 state.scope_filter == ScopeFilter::All,
@@ -296,6 +304,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::SetScopeFilter(ScopeFilter::All),
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "User",
                 52.0,
                 state.scope_filter == ScopeFilter::User,
@@ -303,6 +313,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::SetScopeFilter(ScopeFilter::User),
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "System",
                 64.0,
                 state.scope_filter == ScopeFilter::System,
@@ -311,6 +323,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             );
             x += 8.0;
             push_left(
+                &mut buttons,
+                &mut x,
                 "Any",
                 46.0,
                 state.state_filter == StateFilter::All,
@@ -318,6 +332,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::SetStateFilter(StateFilter::All),
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "Run",
                 48.0,
                 state.state_filter == StateFilter::Running,
@@ -325,6 +341,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::SetStateFilter(StateFilter::Running),
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "Alert",
                 54.0,
                 state.state_filter == StateFilter::Attention,
@@ -385,10 +403,28 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             }
         }
         NavPage::Logs => {
-            push_left("Prev", 54.0, false, false, HitAction::CycleTask(-1));
-            push_left("Next", 54.0, false, false, HitAction::CycleTask(1));
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Prev",
+                54.0,
+                false,
+                false,
+                HitAction::CycleTask(-1),
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Next",
+                54.0,
+                false,
+                false,
+                HitAction::CycleTask(1),
+            );
             x += 8.0;
             push_left(
+                &mut buttons,
+                &mut x,
                 "50",
                 44.0,
                 state.log_limit == 50,
@@ -396,6 +432,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::SetLogLimit(50),
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "100",
                 50.0,
                 state.log_limit == 100,
@@ -403,6 +441,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::SetLogLimit(100),
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "500",
                 50.0,
                 state.log_limit == 500,
@@ -411,6 +451,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             );
             x += 8.0;
             push_left(
+                &mut buttons,
+                &mut x,
                 if state.logs_errors_only {
                     "Errors Only"
                 } else {
@@ -434,6 +476,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
         }
         NavPage::Config => {
             push_left(
+                &mut buttons,
+                &mut x,
                 "Validate Config",
                 128.0,
                 true,
@@ -443,6 +487,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
         }
         NavPage::Bootstrap => {
             push_left(
+                &mut buttons,
+                &mut x,
                 "User",
                 56.0,
                 !state.bootstrap_system_scope,
@@ -450,6 +496,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::SetBootstrapScope(false),
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "System",
                 68.0,
                 state.bootstrap_system_scope,
@@ -458,6 +506,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             );
             x += 8.0;
             push_left(
+                &mut buttons,
+                &mut x,
                 "Preview Install",
                 118.0,
                 false,
@@ -465,6 +515,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::PreviewBootstrap { install: true },
             );
             push_left(
+                &mut buttons,
+                &mut x,
                 "Preview Remove",
                 124.0,
                 false,
@@ -515,8 +567,18 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             }
         }
         NavPage::System => {
-            push_left("Check Update", 112.0, true, false, HitAction::CheckUpdate);
             push_left(
+                &mut buttons,
+                &mut x,
+                "Check Update",
+                112.0,
+                true,
+                false,
+                HitAction::CheckUpdate,
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
                 "Dry-Run Update",
                 124.0,
                 false,
@@ -525,6 +587,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             );
             let confirm = state.pending_confirm == Some(ConfirmAction::SelfUpdate);
             push_left(
+                &mut buttons,
+                &mut x,
                 if confirm {
                     "Confirm Update"
                 } else {

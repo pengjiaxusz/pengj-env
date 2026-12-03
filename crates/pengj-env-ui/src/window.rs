@@ -308,10 +308,8 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
             }
             HitAction::ToggleLogsErrorsOnly => {
-                reduce(
-                    &mut self.state,
-                    UiAction::SetLogsErrorsOnly(!self.state.logs_errors_only),
-                );
+                let next = !self.state.logs_errors_only;
+                reduce(&mut self.state, UiAction::SetLogsErrorsOnly(next));
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
