@@ -4,6 +4,7 @@
 //! 视图布局及无头几何验证清晰隔离于无头核心之外（ADR-0006）。
 
 pub mod client;
+pub mod layout;
 pub mod state;
 
 use pengj_env_core::{PlatformKind, current_platform};
