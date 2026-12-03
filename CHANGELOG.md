@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.5.1...v0.6.0) (2026-12-03)
+
+
+### Features
+
+* **ui:** 修复侧栏折叠动效并实现桌面客户端对全部 CLI 功能的完整覆盖 ([#39](https://github.com/pengjiaxusz/pengj-env/issues/39)) ([8676f54](https://github.com/pengjiaxusz/pengj-env/commit/8676f54ceca05ac5e2a69aea6f015574341da709))
+
 ## [0.5.1](https://github.com/pengjiaxusz/pengj-env/compare/v0.5.0...v0.5.1) (2026-12-03)
 
 
