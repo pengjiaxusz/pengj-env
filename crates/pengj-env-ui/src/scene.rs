@@ -679,7 +679,16 @@ mod tests {
                         &mut canvas,
                     );
                     assert_eq!(shell.selected_id(), Some(nav_page_to_id(page)));
-                    assert_eq!(!targets.is_empty(), !offline);
+                    if offline {
+                        assert!(!targets.iter().any(|t| matches!(
+                            t.action,
+                            HitAction::ReloadAll
+                                | HitAction::RestartTask { .. }
+                                | HitAction::StopTask { .. }
+                        )));
+                    } else {
+                        assert!(targets.iter().any(|t| t.action == HitAction::ReloadAll));
+                    }
                 }
             }
         }
