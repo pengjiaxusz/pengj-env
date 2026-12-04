@@ -12,6 +12,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 公开仓也可直接复用 `pengjiaxusz/pengj-templates/.github/workflows/gate-reusable.yml@main` 极简调用壳。
 # 本地提交钩子的服务端对应物。它不需要贡献者机器上的任何配置，所以即使作者从未安装 CLI，PR 一样会被校验。
 permissions:
   contents: read
@@ -150,4 +151,4 @@ jobs:
       # 本地 pre-commit 钩子会格式化暂存的 Rust 文件；没装 CLI 时这一步不会发生，所以由服务端补上。
       - name: 检查代码格式
         if: steps.changes.outputs.code_changed == 'true'
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check

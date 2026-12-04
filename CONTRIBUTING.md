@@ -4,7 +4,7 @@
 ## 1. 克隆仓库
 
 ```sh
-git clone --recursive <repo-url>
+git clone --recursive https://github.com/pengjiaxusz/pengj-env.git
 ```
 
 ## 2. 环境准备与自检
