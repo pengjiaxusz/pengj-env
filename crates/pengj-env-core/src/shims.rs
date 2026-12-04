@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::expand_vars;
-use crate::pe_inspect::{PeSubsystem, inspect_pe_file};
+use crate::pe_inspect::{PeMachine, PeSubsystem, inspect_pe_file};
 use crate::{CoreError, PlatformKind, current_platform};
 
 /// 判定为“程序文件夹”的特征文件扩展名。
@@ -538,6 +538,7 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            let host_is_arm = matches!(std::env::consts::ARCH, "aarch64" | "arm");
             if is_exe {
                 let pe = inspect_pe_file(&path);
                 match pe.subsystem {
@@ -547,6 +548,12 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 }
                 if pe.has_icon {
                     add(25, "pe:icon");
+                }
+                // 非本机架构 PE 降权：避免 x86_64 宿主误选 ARM64 变体（如 DiskInfoA64.exe）
+                if !host_is_arm && matches!(pe.machine, PeMachine::Arm64 | PeMachine::Arm32) {
+                    add(-45, "pe:foreign-arch");
+                } else if host_is_arm && matches!(pe.machine, PeMachine::X86_64 | PeMachine::X86) {
+                    add(-10, "pe:emulated-arch");
                 }
             }
 
@@ -563,8 +570,14 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 }
             }
 
-            // 3. 后缀偏好
-            if stem_lower.ends_with("64") {
+            // 3. 后缀偏好（排除非本机架构后缀如 A64/arm64 避免误加 suffix:64）
+            let is_arm_suffix = stem_lower.ends_with("a64")
+                || stem_lower.ends_with("arm64")
+                || stem_lower.ends_with("aarch64")
+                || stem_lower.ends_with("arm32");
+            if !host_is_arm && is_arm_suffix {
+                add(-30, "suffix:foreign-arch");
+            } else if stem_lower.ends_with("64") {
                 add(10, "suffix:64");
             }
             if stem_lower.ends_with("gui") {
@@ -1603,5 +1616,40 @@ mod tests {
                 .expect("wrapper")
                 .contains("#!/usr/bin/env sh")
         );
+    }
+
+    #[test]
+    fn penalizes_foreign_arch_arm64_variant_on_x86_64() {
+        let tmp = TempDir::new().expect("temp dir");
+        let app_dir = tmp.path().join("CrystalDiskInfo");
+        fs::create_dir_all(&app_dir).expect("mkdir");
+
+        let x64_exe = app_dir.join("DiskInfo64.exe");
+        let arm64_exe = app_dir.join("DiskInfoA64.exe");
+        let x64_pe = crate::pe_inspect::test_helpers::build_minimal_pe64(2, true);
+        let mut arm64_pe =
+            crate::pe_inspect::test_helpers::build_minimal_pe_with_machine(0xAA64, 2, true);
+        // 故意把 ARM64 变体体积做大，验证架构降权仍能稳定选中 x64 主程序
+        arm64_pe.resize(2 * 1024 * 1024, 0);
+        fs::write(&x64_exe, &x64_pe).expect("write x64");
+        fs::write(&arm64_exe, &arm64_pe).expect("write arm64");
+
+        let ranked = score_folder_candidates(&app_dir, PlatformKind::Windows);
+        assert_eq!(ranked.len(), 2);
+        if !matches!(std::env::consts::ARCH, "aarch64" | "arm") {
+            assert_eq!(ranked[0].path, x64_exe);
+            assert!(
+                ranked[1]
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("pe:foreign-arch"))
+            );
+            assert!(
+                ranked[1]
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("suffix:foreign-arch"))
+            );
+        }
     }
 }

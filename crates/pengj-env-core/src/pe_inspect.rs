@@ -18,6 +18,26 @@ const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
 const RT_ICON: u32 = 3;
 /// PE 资源类型 ID：`RT_GROUP_ICON`。
 const RT_GROUP_ICON: u32 = 14;
+/// COFF 架构常量：`IMAGE_FILE_MACHINE_I386` (x86)。
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+/// COFF 架构常量：`IMAGE_FILE_MACHINE_AMD64` (x86_64)。
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+/// COFF 架构常量：`IMAGE_FILE_MACHINE_ARM` / `ARMNT` (ARM32)。
+const IMAGE_FILE_MACHINE_ARM: u16 = 0x01C0;
+const IMAGE_FILE_MACHINE_ARMNT: u16 = 0x01C4;
+/// COFF 架构常量：`IMAGE_FILE_MACHINE_ARM64` (AArch64)。
+const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+
+/// 识别出的 PE 目标 CPU 架构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeMachine {
+    X86,
+    X86_64,
+    Arm32,
+    Arm64,
+    Other(u16),
+    Unknown,
+}
 
 /// 识别出的 PE 子系统类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +51,7 @@ pub enum PeSubsystem {
 /// 从可执行文件提取的轻量 PE 特征。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeMetadata {
+    pub machine: PeMachine,
     pub subsystem: PeSubsystem,
     pub has_icon: bool,
 }
@@ -38,6 +59,7 @@ pub struct PeMetadata {
 impl Default for PeMetadata {
     fn default() -> Self {
         Self {
+            machine: PeMachine::Unknown,
             subsystem: PeSubsystem::Unknown,
             has_icon: false,
         }
@@ -71,6 +93,15 @@ pub fn inspect_pe_bytes(data: &[u8]) -> PeMetadata {
 
     // 2. COFF File Header
     let coff_start = pe_offset + 4;
+    let raw_machine = read_u16_le(data, coff_start);
+    let machine = match raw_machine {
+        0 => PeMachine::Unknown,
+        IMAGE_FILE_MACHINE_I386 => PeMachine::X86,
+        IMAGE_FILE_MACHINE_AMD64 => PeMachine::X86_64,
+        IMAGE_FILE_MACHINE_ARM | IMAGE_FILE_MACHINE_ARMNT => PeMachine::Arm32,
+        IMAGE_FILE_MACHINE_ARM64 => PeMachine::Arm64,
+        other => PeMachine::Other(other),
+    };
     let num_sections = read_u16_le(data, coff_start + 2) as usize;
     let opt_header_size = read_u16_le(data, coff_start + 16) as usize;
     let opt_start = coff_start + 20;
@@ -98,6 +129,7 @@ pub fn inspect_pe_bytes(data: &[u8]) -> PeMetadata {
     let has_icon = check_icon_resource(data, data_dir_offset, sections_start, num_sections);
 
     PeMetadata {
+        machine,
         subsystem,
         has_icon,
     }
@@ -191,6 +223,15 @@ fn read_u32_le(data: &[u8], offset: usize) -> u32 {
 pub(crate) mod test_helpers {
     /// 构造用于确定性测试的最小合法 PE32+（x64）字节流。
     pub fn build_minimal_pe64(subsystem: u16, with_group_icon: bool) -> Vec<u8> {
+        build_minimal_pe_with_machine(super::IMAGE_FILE_MACHINE_AMD64, subsystem, with_group_icon)
+    }
+
+    /// 构造指定 COFF 架构的最小合法 PE32+ 字节流（用于架构降权测试）。
+    pub fn build_minimal_pe_with_machine(
+        machine: u16,
+        subsystem: u16,
+        with_group_icon: bool,
+    ) -> Vec<u8> {
         let mut buf = vec![0u8; 0x400];
         // DOS Header
         buf[0] = b'M';
@@ -205,6 +246,7 @@ pub(crate) mod test_helpers {
         let coff = pe_off + 4;
         let num_sections: u16 = if with_group_icon { 1 } else { 0 };
         let opt_size: u16 = 0xF0; // 标准 PE32+ OptionalHeader (含 16 个 DataDirectory)
+        buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
         buf[coff + 2..coff + 4].copy_from_slice(&num_sections.to_le_bytes());
         buf[coff + 16..coff + 18].copy_from_slice(&opt_size.to_le_bytes());
 
@@ -248,6 +290,21 @@ mod tests {
         assert_eq!(
             inspect_pe_bytes(&gui_with_icon),
             PeMetadata {
+                machine: PeMachine::X86_64,
+                subsystem: PeSubsystem::WindowsGui,
+                has_icon: true,
+            }
+        );
+
+        let arm64_gui = test_helpers::build_minimal_pe_with_machine(
+            IMAGE_FILE_MACHINE_ARM64,
+            IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            true,
+        );
+        assert_eq!(
+            inspect_pe_bytes(&arm64_gui),
+            PeMetadata {
+                machine: PeMachine::Arm64,
                 subsystem: PeSubsystem::WindowsGui,
                 has_icon: true,
             }
@@ -257,6 +314,7 @@ mod tests {
         assert_eq!(
             inspect_pe_bytes(&cui_no_icon),
             PeMetadata {
+                machine: PeMachine::X86_64,
                 subsystem: PeSubsystem::WindowsCui,
                 has_icon: false,
             }
@@ -296,6 +354,7 @@ mod tests {
         assert_eq!(
             inspect_pe_bytes(&buf),
             PeMetadata {
+                machine: PeMachine::Unknown,
                 subsystem: PeSubsystem::WindowsGui,
                 has_icon: true,
             }

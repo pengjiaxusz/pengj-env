@@ -267,7 +267,7 @@ fn contains_var_reference(raw: &str) -> bool {
 /// 对声明的全部系统与用户变量构建统一展开上下文并按拓扑依赖递归展开。
 ///
 /// 彻底解除“必须按字母顺序声明变量”的限制；若存在循环引用则返回 [`CoreError::VariableExpansionDepth`]。
-fn build_expanded_context(
+pub(crate) fn build_expanded_context(
     config: &EnvSyncConfig,
     base_env: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, CoreError> {
@@ -789,6 +789,10 @@ fn toml_quote(s: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct SystemEnvStore {
     platform: PlatformKind,
+    #[cfg_attr(
+        target_os = "windows",
+        expect(dead_code, reason = "used only on non-Windows targets")
+    )]
     linux_config_root: PathBuf,
 }
 
