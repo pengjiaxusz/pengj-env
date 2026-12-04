@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.6.0...v0.7.0) (2026-12-04)
+
+
+### Features
+
+* **env-shims:** 集成声明式环境变量同步、PE 感知主程序发现与增量 Shim 同步 ([#48](https://github.com/pengjiaxusz/pengj-env/issues/48)) ([3f5880e](https://github.com/pengjiaxusz/pengj-env/commit/3f5880eacd746f3e032b3faa325cc8cf57c3c10c))
+
+
+### Bug Fixes
+
+* **shims:** 复用 [env] 声明变量展开并对非本机架构 PE 降权 ([#51](https://github.com/pengjiaxusz/pengj-env/issues/51)) ([3120bfb](https://github.com/pengjiaxusz/pengj-env/commit/3120bfb9e246979e0bcf7ac0f4db2f0e78025b87))
+
 ## [0.6.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.5.1...v0.6.0) (2026-12-03)
 
 
