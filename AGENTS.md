@@ -9,3 +9,17 @@
 
 
 <!-- 项目专属规范写在下方（块外，模板更新时保留）。 -->
+
+## Agent skills
+
+### Issue tracker
+
+Issue 与 Spec 存放在本仓库的 GitHub Issues（`pengjiaxusz/pengj-env`），常规读写使用 `gh` CLI，结构化写操作统一通过 `gh-issue-ops.mjs` 执行。详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+沿用受管工件标签与默认例外分诊标签（`needs-triage` / `needs-info` / `ready-for-human`），工作流状态由 GitHub 原生 Issue Status 承载。详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+单上下文（single-context）：仓库根目录 `GLOSSARY.md` + `docs/adr/`（已维护 `GLOSSARY.md` 与 `ADR-0001`~`ADR-0008`）。详见 `docs/agents/domain.md`。

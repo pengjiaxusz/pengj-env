@@ -1,0 +1,62 @@
+# Issue 跟踪器：GitHub
+
+本仓库的 issue 与 spec 存放在 GitHub Issues 中，常规操作使用 `gh` CLI，结构化写操作统一通过确定性脚本 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs` 执行。
+
+## 约定
+
+- **创建 issue**：`gh issue create --title "..." --body "..."`。多行正文使用 heredoc。
+- **读取 issue**：`gh issue view <number> --json number,title,body,labels,comments`。
+- **列出 issue**：`gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`，按需搭配 `--label` 与 `--state` 过滤。
+- **统一标题规范**：
+  - Spec：`spec(<scope>): <简明标题>`（关联 ADR 时可选附 `（ADR-XXXX）`）。
+  - Ticket：`<type>(<scope>): [i/N] <端到端行为标题>`（`<type>` 取 `feat|fix|refactor|test|docs|chore`）。**严禁**将 `Q1, Q2` 等内部追问编号写进标题。
+  - 将已有想法 issue 升级为 spec 时，必须**原地更新**标题与正文，绝不另建重复 issue。
+- **受管标签与清理**：仓库初始化或维护时运行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs sync-labels --prune-defaults`，幂等创建 `spec`、`ticket:feat|fix|refactor|test|docs|chore`、`wayfinder:map|research|prototype|grilling|task`、`bug` 与例外分诊标签（`ready-for-human`、`needs-info`、`needs-triage`），同时删除 GitHub 默认噪音标签（`enhancement`、`documentation`、`duplicate`、`invalid`、`question`、`good first issue`、`help wanted`、`accessibility`、`wontfix`、`ready-for-agent`），并严格保护 `autorelease:*`。
+- **幂等贴标**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs ensure-labels --issue <number> --labels <a,b>`。
+- **设为父 issue 的子 issue（强制校验）**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs link-sub-issue --parent <parent> --child <child>`。脚本自动解析数字数据库 ID `.id`、调用原生 sub-issues API 并读回 `parent_issue_url` 校验；**禁止静默降级**为正文 `Part of #<parent>`。
+- **阻塞关系（强制校验）**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs link-blocked-by --child <child> --blocker <b1,b2>`。脚本调用原生依赖 API 并通过 GraphQL `blockedBy` 读回校验；**禁止退化**为仅写正文 `Blocked by`。当所有阻塞者均已关闭时，工单解除阻塞。
+- **原生 Issue Status 状态机**：通过 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs set-status --issue <n1,n2> --status "<状态>"` 切换：
+  - `to-spec` 发布：`Backlog`
+  - `to-tickets` 拆单完成：`Todo`（父 spec 与全部子工单；严禁批量设 `In progress`）
+  - `implement-spec` 派发前沿工单开工：`In progress`（仅当前开工工单，首张开工时同步父 spec）
+  - `implement-spec` 进入 `code-review` / PR Ready for Review：`In review`（父 spec 与全部已完成工单）
+  - 合并关闭：`Done`
+- **整单核验**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs verify-spec --spec <spec>`。
+- **统计未关闭的阻塞者数量**：`gh api repos/<owner>/<repo>/issues/<n> --jq .issue_dependencies_summary.blocked_by`（仅统计 open 阻塞者；为 0 表示可开工）。
+- **评论 issue**：`gh issue comment <number> --body "..."`
+- **关闭 issue**：先用 `gh issue comment <number> --body "..."` 发说明，再执行 `gh issue close <number>`。对于已关闭的 issue，`gh issue close --comment` 会丢弃评论并仍返回 0。
+
+通过 `git remote -v` 推断仓库；在克隆目录中运行 `gh` 时会自动识别。
+
+只向用户自己的仓库提交 issue。除非用户是仓库所有者，否则绝不要把 issue 发到 `mattpocock/skills`（本套技能来源仓库）。在 fork 仓库中，`gh` 可能默认指向上游父仓库，因此在每次会话首次执行 `gh issue create` 前，先用 `gh repo view --json nameWithOwner` 检查目标，若不是用户自己的仓库，先向用户确认。
+
+## 将 Pull Request 作为分诊入口
+
+**PRs as a request surface: no.** _（若本仓库把外部 PR 当作特性请求处理，改为 `yes`；`/triage` 会读取此标记。）_
+
+设为 `yes` 时，PR 与 issue 走相同的标签与状态流转，使用对应的 `gh pr` 命令：
+
+- **读取 PR**：`gh pr view <number>`，再 `gh pr view <number> --comments`（非 TTY 下 `--comments` 只打印评论不打印正文），以及 `gh pr diff <number>` 查看 diff。
+- **列出待分诊的外部 PR**：`gh api --paginate 'repos/{owner}/{repo}/pulls?state=open' --jq '.[] | select(.author_association | IN("OWNER","MEMBER","COLLABORATOR") | not) | {number, title, author: .user.login, author_association, labels: [.labels[].name]}'`。
+- **评论 / 打标签 / 关闭**：`gh pr comment`、`gh pr edit --add-label`/`--remove-label`、`gh pr close`。
+
+GitHub 的 issue 与 PR 共用同一套编号空间，因此裸写的 `#42` 可能是其中任意一种：先用 `gh pr view 42` 解析，失败再回退到 `gh issue view 42`。
+
+## 当技能说“发布到 issue tracker”时
+
+按上述约定创建或原地更新 GitHub issue。
+
+## 当技能说“拉取相关工单”时
+
+按上文**读取 issue** 的方式读取。
+
+## Wayfinding 操作
+
+供 `/wayfinder` 使用。**地图（map）**是一个单独的 issue，**子 issue** 作为各决策工单。
+
+- **地图**：带 `wayfinder:map` 标签的单个 issue，正文包含 Notes / Decisions-so-far / Fog。
+- **子工单**：通过 `gh-issue-ops.mjs link-sub-issue --parent <map> --child <child>` 挂载为地图的原生 sub-issue。标签为 `wayfinder:<type>`（`research`/`prototype`/`grilling`/`task`）。认领后指派给推动该任务的开发者。
+- **阻塞关系**：通过 `gh-issue-ops.mjs link-blocked-by` 挂载原生阻塞边。
+- **前沿查询**：列出地图下所有 open 子工单，排除仍有未关闭阻塞者（`issue_dependencies_summary.blocked_by > 0`）或已有指派人的工单；按地图顺序取第一个。
+- **认领**：`gh issue edit <n> --add-assignee @me`，作为会话的第一次写操作。
+- **解决**：`gh issue comment <n> --body "<answer>"`，然后 `gh issue close <n>`，再向地图的 Decisions-so-far 追加一条上下文指针（要点摘要 + 链接）。
