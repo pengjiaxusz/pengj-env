@@ -24,6 +24,7 @@
     "skill_lang": "zh",
     "skills": [
       "ask-matt",
+      "autopilot",
       "bque",
       "caveman",
       "code-review",
@@ -71,6 +72,10 @@
     ".agents/.gitignore": "b765ef8965f8923b4a9d4a239cda9b4c3434d23de79b843f77fded4a03fccfb7",
     ".agents/skills/ask-matt/PHASE-BOUNDARIES.md": "438ab657c2c15c2fe05fa2f53769bb3e31c123ef8bb25ba549264a38b6123bf5",
     ".agents/skills/ask-matt/SKILL.md": "3bca6bc7c0d36f99e441b5e4866c87a7fb01a260bebdc031c30c1ccca00c9e56",
+    ".agents/skills/autopilot/SKILL.md": "ce091a729462b25cbbd6fd97e3d12c636d331c2e2bc3e73f620120543b39e9a6",
+    ".agents/skills/autopilot/references/cross-repo-topology.md": "1a8c6b5c21690c1c698114129d9941e7cfb28f07ddc078effb7eae4991ecd0c5",
+    ".agents/skills/autopilot/references/decision-and-evidence.md": "ca77613c29bb14b71ae1cb0244d512a2ce7a850e7aaf13ccdab506dc07f32fbe",
+    ".agents/skills/autopilot/references/subagent-relay.md": "3bde1b58235f1e8b000e6693ff250c3f40d138ee344e030dd7fc381eb5363898",
     ".agents/skills/bque/SKILL.md": "4d2f49d2dba43bad058c1e31e3c5cd50cf7cfd507dca20547e750a5b3f9f119b",
     ".agents/skills/bque/references/install.md": "57914fba9a913d05f25efd78dc65eba03708e8f0ab008669044e924f1e868b69",
     ".agents/skills/bque/references/usage-matrix.md": "821250ece7fc98c604c4c4fd00c350af9641045e8fcee4cae3a3f495d846d57e",
