@@ -8,9 +8,10 @@
 - **读取 issue**：`gh issue view <number> --json number,title,body,labels,comments`。
 - **列出 issue**：`gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`，按需搭配 `--label` 与 `--state` 过滤。
 - **统一标题规范**：
-  - Spec：`spec(<scope>): <简明标题>`（关联 ADR 时可选附 `（ADR-XXXX）`）。
-  - Ticket：`<type>(<scope>): [i/N] <端到端行为标题>`（`<type>` 取 `feat|fix|refactor|test|docs|chore`）。**严禁**将 `Q1, Q2` 等内部追问编号写进标题。
-  - 将已有想法 issue 升级为 spec 时，必须**原地更新**标题与正文，绝不另建重复 issue。
+  - Spec：`spec(<scope>): <简明标题>`（关联 ADR 时可选附 `（ADR-XXXX）`），贴 `spec` 标签。
+  - 独立单 Issue（如 `/autopilot` A 档，不拆子单）：`<type>(<scope>): <简明标题>`（无 `[i/N]` 编号，`<type>` 取 `feat|fix|refactor|test|docs|chore`），强制贴受管标签 `ticket:<type>`（纯缺陷可用 `fix(<scope>): <简明标题>` + `bug` 标签）。
+  - Spec 下的子 Ticket：`<type>(<scope>): [i/N] <端到端行为标题>`，贴 `ticket:<type>` 标签。**严禁**将 `Q1, Q2` 等内部追问编号写进标题。
+  - **已有想法 issue 原地规范化**：无论升级为 Spec 还是走 A 档单 Issue，只要任务源自用户已有的随手想法 issue，动工前必须**原地更新**该 issue（`gh issue edit <n> --title ... --body ...`）——重写规范标题、将正文重整为精简结构（目标 / 验收要点 / 范围）并在文末 `## 原始想法` 原样保留用户原话、贴齐受管标签并设置原生 Status，绝不另建重复 issue，也绝不允许保留未规范的原始标题/正文。
 - **受管标签与清理**：仓库初始化或维护时运行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs sync-labels --prune-defaults`，幂等创建 `spec`、`ticket:feat|fix|refactor|test|docs|chore`、`wayfinder:map|research|prototype|grilling|task`、`bug` 与例外分诊标签（`ready-for-human`、`needs-info`、`needs-triage`），同时删除 GitHub 默认噪音标签（`enhancement`、`documentation`、`duplicate`、`invalid`、`question`、`good first issue`、`help wanted`、`accessibility`、`wontfix`、`ready-for-agent`），并严格保护 `autorelease:*`。
 - **幂等贴标**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs ensure-labels --issue <number> --labels <a,b>`。
 - **设为父 issue 的子 issue（强制校验）**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs link-sub-issue --parent <parent> --child <child>`。脚本自动解析数字数据库 ID `.id`、调用原生 sub-issues API 并读回 `parent_issue_url` 校验；**禁止静默降级**为正文 `Part of #<parent>`。
@@ -21,7 +22,8 @@
   - `implement-spec` 派发前沿工单开工：`In progress`（仅当前开工工单，首张开工时同步父 spec）
   - `implement-spec` 进入 `code-review` / PR Ready for Review：`In review`（父 spec 与全部已完成工单）
   - 合并关闭：`Done`
-- **整单核验**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs verify-spec --spec <spec>`。
+- **单 Issue 规范门禁**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs verify-issue --issue <n> [--expect-status "<状态>"]`（硬校验标题格式与主受管标签匹配、禁含 `Q1`/`Q2` 内部编号、无废弃噪音标签、正文非空且原生 Status 合规）。
+- **整单核验**：`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs verify-spec --spec <spec>`（对父 Spec 与全部子工单复用同一套单 Issue 规范校验）。
 - **统计未关闭的阻塞者数量**：`gh api repos/<owner>/<repo>/issues/<n> --jq .issue_dependencies_summary.blocked_by`（仅统计 open 阻塞者；为 0 表示可开工）。
 - **评论 issue**：`gh issue comment <number> --body "..."`
 - **关闭 issue**：先用 `gh issue comment <number> --body "..."` 发说明，再执行 `gh issue close <number>`。对于已关闭的 issue，`gh issue close --comment` 会丢弃评论并仍返回 0。
@@ -60,3 +62,4 @@ GitHub 的 issue 与 PR 共用同一套编号空间，因此裸写的 `#42` 可�
 - **前沿查询**：列出地图下所有 open 子工单，排除仍有未关闭阻塞者（`issue_dependencies_summary.blocked_by > 0`）或已有指派人的工单；按地图顺序取第一个。
 - **认领**：`gh issue edit <n> --add-assignee @me`，作为会话的第一次写操作。
 - **解决**：`gh issue comment <n> --body "<answer>"`，然后 `gh issue close <n>`，再向地图的 Decisions-so-far 追加一条上下文指针（要点摘要 + 链接）。
+
