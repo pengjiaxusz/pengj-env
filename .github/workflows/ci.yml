@@ -39,7 +39,7 @@ jobs:
     uses: pengjiaxusz/pengj-templates/.github/workflows/rust-ci-reusable.yml@main
     with:
       project_slug: pengj-env
-      rust_toolchain: stable
+      rust_toolchain: nightly
       submodules: true
       jobs: ${{ inputs.jobs || '' }}
       test_filter: ${{ inputs.test_filter || '' }}
