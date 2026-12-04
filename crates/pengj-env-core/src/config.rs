@@ -327,6 +327,19 @@ pub fn load_from_dirs(
         }
     }
 
+    // 将 `[env.system.vars]` / `[env.user.vars]` 拓扑展开后并入下游展开上下文，
+    // 使 `[shims]` 可直接引用同配置中声明的 `%GUI%` / `%CLI%`（`local.toml` 仍保持最高优先级）。
+    if !env_cfg.is_empty()
+        && let Ok(resolved_env) = crate::env_sync::build_expanded_context(&env_cfg, &vars)
+    {
+        for (k, v) in resolved_env {
+            vars.insert(k, v);
+        }
+        for (k, v) in &local_profile.vars {
+            vars.insert(k.clone(), v.clone());
+        }
+    }
+
     let sorted_tasks = topological_sort(filtered_tasks)?;
     Ok(LoadedConfig {
         runtime,
@@ -951,6 +964,46 @@ roots = ['Z:\-']
         assert_eq!(
             loaded.shims.extra.get("helper").map(String::as_str),
             Some("/opt/dev/bin/helper")
+        );
+    }
+
+    #[test]
+    fn expansion_vars_inherits_declared_env_vars_for_shims_roots() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let gui_root = tmp.path().join("gui-apps");
+        fs::create_dir_all(&gui_root).expect("mkdir");
+        let gui_str = gui_root.to_string_lossy().replace('\\', "/");
+
+        let config_toml = format!(
+            r#"
+[env.system.vars]
+GUI = "{gui_str}"
+APPS_DIR = "%GUI%/sub"
+
+[shims]
+roots = ["%GUI%"]
+"#
+        );
+        fs::write(tmp.path().join("config.toml"), config_toml).expect("write config");
+
+        let ctx = LoadContext {
+            platform: PlatformKind::Windows,
+            hostname: String::from("pc2"),
+            env_vars: BTreeMap::new(),
+            extra_profiles: Vec::new(),
+            config_dir: tmp.path().to_path_buf(),
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: tmp.path().to_path_buf(),
+        };
+
+        let loaded = load_from_dir(&ctx).expect("load config");
+        assert_eq!(
+            loaded.expansion_vars.get("GUI").map(String::as_str),
+            Some(gui_str.as_str())
+        );
+        assert_eq!(
+            loaded.expansion_vars.get("APPS_DIR").map(String::as_str),
+            Some(format!("{gui_str}/sub").as_str())
         );
     }
 }
