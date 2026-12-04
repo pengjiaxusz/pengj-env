@@ -4,8 +4,9 @@
 // Pure English output to satisfy pengj-templates bidirectional i18n audit.
 
 import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
-const MANAGED_LABELS = [
+export const MANAGED_LABELS = [
   { name: "spec", color: "5319e7", description: "Parent specification issue" },
   { name: "ticket:feat", color: "0e8a16", description: "Implementation ticket: new feature" },
   { name: "ticket:fix", color: "d93f0b", description: "Implementation ticket: bug fix" },
@@ -24,7 +25,23 @@ const MANAGED_LABELS = [
   { name: "needs-triage", color: "ededed", description: "Needs maintainer triage" },
 ];
 
-const DEPRECATED_LABELS = new Set([
+export const PRIMARY_MANAGED_LABELS = new Set([
+  "spec",
+  "ticket:feat",
+  "ticket:fix",
+  "ticket:refactor",
+  "ticket:test",
+  "ticket:docs",
+  "ticket:chore",
+  "bug",
+  "wayfinder:map",
+  "wayfinder:research",
+  "wayfinder:prototype",
+  "wayfinder:grilling",
+  "wayfinder:task",
+]);
+
+export const DEPRECATED_LABELS = new Set([
   "enhancement",
   "documentation",
   "duplicate",
@@ -36,6 +53,92 @@ const DEPRECATED_LABELS = new Set([
   "wontfix",
   "ready-for-agent",
 ]);
+
+const SCOPE_PATTERN = "[a-z0-9][a-z0-9,._/-]*";
+const INTERNAL_QUESTION_RE = /\bQ\d+\b/i;
+
+export function validateIssueRecord(issue, options = {}) {
+  const violations = [];
+  const title = typeof issue?.title === "string" ? issue.title.trim() : "";
+  const body = typeof issue?.body === "string" ? issue.body.trim() : "";
+  const labels = (issue?.labels || [])
+    .map((l) => (typeof l === "string" ? l : l?.name))
+    .filter(Boolean);
+  const lowerLabels = labels.map((l) => l.toLowerCase());
+  const status =
+    typeof issue?.status === "string"
+      ? issue.status.trim()
+      : typeof issue?.status?.name === "string"
+        ? issue.status.name.trim()
+        : "";
+
+  if (!body) {
+    violations.push("Issue body must not be empty");
+  }
+
+  for (const label of labels) {
+    if (DEPRECATED_LABELS.has(label.toLowerCase())) {
+      violations.push(`Deprecated noise label present: ${label}`);
+    }
+  }
+
+  const primaryLabels = lowerLabels.filter((l) => PRIMARY_MANAGED_LABELS.has(l));
+  if (primaryLabels.length === 0) {
+    violations.push(
+      "Missing primary managed label (expected spec, ticket:<type>, bug, or wayfinder:*)"
+    );
+  }
+
+  if (!title) {
+    violations.push("Issue title must not be empty");
+  } else {
+    if (INTERNAL_QUESTION_RE.test(title)) {
+      violations.push("Title must not contain internal grilling question numbers (e.g., Q1, Q2)");
+    }
+
+    const ticketLabel = primaryLabels.find((l) => l.startsWith("ticket:"));
+    const hasSpec = primaryLabels.includes("spec");
+    const hasBug = primaryLabels.includes("bug");
+
+    if (hasSpec) {
+      const specRe = new RegExp(`^spec\\(${SCOPE_PATTERN}\\):\\s+\\S`);
+      if (!specRe.test(title)) {
+        violations.push('Title must match "spec(<scope>): <concise title>" for spec issues');
+      }
+    } else if (ticketLabel) {
+      const type = ticketLabel.slice("ticket:".length);
+      const indexPart = options.requireSubTicketIndex ? "\\[\\d+\\/\\d+\\]\\s+" : "(?:\\[\\d+\\/\\d+\\]\\s+)?";
+      const ticketRe = new RegExp(`^${type}\\(${SCOPE_PATTERN}\\):\\s+${indexPart}\\S`);
+      if (!ticketRe.test(title)) {
+        const fmt = options.requireSubTicketIndex
+          ? `${type}(<scope>): [i/N] <concise title>`
+          : `${type}(<scope>): <concise title> (or with [i/N])`;
+        violations.push(`Title must match "${fmt}" for ${ticketLabel} issues`);
+      }
+    } else if (hasBug) {
+      const bugRe = new RegExp(`^(?:fix|bug)\\(${SCOPE_PATTERN}\\):\\s+\\S`);
+      if (!bugRe.test(title)) {
+        violations.push('Title must match "fix(<scope>): <concise title>" for bug issues');
+      }
+    }
+  }
+
+  if (!status) {
+    violations.push("Native Issue Status must be set (Backlog, Todo, In progress, In review, or Done)");
+  } else if (
+    options.expectStatus &&
+    status.toLowerCase() !== String(options.expectStatus).trim().toLowerCase()
+  ) {
+    violations.push(
+      `Native Issue Status is "${status}", expected "${options.expectStatus}"`
+    );
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+  };
+}
 
 function runGh(args, allowFailure = false) {
   try {
@@ -96,6 +199,24 @@ function parseNumberList(raw, flagName) {
     .split(",")
     .map((s) => Number(s.trim().replace(/^#/, "")))
     .filter((n) => Number.isInteger(n) && n > 0);
+}
+
+function fetchNativeStatus(repo, issueNum) {
+  const [owner, name] = repo.split("/");
+  const query = `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){status{name}}}}`;
+  const resp = ghJson([
+    "api",
+    "graphql",
+    "-f",
+    `query=${query}`,
+    "-f",
+    `owner=${owner}`,
+    "-f",
+    `name=${name}`,
+    "-F",
+    `num=${issueNum}`,
+  ]);
+  return resp?.data?.repository?.issue?.status?.name || null;
 }
 
 function syncLabels(repo, pruneDefaults) {
@@ -331,35 +452,96 @@ function setStatus(repo, issueNums, targetStatus) {
   console.log(JSON.stringify({ repo, updated: results }, null, 2));
 }
 
-function verifySpec(repo, specNum) {
-  const spec = ghJson(["api", `repos/${repo}/issues/${specNum}`]);
-  const subs = ghJson(["api", "--paginate", `repos/${repo}/issues/${specNum}/sub_issues?per_page=100`]) || [];
+function verifyIssue(repo, issueNum, expectStatus) {
+  const issue = ghJson(["api", `repos/${repo}/issues/${issueNum}`]);
+  const status = issue.status?.name || fetchNativeStatus(repo, issueNum);
+  const check = validateIssueRecord(
+    {
+      title: issue.title,
+      body: issue.body,
+      labels: issue.labels,
+      status,
+    },
+    { expectStatus }
+  );
   const report = {
     repo,
+    ok: check.ok,
+    issue: {
+      number: issue.number,
+      title: issue.title,
+      state: issue.state,
+      status,
+      labels: (issue.labels || []).map((l) => l.name),
+    },
+    violations: check.violations,
+  };
+  console.log(JSON.stringify(report, null, 2));
+  if (!check.ok) {
+    process.exit(1);
+  }
+}
+
+function verifySpec(repo, specNum) {
+  const spec = ghJson(["api", `repos/${repo}/issues/${specNum}`]);
+  const specStatus = spec.status?.name || fetchNativeStatus(repo, specNum);
+  const specCheck = validateIssueRecord({
+    title: spec.title,
+    body: spec.body,
+    labels: spec.labels,
+    status: specStatus,
+  });
+
+  const subs = ghJson(["api", "--paginate", `repos/${repo}/issues/${specNum}/sub_issues?per_page=100`]) || [];
+  let allOk = specCheck.ok;
+  const tickets = subs.map((t) => {
+    const tStatus = t.status?.name || fetchNativeStatus(repo, t.number);
+    const tCheck = validateIssueRecord({
+      title: t.title,
+      body: t.body,
+      labels: t.labels,
+      status: tStatus,
+    });
+    if (!tCheck.ok) {
+      allOk = false;
+    }
+    return {
+      number: t.number,
+      title: t.title,
+      state: t.state,
+      status: tStatus,
+      labels: (t.labels || []).map((l) => l.name),
+      blocked_by_open: t.issue_dependencies_summary?.blocked_by || 0,
+      blocked_by_total: t.issue_dependencies_summary?.total_blocked_by || 0,
+      ok: tCheck.ok,
+      violations: tCheck.violations,
+    };
+  });
+
+  const report = {
+    repo,
+    ok: allOk,
     spec: {
       number: spec.number,
       title: spec.title,
       state: spec.state,
-      status: spec.status?.name || null,
+      status: specStatus,
       labels: (spec.labels || []).map((l) => l.name),
       sub_issues_total: spec.sub_issues_summary?.total || 0,
+      ok: specCheck.ok,
+      violations: specCheck.violations,
     },
-    tickets: subs.map((t) => ({
-      number: t.number,
-      title: t.title,
-      state: t.state,
-      status: t.status?.name || null,
-      labels: (t.labels || []).map((l) => l.name),
-      blocked_by_open: t.issue_dependencies_summary?.blocked_by || 0,
-      blocked_by_total: t.issue_dependencies_summary?.total_blocked_by || 0,
-    })),
+    tickets,
   };
   console.log(JSON.stringify(report, null, 2));
+  if (!allOk) {
+    process.exit(1);
+  }
 }
 
 function main() {
   const { cmd, flags } = parseArgs(process.argv);
-  if (!cmd || flags.help) {
+  if (!cmd || cmd === "--help" || cmd === "-h" || flags.help) {
     console.log(
       [
         "Usage: node gh-issue-ops.mjs <command> [options]",
@@ -369,6 +551,7 @@ function main() {
         "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
         "  set-status       --issue <N1,N2> --status <Backlog|Todo|In progress|In review|Done> [--repo owner/repo]",
+        "  verify-issue     --issue <N> [--expect-status <Status>] [--repo owner/repo]",
         "  verify-spec      --spec <N> [--repo owner/repo]",
       ].join("\n")
     );
@@ -408,6 +591,12 @@ function main() {
       setStatus(repo, issues, String(flags.status));
       break;
     }
+    case "verify-issue": {
+      const [issueNum] = parseNumberList(flags.issue, "issue");
+      const expectStatus = typeof flags["expect-status"] === "string" ? flags["expect-status"] : undefined;
+      verifyIssue(repo, issueNum, expectStatus);
+      break;
+    }
     case "verify-spec": {
       const [specNum] = parseNumberList(flags.spec, "spec");
       verifySpec(repo, specNum);
@@ -418,9 +607,14 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(err.message || err);
-  process.exit(1);
+const isDirectEntry =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectEntry) {
+  try {
+    main();
+  } catch (err) {
+    console.error(err.message || err);
+    process.exit(1);
+  }
 }
