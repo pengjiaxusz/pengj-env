@@ -1,0 +1,48 @@
+# 联邦跨仓拓扑与级联直合协议（Autopilot 参考文档）
+
+将当前凭证可访问的个人账号及全部组织下的关联仓库视为**同一个完整工程整体**。
+
+## 1. 全账号动态仓库发现（零手工清单）
+
+每当上游仓库合入默认分支（包括 `pengj-templates` 模板变更、公共基础库/子仓 API 破坏性变更、或共享 CI/工具链升级）：
+1. 通过 GitHub API 动态列举当前 Token 可访问的个人与全部组织仓库（`GET /user/repos?affiliation=owner,organization_member&per_page=100`，完整分页）。
+2. **自动排除规则**：
+   - 排除已归档仓库（`archived == true`）；
+   - 排除 Fork 仓库（`fork == true`）及 `ci-worker*` CI 代理仓；
+   - 排除可选忽略清单中明确跳过的实验性仓库。
+3. **构建实时依赖拓扑图**：
+   - 轻量探测候选仓库默认分支的声明文件：
+     - 含 `.pengj-templates/manifest.json` → 依赖 `pengj-templates`；
+     - 含 `.pengj-templates/subrepo.toml` / `.gitmodules` → 依赖对应子仓库；
+     - 含 `Cargo.toml` / `package.json` 等构建清单 → 匹配同账号/组织内的 git/path 上游库依赖。
+   - 按**拓扑序**分层排列（例如：`pengj-templates` → 共享基础库/框架仓 → 终端业务宿主仓）。
+
+## 2. 级联更新与破坏性适配规则
+
+- **上游先行、零下游兼容债**：上游先验绿合入默认分支；绝不在上游为了照顾下游而写临时兼容壳。
+- **单仓独立有界子 Agent**：
+  - 同一拓扑层的多个下游仓并行派发独立的 **下游传播子 Agent（Downstream Propagator）**（涉及 Dagu 本机节点时遵守串行排队）。
+  - **模板级联（`pengj-templates` 变更）**：执行 `pengj-templates-cli update --sync-skills`（或等价同步），自动裁决 `needs_review` / `conflicted` 与破坏性模板变更，精准暂存（严禁 `git add .`），按目标仓 `manifest.json` 的 `commit_zh` 语言提交。
+  - **基础库 / 子仓级联**：按 `subrepo-sync` 规范升级子模块指针或依赖版本，干净重构所有受破坏调用点（不留兼容壳），顺手清理旧临时规避代码。
+
+## 3. 合入硬门禁与自适应直合策略
+
+无论是上游还是下游，每个仓库合入默认分支前都必须同时通过：
+1. **独立 Code Review**：无阻断缺陷、无架构妥协补丁。
+2. **远程 CI 全绿（`verify-routing`）**：
+   - 公开仓 → 原生 GitHub Actions CI 全绿；
+   - 私有仓 → 同组织 `ci-worker` 回写的全部 `ci/*` Commit Status 全绿；
+   - 涉及 GPU/Vulkan/Win11/真机 Benchmark 且配置了 Dagu → 补齐 Dagu 实测。
+   - **严禁带红灯强行合并**。
+3. **默认分支与合并方式自适应**：
+   - 通过 GitHub API 动态探测目标仓默认分支（如 `main`、`dev`，不写死 `main`）；
+   - 优先使用仓库允许的线性合并方式（`rebase` 或 `squash`，仅当仓库仅允许 merge commit 时回退）。
+4. **故障隔离**：
+   - 单个下游仓适配失败时，仅该仓子 Agent 进入有界修错与接力闭环，**不阻塞其他无关下游仓**；
+   - 若某仓受硬分支保护必须人工审批或重试封顶仍未收敛，保留干净的 PR 并在最终汇报中明确列出。
+
+## 4. 单向隐私隔离
+
+当某个**私有**业务仓的痛点触发了**公开**上游库或 `pengj-templates` 的改造时：
+- 发往**公开**上游仓库的 Issue、PR、Commit、ADR 与评论中，**严禁**泄漏任何私有业务仓的名称、业务细节、内部路径或凭据；
+- 先将通用抽象落地至公开上游主分支，再切回私有下游仓完成消费与适配。
