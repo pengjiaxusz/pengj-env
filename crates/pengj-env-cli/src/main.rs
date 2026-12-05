@@ -1052,10 +1052,7 @@ fn format_bootstrap_report(
 }
 
 /// 格式化双模式开机引导的当前安装与运行状态（纯文本或 JSON）。
-fn format_bootstrap_status(
-    report: &BootstrapStatusReport,
-    json: bool,
-) -> Result<String, String> {
+fn format_bootstrap_status(report: &BootstrapStatusReport, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
     }
@@ -1406,9 +1403,9 @@ fn execute(command: Command) -> Result<String, String> {
             match windows_scm::try_run_as_windows_service(move |stop| {
                 run_service_loop(scm_cfg, scm_sys, scm_st, scm_ep, stop).map(|_| ())
             })? {
-                windows_scm::ScmLaunchOutcome::HandledByScm => {
-                    Ok(format!("service stopped gracefully via SCM (ipc={endpoint})"))
-                }
+                windows_scm::ScmLaunchOutcome::HandledByScm => Ok(format!(
+                    "service stopped gracefully via SCM (ipc={endpoint})"
+                )),
                 windows_scm::ScmLaunchOutcome::NotStartedByScm => {
                     let stop = Arc::new(AtomicBool::new(false));
                     run_service_loop(cfg_dir, system_dir, st_dir, endpoint, stop)

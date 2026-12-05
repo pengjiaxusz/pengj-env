@@ -13,8 +13,8 @@ use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::{PrivilegeLevel, RuntimeScope};
 use unbound_ui::{
-    NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
-    NavigationViewMenuItem, NavigationViewPaneDisplayMode, Rect, FluentIcon, Token, UiCanvas, Vec2,
+    FluentIcon, NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
+    NavigationViewMenuItem, NavigationViewPaneDisplayMode, Rect, Token, UiCanvas, Vec2,
 };
 
 use crate::client::BootstrapOperation;
@@ -1520,7 +1520,7 @@ mod tests {
     use crate::layout::DEFAULT_VIEWPORT;
     use crate::state::{UiAction, reduce};
     use pengj_env_core::{PrivilegeLevel, TaskKind};
-    use unbound_ui::{NavigationViewEvent, TextSystem};
+    use unbound_ui::{IconAtlas, NavigationViewEvent, TextSystem};
 
     fn sample_state(offline: bool) -> UiState {
         let mut state = UiState::default();
@@ -1600,7 +1600,8 @@ mod tests {
                     let mut state = sample_state(offline);
                     state.page = page;
                     let mut shell = build_navigation_shell(&state);
-                    let mut canvas = UiCanvas::new(&mut text, 1.0);
+                    let mut icons = IconAtlas::new();
+                    let mut canvas = UiCanvas::new(&mut text, &mut icons, 1.0);
                     let targets = draw_with_navigation(
                         &state,
                         &mut shell,
@@ -1702,7 +1703,7 @@ mod tests {
         let targets = draw_content(
             &state,
             DEFAULT_VIEWPORT,
-            &mut UiCanvas::new(&mut TextSystem::new(), 1.0),
+            &mut UiCanvas::new(&mut TextSystem::new(), &mut IconAtlas::new(), 1.0),
         );
 
         assert!(

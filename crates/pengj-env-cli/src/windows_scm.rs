@@ -13,9 +13,11 @@ use std::sync::atomic::AtomicBool;
 const WINDOWS_SERVICE_NAME: &str = "pengj-env";
 
 /// Win32 错误码 `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`（进程非由 SCM 启动）。
+#[cfg(any(target_os = "windows", test))]
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 
 /// 判断给定的 Win32 原始错误码是否表示“当前进程并非由 Windows SCM 拉起”。
+#[cfg(any(target_os = "windows", test))]
 #[must_use]
 pub const fn is_not_started_by_scm_error(raw_os_error: Option<i32>) -> bool {
     matches!(raw_os_error, Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT))
@@ -25,6 +27,7 @@ pub const fn is_not_started_by_scm_error(raw_os_error: Option<i32>) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScmLaunchOutcome {
     /// 已由 Windows SCM 接管并完整运行至退出。
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     HandledByScm,
     /// 当前进程非由 SCM 启动（如命令行前台运行或非 Windows 平台），应回退前台循环。
     NotStartedByScm,
@@ -91,7 +94,9 @@ where
             .and_then(|mut g| g.take());
         let outcome = match task_fn {
             Some(f) => f(stop),
-            None => Err(String::from("windows SCM service runner was not initialized")),
+            None => Err(String::from(
+                "windows SCM service runner was not initialized",
+            )),
         };
 
         let exit_code = if outcome.is_ok() {

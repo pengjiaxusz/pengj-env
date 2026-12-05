@@ -408,7 +408,8 @@ fn query_windows_user_status(executor: &dyn CommandExecutor) -> BootstrapUnitSta
         Ok(out) => {
             let lower = out.stdout.to_ascii_lowercase();
             // 兼容英文 Windows（"Running"）与简体中文 Windows（Unicode 转义保持纯 ASCII 源码）
-            let running = lower.contains("running") || out.stdout.contains("\u{6b63}\u{5728}\u{8fd0}\u{884c}");
+            let running = lower.contains("running")
+                || out.stdout.contains("\u{6b63}\u{5728}\u{8fd0}\u{884c}");
             let detail = if running {
                 String::from("Scheduled task installed and running")
             } else {
@@ -810,10 +811,7 @@ mod tests {
         }
 
         fn recorded_commands(&self) -> Vec<CommandInvocation> {
-            self.recorded
-                .lock()
-                .expect("fake executor lock")
-                .clone()
+            self.recorded.lock().expect("fake executor lock").clone()
         }
     }
 
@@ -825,9 +823,7 @@ mod tests {
                 .push(cmd.clone());
             let mut responses = self.responses.lock().expect("fake responses lock");
             if !responses.is_empty() {
-                return responses
-                    .remove(0)
-                    .map_err(CoreError::Process);
+                return responses.remove(0).map_err(CoreError::Process);
             }
             Ok(CommandOutput {
                 status_code: 0,
@@ -1008,8 +1004,7 @@ mod tests {
             dry_run: false,
             root_override: None,
         };
-        let start_rep =
-            execute_start(PlatformKind::Windows, &opts, &win_exec).expect("win start");
+        let start_rep = execute_start(PlatformKind::Windows, &opts, &win_exec).expect("win start");
         assert_eq!(
             start_rep.commands,
             vec![
