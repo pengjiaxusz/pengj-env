@@ -94,7 +94,7 @@ pub struct RestartPolicy {
     pub max_backoff_ms: u64,
     /// 连续稳定运行满该毫秒数后重置失败计数（默认 60000ms）。
     pub stable_window_ms: u64,
-    /// 短时间内连续异常退出达到该次数后进入 `CircuitOpen` 熔断态（默认 5 次）。
+    /// 短时间内连续异常退出达到该次数后进入 `CircuitOpen` 熔断态（默认 5 次；设为 0 表示永不熔断）。
     pub max_consecutive_failures: u32,
 }
 
@@ -155,9 +155,11 @@ pub struct ManagedTask {
     pub after: Vec<String>,
     /// 可选就绪探测配置。
     pub readiness: Option<ReadinessProbe>,
-    /// `GuiApp` 启动前是否检测当前会话已有同名进程，默认 true。
+    /// 启动前是否检测已有同名进程或就绪端口（`GuiApp` 默认 true，`Daemon` 开启后支持外部实例接管）。
     pub if_not_running: bool,
-    /// `Daemon` 的退避重启与熔断策略。
+    /// `OneshotScript` 失败退出时是否按 `restart_policy` 退避重试，默认 false。
+    pub retry_on_failure: bool,
+    /// `Daemon` 与可重试 `OneshotScript` 的退避重启与熔断策略。
     pub restart_policy: RestartPolicy,
     /// 独立轮转日志策略。
     pub log_config: LogConfig,
@@ -183,6 +185,7 @@ impl ManagedTask {
             after: Vec::new(),
             readiness: None,
             if_not_running: kind == TaskKind::GuiApp,
+            retry_on_failure: false,
             restart_policy: RestartPolicy::default(),
             log_config: LogConfig::default(),
             source_path: None,
@@ -206,6 +209,7 @@ impl ManagedTask {
             "after": self.after,
             "readiness": self.readiness,
             "if_not_running": self.if_not_running,
+            "retry_on_failure": self.retry_on_failure,
             "restart_policy": self.restart_policy,
             "log_config": self.log_config,
         });

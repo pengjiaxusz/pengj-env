@@ -72,7 +72,7 @@ impl ProcessProbe for NoopProcessProbe {
     }
 }
 
-/// 宿主操作系统进程探测器（Linux 扫描 `/proc/<pid>/comm`，其他平台安全回退为未运行）。
+/// 宿主操作系统进程探测器（Linux 扫描 `/proc/<pid>/comm`，Windows 调用无窗 `tasklist.exe`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostProcessProbe;
 
@@ -92,12 +92,60 @@ impl ProcessProbe for HostProcessProbe {
         {
             is_process_running_linux(target_name)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            is_process_running_windows(target_name)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = target_name;
             false
         }
     }
+}
+
+/// 解析 Windows `tasklist /FO CSV /NH` 输出，精确匹配第一列镜像名（大小写不敏感）。
+#[cfg(any(target_os = "windows", test))]
+fn parse_tasklist_csv_match(stdout: &str, image_name: &str) -> bool {
+    stdout.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('"') else {
+            return false;
+        };
+        let Some(end) = rest.find('"') else {
+            return false;
+        };
+        rest[..end].eq_ignore_ascii_case(image_name)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn is_process_running_windows(target_name: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let image_name = if target_name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+    {
+        target_name.to_owned()
+    } else {
+        format!("{target_name}.exe")
+    };
+
+    let Ok(output) = Command::new("tasklist.exe")
+        .args(["/FI", &format!("IMAGENAME eq {image_name}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_tasklist_csv_match(&stdout, &image_name)
 }
 
 #[cfg(target_os = "linux")]
@@ -442,12 +490,23 @@ where
     pub fn tick(&mut self) -> Result<(), CoreError> {
         let now = self.clock.now_ms();
 
-        // 第一阶段：轮询所有正在运行的子进程退出状态
+        // 第一阶段：轮询所有正在运行的子进程退出状态，并巡检已接管的外部 Daemon 存活状态
         let names = self.order.clone();
         for name in &names {
+            let external_daemon_stopped = self.entries.get(name).is_some_and(|entry| {
+                entry.task.kind == TaskKind::Daemon
+                    && entry.state == TaskState::AlreadyRunning
+                    && !self.is_external_daemon_alive(&entry.task)
+            });
+
             let Some(entry) = self.entries.get_mut(name) else {
                 continue;
             };
+            if external_daemon_stopped {
+                entry.state = TaskState::Pending;
+                entry.next_restart_at_ms = None;
+                continue;
+            }
             if entry.state != TaskState::Running {
                 continue;
             }
@@ -484,12 +543,17 @@ where
                 continue;
             }
 
-            // GuiApp 单实例防重：若当前会话已运行同名程序则跳过拉起
-            if entry.task.kind == TaskKind::GuiApp
-                && entry.task.if_not_running
-                && self.probe.is_running(&entry.task)
-            {
+            // GuiApp 与启用 if_not_running 的 Daemon 单实例防重：外部已运行时安全跳过拉起
+            let already_running = match entry.task.kind {
+                TaskKind::GuiApp => entry.task.if_not_running && self.probe.is_running(&entry.task),
+                TaskKind::Daemon => {
+                    entry.task.if_not_running && self.is_external_daemon_alive(&entry.task)
+                }
+                TaskKind::OneshotScript => false,
+            };
+            if already_running {
                 entry.state = TaskState::AlreadyRunning;
+                entry.next_restart_at_ms = None;
                 continue;
             }
 
@@ -583,7 +647,7 @@ where
                     matches!(dep.state, TaskState::Running | TaskState::AlreadyRunning)
                 }
                 TaskKind::Daemon => {
-                    if dep.state != TaskState::Running {
+                    if !matches!(dep.state, TaskState::Running | TaskState::AlreadyRunning) {
                         false
                     } else if let Some(probe) = &dep.task.readiness {
                         self.readiness.check(probe)
@@ -598,6 +662,45 @@ where
         }
         true
     }
+
+    /// 检查外部启动的 `Daemon` 是否仍在运行（优先 `readiness` 端口探测，其次进程名探测）。
+    fn is_external_daemon_alive(&self, task: &ManagedTask) -> bool {
+        if let Some(probe) = &task.readiness
+            && self.readiness.check(probe)
+        {
+            return true;
+        }
+        self.probe.is_running(task)
+    }
+}
+
+fn schedule_backoff(entry: &mut ManagedEntry, now_ms: u64) {
+    let lived_ms = entry
+        .started_at_ms
+        .map(|start| now_ms.saturating_sub(start))
+        .unwrap_or(0);
+    let policy = &entry.task.restart_policy;
+
+    if lived_ms >= policy.stable_window_ms {
+        entry.consecutive_failures = 0;
+    }
+
+    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+    if policy.max_consecutive_failures > 0
+        && entry.consecutive_failures >= policy.max_consecutive_failures
+    {
+        entry.state = TaskState::CircuitOpen;
+        entry.next_restart_at_ms = None;
+        return;
+    }
+
+    let shift = entry.consecutive_failures.saturating_sub(1).min(16);
+    let backoff = policy
+        .initial_backoff_ms
+        .saturating_mul(1u64 << shift)
+        .min(policy.max_backoff_ms);
+    entry.next_restart_at_ms = Some(now_ms.saturating_add(backoff));
+    entry.state = TaskState::Backoff;
 }
 
 fn handle_exit(entry: &mut ManagedEntry, outcome: ExitOutcome, now_ms: u64) {
@@ -607,37 +710,18 @@ fn handle_exit(entry: &mut ManagedEntry, outcome: ExitOutcome, now_ms: u64) {
             entry.state = TaskState::Stopped;
         }
         TaskKind::OneshotScript => {
-            entry.state = if outcome.success {
-                TaskState::Succeeded
+            if outcome.success {
+                entry.consecutive_failures = 0;
+                entry.next_restart_at_ms = None;
+                entry.state = TaskState::Succeeded;
+            } else if entry.task.retry_on_failure {
+                schedule_backoff(entry, now_ms);
             } else {
-                TaskState::Failed
-            };
+                entry.state = TaskState::Failed;
+            }
         }
         TaskKind::Daemon => {
-            let lived_ms = entry
-                .started_at_ms
-                .map(|start| now_ms.saturating_sub(start))
-                .unwrap_or(0);
-            let policy = &entry.task.restart_policy;
-
-            if lived_ms >= policy.stable_window_ms {
-                entry.consecutive_failures = 0;
-            }
-
-            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-            if entry.consecutive_failures >= policy.max_consecutive_failures {
-                entry.state = TaskState::CircuitOpen;
-                entry.next_restart_at_ms = None;
-                return;
-            }
-
-            let shift = entry.consecutive_failures.saturating_sub(1).min(16);
-            let backoff = policy
-                .initial_backoff_ms
-                .saturating_mul(1u64 << shift)
-                .min(policy.max_backoff_ms);
-            entry.next_restart_at_ms = Some(now_ms.saturating_add(backoff));
-            entry.state = TaskState::Backoff;
+            schedule_backoff(entry, now_ms);
         }
     }
 }
@@ -861,5 +945,157 @@ mod tests {
         assert_eq!(report.removed.len(), 2);
         // 仅 drop-daemon 被终止，drop-gui 不强杀用户窗口
         assert_eq!(terminated.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn daemon_with_zero_max_failures_never_opens_circuit() {
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        spawner.set_exit(
+            "dagu-all",
+            Some(ExitOutcome {
+                code: Some(1),
+                success: false,
+            }),
+        );
+
+        let mut daemon = ManagedTask::new("dagu-all", "dagu", TaskKind::Daemon);
+        daemon.restart_policy.max_consecutive_failures = 0;
+        daemon.restart_policy.initial_backoff_ms = 1_000;
+        daemon.restart_policy.max_backoff_ms = 4_000;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+
+        let mut cursor = 1_000u64;
+        for attempt in 1..=6 {
+            now.store(cursor, Ordering::SeqCst);
+            sup.tick().expect("launch");
+            sup.tick().expect("observe exit");
+            let snap = &sup.snapshots()[0];
+            assert_eq!(snap.state, TaskState::Backoff);
+            assert_eq!(snap.consecutive_failures, attempt);
+            let next_at = snap.next_restart_at_ms.expect("next restart deadline");
+            assert!(next_at - cursor <= 4_000);
+            cursor = next_at;
+        }
+    }
+
+    #[test]
+    fn oneshot_with_retry_on_failure_retries_until_succeeded_and_unblocks_daemon() {
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        spawner.set_exit(
+            "ensure-dagu",
+            Some(ExitOutcome {
+                code: Some(1),
+                success: false,
+            }),
+        );
+
+        let mut ensure = ManagedTask::new("ensure-dagu", "pwsh", TaskKind::OneshotScript);
+        ensure.retry_on_failure = true;
+        ensure.restart_policy.initial_backoff_ms = 1_000;
+        ensure.restart_policy.max_consecutive_failures = 0;
+
+        let mut daemon = ManagedTask::new("dagu-all", "dagu", TaskKind::Daemon);
+        daemon.after = vec![String::from("ensure-dagu")];
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![ensure, daemon]))
+            .expect("reconcile");
+
+        // 首次安装失败进入 Backoff，下游 Daemon 保持 Pending
+        sup.tick().expect("tick 1");
+        sup.tick().expect("tick 2");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Backoff);
+        assert_eq!(sup.snapshots()[1].state, TaskState::Pending);
+
+        // 下一次重试成功进入 Succeeded，并立即解锁下游 Daemon
+        sup.spawner.set_exit(
+            "ensure-dagu",
+            Some(ExitOutcome {
+                code: Some(0),
+                success: true,
+            }),
+        );
+        now.store(2_000, Ordering::SeqCst);
+        sup.tick().expect("tick 3");
+        sup.tick().expect("tick 4");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Succeeded);
+        assert_eq!(sup.snapshots()[1].state, TaskState::Running);
+    }
+
+    #[test]
+    fn daemon_if_not_running_detects_external_instance_and_takes_over_after_exit() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DynamicProbe(Arc<AtomicBool>);
+        impl ProcessProbe for DynamicProbe {
+            fn is_running(&self, _task: &ManagedTask) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        let (clock, _now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+        let external_alive = Arc::new(AtomicBool::new(true));
+
+        let mut daemon = ManagedTask::new("dagu-all", "dagu", TaskKind::Daemon);
+        daemon.if_not_running = true;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            DynamicProbe(Arc::clone(&external_alive)),
+            StaticReadiness(false),
+        );
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+
+        // 外部已有实例在运行：不重复拉起，标记 AlreadyRunning
+        sup.tick().expect("tick 1");
+        assert_eq!(sup.snapshots()[0].state, TaskState::AlreadyRunning);
+        assert!(spawn_counts.lock().expect("lock").is_empty());
+
+        // 外部实例退出后，下一次 tick 自动接管并拉起
+        external_alive.store(false, Ordering::SeqCst);
+        sup.tick().expect("tick 2");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts
+                .lock()
+                .expect("lock")
+                .get("dagu-all")
+                .copied(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn parses_windows_tasklist_csv_image_name_case_insensitively() {
+        let sample = ""dagu.exe","108448","Console","1","42,100 K"
+"pwsh.exe","1234","Console","1","90,000 K"
+";
+        assert!(parse_tasklist_csv_match(sample, "DAGU.EXE"));
+        assert!(!parse_tasklist_csv_match(sample, "other.exe"));
+        assert!(!parse_tasklist_csv_match(
+            "INFO: No tasks are running which match the specified criteria.
+",
+            "dagu.exe"
+        ));
     }
 }

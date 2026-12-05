@@ -180,6 +180,8 @@ struct RawTaskSpec {
     #[serde(default)]
     pub if_not_running: Option<bool>,
     #[serde(default)]
+    pub retry_on_failure: bool,
+    #[serde(default)]
     pub os: Vec<PlatformKind>,
     #[serde(default)]
     pub hosts: Vec<String>,
@@ -533,6 +535,7 @@ fn build_managed_task(
         after: spec.after,
         readiness,
         if_not_running: spec.if_not_running.unwrap_or(spec.kind == TaskKind::GuiApp),
+        retry_on_failure: spec.retry_on_failure,
         restart_policy,
         log_config,
         source_path: Some(source_path),
@@ -1005,5 +1008,57 @@ roots = ["%GUI%"]
             loaded.expansion_vars.get("APPS_DIR").map(String::as_str),
             Some(format!("{gui_str}/sub").as_str())
         );
+    }
+
+    #[test]
+    fn parses_retry_on_failure_daemon_takeover_and_unlimited_restart_policy() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let config_toml = r#"
+[[tasks]]
+name = "ensure-tool"
+command = "pwsh"
+args = ["-Command", "exit 0"]
+kind = "oneshot_script"
+retry_on_failure = true
+
+[tasks.restart]
+initial_backoff = "2s"
+max_backoff = "60s"
+max_consecutive_failures = 0
+
+[[tasks]]
+name = "tool-daemon"
+command = "dagu"
+args = ["start-all"]
+kind = "daemon"
+after = ["ensure-tool"]
+if_not_running = true
+ready_tcp = "127.0.0.1:8080"
+
+[tasks.restart]
+max_consecutive_failures = 0
+"#;
+        fs::write(tmp.path().join("config.toml"), config_toml).expect("write config");
+
+        let ctx = LoadContext {
+            platform: PlatformKind::Windows,
+            hostname: String::from("pc1"),
+            env_vars: BTreeMap::new(),
+            extra_profiles: Vec::new(),
+            config_dir: tmp.path().to_path_buf(),
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: tmp.path().to_path_buf(),
+        };
+
+        let loaded = load_from_dir(&ctx).expect("load config");
+        let ensure = loaded.find_task("ensure-tool").expect("ensure task");
+        assert!(ensure.retry_on_failure);
+        assert_eq!(ensure.restart_policy.max_consecutive_failures, 0);
+        assert_eq!(ensure.restart_policy.initial_backoff_ms, 2_000);
+        assert_eq!(ensure.restart_policy.max_backoff_ms, 60_000);
+
+        let daemon = loaded.find_task("tool-daemon").expect("daemon task");
+        assert!(daemon.if_not_running);
+        assert_eq!(daemon.restart_policy.max_consecutive_failures, 0);
     }
 }
