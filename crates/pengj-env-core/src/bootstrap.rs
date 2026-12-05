@@ -63,8 +63,15 @@ pub struct SystemCommandExecutor;
 
 impl CommandExecutor for SystemCommandExecutor {
     fn run(&self, cmd: &CommandInvocation) -> Result<CommandOutput, CoreError> {
-        let output = Command::new(&cmd.program)
-            .args(&cmd.args)
+        let mut command = Command::new(&cmd.program);
+        command.args(&cmd.args);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command
             .output()
             .map_err(|err| {
                 CoreError::Process(format!(
@@ -267,7 +274,8 @@ fn execute_windows_install(
     executor: &dyn CommandExecutor,
 ) -> Result<BootstrapExecutionReport, CoreError> {
     let bin = opts.binary_path.display();
-    let agent_task_run = format!("\"{bin}\" agent");
+    // 使用 Windows 原生无头宿主 conhost.exe --headless，杜绝登录与后台拉起时弹出控制台黑框
+    let agent_task_run = format!("conhost.exe --headless \"{bin}\" agent");
 
     let mut commands = vec![CommandInvocation::new(
         "schtasks.exe",
@@ -553,7 +561,7 @@ mod tests {
                     "/TN",
                     WINDOWS_AGENT_TASK_NAME,
                     "/TR",
-                    "\"C:\\Tools\\pengj-env.exe\" agent",
+                    "conhost.exe --headless \"C:\\Tools\\pengj-env.exe\" agent",
                     "/SC",
                     "ONLOGON",
                     "/RL",
