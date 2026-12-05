@@ -4,6 +4,8 @@
 //! 并在无后台运行时自动进入 `OfflineFallback` 离线只读模式；默认启动原生跨平台窗口，
 //! `--headless-check` 用于无显示服务器的 CI 布局几何校验。
 
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;

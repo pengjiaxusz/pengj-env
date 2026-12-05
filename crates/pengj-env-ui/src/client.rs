@@ -532,8 +532,8 @@ impl ControlPlaneClient for LocalControlPlaneClient {
 
     fn start_agent(&self) -> Result<String, String> {
         let cli_bin = Self::resolve_cli_binary();
-        let child = Command::new(&cli_bin)
-            .arg("agent")
+        let mut cmd = Command::new(&cli_bin);
+        cmd.arg("agent")
             .arg("--config")
             .arg(&self.config_dir)
             .arg("--state-dir")
@@ -542,7 +542,15 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             .arg(&self.agent_endpoint)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // Windows 后台拉起用户态 Agent 时隐藏控制台窗口，杜绝闪黑框
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd
             .spawn()
             .map_err(|err| format!("failed to launch `{}` agent: {err}", cli_bin.display()))?;
         Ok(format!(

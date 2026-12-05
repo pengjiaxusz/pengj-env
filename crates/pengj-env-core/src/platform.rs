@@ -153,7 +153,7 @@ pub fn build_bootstrap_plan(platform: PlatformKind, binary_path: &Path) -> Boots
                     name: String::from("windows-user-agent-task"),
                     target_path: None,
                     content_or_command: format!(
-                        "schtasks.exe /Create /TN \"\\pengj-env\\Agent\" /TR \"\\\"{bin}\\\" agent\" /SC ONLOGON /RL LIMITED /F"
+                        "schtasks.exe /Create /TN \"\\pengj-env\\Agent\" /TR \"conhost.exe --headless \\\"{bin}\\\" agent\" /SC ONLOGON /RL LIMITED /F"
                     ),
                 },
             ],
@@ -234,6 +234,11 @@ mod tests {
             win.install_steps[1]
                 .content_or_command
                 .contains("/RL LIMITED")
+        );
+        assert!(
+            win.install_steps[1]
+                .content_or_command
+                .contains("conhost.exe --headless")
         );
 
         let linux =
