@@ -1076,25 +1076,21 @@ mod tests {
         sup.tick().expect("tick 2");
         assert_eq!(sup.snapshots()[0].state, TaskState::Running);
         assert_eq!(
-            spawn_counts
-                .lock()
-                .expect("lock")
-                .get("dagu-all")
-                .copied(),
+            spawn_counts.lock().expect("lock").get("dagu-all").copied(),
             Some(1)
         );
     }
 
     #[test]
     fn parses_windows_tasklist_csv_image_name_case_insensitively() {
-        let sample = ""dagu.exe","108448","Console","1","42,100 K"
-"pwsh.exe","1234","Console","1","90,000 K"
-";
+        let sample = concat!(
+            "\"dagu.exe\",\"108448\",\"Console\",\"1\",\"42,100 K\"\r\n",
+            "\"pwsh.exe\",\"1234\",\"Console\",\"1\",\"90,000 K\"\r\n"
+        );
         assert!(parse_tasklist_csv_match(sample, "DAGU.EXE"));
         assert!(!parse_tasklist_csv_match(sample, "other.exe"));
         assert!(!parse_tasklist_csv_match(
-            "INFO: No tasks are running which match the specified criteria.
-",
+            "INFO: No tasks are running which match the specified criteria.\r\n",
             "dagu.exe"
         ));
     }
