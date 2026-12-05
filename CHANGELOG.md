@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/pengjiaxusz/pengj-env/compare/v0.8.0...v0.8.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **windows:** 消除后台 Agent、计划任务与桌面客户端的控制台弹窗 ([#64](https://github.com/pengjiaxusz/pengj-env/issues/64)) ([ed5850d](https://github.com/pengjiaxusz/pengj-env/commit/ed5850d708fe646194a262f0142b3d955761440b))
+
 ## [0.8.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.7.0...v0.8.0) (2026-12-05)
 
 
