@@ -3,19 +3,21 @@
 //! 本模块使用 `unbound_ui::NavigationShell` 与 `unbound_ui::UiCanvas` 绘制
 //! Tasks / Logs / Config & Plan / Bootstrap / System & Updates 五页视图：
 //! - 左侧导航栏使用正式 `NavigationView`（支持 `Auto` 响应式展开/折叠与弹簧动效），
-//!   使用内置 `ShellIcon` 矢量图标，开启 Mica 云母时保持导航轨透明透出系统材质；
+//!   使用内置 `FluentIcon` 矢量图标，开启 Mica 云母时保持导航轨透明透出系统材质；
 //! - 右侧主内容区直接复用 `NavigationShell` 自带的 Win11 圆角内容卡片与 28px 页头，
 //!   避免叠加双层卡片边框或重复绘制标题；
 //! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
+use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::{PrivilegeLevel, RuntimeScope};
 use unbound_ui::{
     NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
-    NavigationViewMenuItem, NavigationViewPaneDisplayMode, Rect, ShellIcon, Token, UiCanvas, Vec2,
+    NavigationViewMenuItem, NavigationViewPaneDisplayMode, Rect, FluentIcon, Token, UiCanvas, Vec2,
 };
 
+use crate::client::BootstrapOperation;
 use crate::state::{
     ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, ThemeMode, UiState,
 };
@@ -70,8 +72,8 @@ pub enum HitAction {
     ToggleLogsErrorsOnly,
     RefreshLogs,
     ValidateConfig,
-    SetBootstrapScope(bool),
-    PreviewBootstrap { install: bool },
+    SetBootstrapMode(BootstrapMode),
+    PreviewBootstrap { op: BootstrapOperation },
     CheckUpdate,
     DryRunSelfUpdate,
     SetEnvScope(EnvScope),
@@ -144,10 +146,10 @@ fn theme_footer_label(theme: ThemeMode) -> &'static str {
     }
 }
 
-const fn theme_footer_icon(theme: ThemeMode) -> ShellIcon {
+const fn theme_footer_icon(theme: ThemeMode) -> FluentIcon {
     match theme {
-        ThemeMode::Dark => ShellIcon::Moon,
-        ThemeMode::Light => ShellIcon::Sun,
+        ThemeMode::Dark => FluentIcon::Moon,
+        ThemeMode::Light => FluentIcon::Sun,
     }
 }
 
@@ -170,25 +172,25 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
 pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
     let menu_items = vec![
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_TASKS, "Tasks").with_icon(ShellIcon::Layers),
+            NavigationViewItem::new(NAV_ID_TASKS, "Tasks").with_icon(FluentIcon::Layers),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_icon(ShellIcon::DetailsView),
+            NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_icon(FluentIcon::DetailsView),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_ENV, "Env Sync").with_icon(ShellIcon::Grid),
+            NavigationViewItem::new(NAV_ID_ENV, "Env Sync").with_icon(FluentIcon::Grid),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_SHIMS, "App Shims").with_icon(ShellIcon::Play),
+            NavigationViewItem::new(NAV_ID_SHIMS, "App Shims").with_icon(FluentIcon::Play),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_CONFIG, "Config & Plan").with_icon(ShellIcon::Documents),
+            NavigationViewItem::new(NAV_ID_CONFIG, "Config & Plan").with_icon(FluentIcon::Documents),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_BOOTSTRAP, "Bootstrap").with_icon(ShellIcon::Package),
+            NavigationViewItem::new(NAV_ID_BOOTSTRAP, "Bootstrap").with_icon(FluentIcon::Package),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_SYSTEM, "System").with_icon(ShellIcon::Settings),
+            NavigationViewItem::new(NAV_ID_SYSTEM, "System").with_icon(FluentIcon::Settings),
         ),
     ];
     let footer_items = vec![NavigationViewMenuItem::Item(
@@ -603,52 +605,94 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "User",
-                56.0,
-                !state.bootstrap_system_scope,
+                48.0,
+                state.bootstrap_mode == BootstrapMode::User,
                 false,
-                HitAction::SetBootstrapScope(false),
+                HitAction::SetBootstrapMode(BootstrapMode::User),
             );
             push_left(
                 &mut buttons,
                 &mut x,
                 "System",
+                62.0,
+                state.bootstrap_mode == BootstrapMode::System,
+                false,
+                HitAction::SetBootstrapMode(BootstrapMode::System),
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Both",
+                48.0,
+                state.bootstrap_mode == BootstrapMode::Both,
+                false,
+                HitAction::SetBootstrapMode(BootstrapMode::Both),
+            );
+            x += 6.0;
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Preview",
                 68.0,
-                state.bootstrap_system_scope,
-                false,
-                HitAction::SetBootstrapScope(true),
-            );
-            x += 8.0;
-            push_left(
-                &mut buttons,
-                &mut x,
-                "Preview Install",
-                118.0,
                 false,
                 false,
-                HitAction::PreviewBootstrap { install: true },
-            );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "Preview Remove",
-                124.0,
-                false,
-                false,
-                HitAction::PreviewBootstrap { install: false },
+                HitAction::PreviewBootstrap {
+                    op: BootstrapOperation::Install,
+                },
             );
 
             let install_action = ConfirmAction::InstallBootstrap {
-                system_scope: state.bootstrap_system_scope,
+                mode: state.bootstrap_mode,
             };
             let uninstall_action = ConfirmAction::UninstallBootstrap {
-                system_scope: state.bootstrap_system_scope,
+                mode: state.bootstrap_mode,
+            };
+            let start_action = ConfirmAction::StartBootstrap {
+                mode: state.bootstrap_mode,
+            };
+            let stop_action = ConfirmAction::StopBootstrap {
+                mode: state.bootstrap_mode,
             };
             let install_confirm = state.pending_confirm == Some(install_action);
             let uninstall_confirm = state.pending_confirm == Some(uninstall_action);
+            let start_confirm = state.pending_confirm == Some(start_action);
+            let stop_confirm = state.pending_confirm == Some(stop_action);
 
             let mut rx = right_edge;
-            let un_w = if uninstall_confirm { 126.0 } else { 90.0 };
-            if rx - un_w >= x + 8.0 {
+            let stop_w = if stop_confirm { 98.0 } else { 56.0 };
+            if rx - stop_w >= x + 6.0 {
+                rx -= stop_w;
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(rx, y, stop_w, TOOLBAR_HEIGHT),
+                    label: if stop_confirm {
+                        String::from("Confirm Stop")
+                    } else {
+                        String::from("Stop")
+                    },
+                    active: stop_confirm,
+                    danger: true,
+                    action: HitAction::RequestConfirm(stop_action),
+                });
+                rx -= gap;
+            }
+            let start_w = if start_confirm { 102.0 } else { 58.0 };
+            if rx - start_w >= x + 6.0 {
+                rx -= start_w;
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(rx, y, start_w, TOOLBAR_HEIGHT),
+                    label: if start_confirm {
+                        String::from("Confirm Start")
+                    } else {
+                        String::from("Start")
+                    },
+                    active: true,
+                    danger: false,
+                    action: HitAction::RequestConfirm(start_action),
+                });
+                rx -= gap;
+            }
+            let un_w = if uninstall_confirm { 112.0 } else { 78.0 };
+            if rx - un_w >= x + 6.0 {
                 rx -= un_w;
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, un_w, TOOLBAR_HEIGHT),
@@ -663,8 +707,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 });
                 rx -= gap;
             }
-            let in_w = if install_confirm { 122.0 } else { 80.0 };
-            if rx - in_w >= x + 8.0 {
+            let in_w = if install_confirm { 112.0 } else { 66.0 };
+            if rx - in_w >= x + 6.0 {
                 rx -= in_w;
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, in_w, TOOLBAR_HEIGHT),
@@ -673,7 +717,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     } else {
                         String::from("Install")
                     },
-                    active: true,
+                    active: install_confirm,
                     danger: false,
                     action: HitAction::RequestConfirm(install_action),
                 });
@@ -1268,18 +1312,36 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
 }
 
 fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+    let mode_label = match state.bootstrap_mode {
+        BootstrapMode::User => "User (scheduled task / user unit)",
+        BootstrapMode::System => "System (Windows Service / system unit)",
+        BootstrapMode::Both => "Both (User + System)",
+    };
     let mut rows: Vec<(String, bool)> = vec![(
-        format!(
-            "Target Scope: {}  |  Default Plan Steps: {}",
-            if state.bootstrap_system_scope {
-                "System (elevated)"
-            } else {
-                "User (session)"
-            },
-            state.bootstrap_step_count
-        ),
+        format!("Selected Mode: {mode_label}  |  Install registers only; click Start to run"),
         false,
     )];
+
+    if let Some(st) = &state.bootstrap_status {
+        let user_state = match (st.user.installed, st.user.running) {
+            (true, true) => "Installed · Running",
+            (true, false) => "Installed · Stopped",
+            (false, _) => "Not Installed",
+        };
+        let sys_state = match (st.system.installed, st.system.running) {
+            (true, true) => "Installed · Running",
+            (true, false) => "Installed · Stopped",
+            (false, _) => "Not Installed",
+        };
+        rows.push((
+            format!("User Mode ({}): {user_state}", st.user.unit_name),
+            !st.user.installed,
+        ));
+        rows.push((
+            format!("System Mode ({}): {sys_state}", st.system.unit_name),
+            !st.system.installed,
+        ));
+    }
 
     if let Some(preview) = &state.bootstrap_preview {
         for line in &preview.lines {
@@ -1288,7 +1350,7 @@ fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'
     } else if state.bootstrap_steps.is_empty() {
         rows.push((
             String::from(
-                "Click Preview Install or Preview Remove to inspect OS bootstrap actions.",
+                "Click Preview to inspect actions, Install to register, and Start to launch.",
             ),
             false,
         ));

@@ -289,7 +289,7 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
             &mut b,
             &[
                 format!("Bootstrap Steps: {}", state.bootstrap_step_count),
-                format!("System Scope: {}", state.bootstrap_system_scope),
+                format!("Bootstrap Mode: {}", state.bootstrap_mode.as_str()),
             ],
             list_rect,
             colors,
@@ -595,6 +595,7 @@ mod tests {
                     validation_error: None,
                 },
                 bootstrap_steps: Vec::new(),
+                bootstrap_status: None,
                 plan_items: Vec::new(),
                 doctor: DoctorSummary {
                     version: String::from("0.5.1"),

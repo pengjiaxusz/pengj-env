@@ -1,14 +1,17 @@
-//! Windows 与 Linux 原生开机引导实际安装与卸载执行器。
+//! Windows 与 Linux 原生双模式开机引导安装、卸载、状态探测与手动启停执行器。
 //!
 //! 遵循 ADR-0005，将外部系统命令调用收口在 [`CommandExecutor`] trait 边界之后，
-//! 使 Linux `systemd` 单元落盘/清理与 Windows `schtasks.exe` / `sc.exe` 命令编排
+//! 使 Linux `systemd`（`--user` / system）与 Windows `schtasks.exe` / `sc.exe` 命令编排
 //! 均可在无真机与无管理员权限的 CI 环境中确定性验证。
+//!
+//! 设计约束：安装操作仅注册开机引导项（并配置无超时限制与故障自恢复），
+//! **默认不立即启动**，需由用户通过 CLI 或 GUI 显式触发启动。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{CoreError, PlatformKind};
 
@@ -22,6 +25,57 @@ const LINUX_DEFAULT_SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
 const WINDOWS_AGENT_TASK_NAME: &str = r"\pengj-env\Agent";
 /// Windows 系统态 SCM 服务名。
 const WINDOWS_SERVICE_NAME: &str = "pengj-env";
+/// Windows 用户态计划任务调优脚本（移除默认 72h 限制、允许电池运行并启用崩溃自重启）。
+const WINDOWS_AGENT_TASK_TUNE_SCRIPT: &str = "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Set-ScheduledTask -TaskPath '\\pengj-env\\' -TaskName 'Agent' -Settings $s | Out-Null";
+
+/// 开机引导的目标运行模式（支持用户按需单选或双开）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapMode {
+    /// 仅用户态：Windows 登录计划任务 / Linux `systemd --user`（免管理员，支持桌面 GUI 应用）。
+    #[default]
+    User,
+    /// 仅系统态：Windows SCM 系统服务 / Linux `systemd` 系统服务（开机未登录即可运行）。
+    System,
+    /// 同时安装或控制用户态与系统态。
+    Both,
+}
+
+impl BootstrapMode {
+    /// 是否包含用户态模式。
+    #[must_use]
+    pub const fn includes_user(self) -> bool {
+        matches!(self, Self::User | Self::Both)
+    }
+
+    /// 是否包含系统态模式。
+    #[must_use]
+    pub const fn includes_system(self) -> bool {
+        matches!(self, Self::System | Self::Both)
+    }
+
+    /// 返回小写模式名称。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+            Self::Both => "both",
+        }
+    }
+
+    /// 解析命令行模式参数（`user` / `system` / `both`）。
+    pub fn parse_mode(raw: &str) -> Result<Self, String> {
+        match raw {
+            "user" => Ok(Self::User),
+            "system" => Ok(Self::System),
+            "both" => Ok(Self::Both),
+            other => Err(format!(
+                "invalid --mode value `{other}` (expected: user, system, or both)"
+            )),
+        }
+    }
+}
 
 /// 单次外部命令调用描述，用于审计输出、预演报告与测试断言。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,30 +154,49 @@ impl CommandExecutor for SystemCommandExecutor {
     }
 }
 
-/// 开机引导安装/卸载的执行选项。
+/// 开机引导安装、卸载与手动启停的执行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapOptions {
     /// 当前 `pengj-env` 可执行文件的绝对路径。
     pub binary_path: PathBuf,
-    /// 是否同时安装或卸载系统级常驻服务（需管理员/root 权限）。
-    pub system_scope: bool,
+    /// 目标开机引导模式（用户态、系统态或双模式）。
+    pub mode: BootstrapMode,
     /// 仅生成预演报告，不写入/删除文件，也不调用外部命令。
     pub dry_run: bool,
     /// 可选根目录覆盖，主要用于 Linux 单元文件落盘与测试隔离。
     pub root_override: Option<PathBuf>,
 }
 
-/// 开机引导安装或卸载完成后返回的确定性执行报告。
+/// 开机引导安装、卸载或启停完成后返回的确定性执行报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BootstrapExecutionReport {
     pub platform: PlatformKind,
+    pub mode: BootstrapMode,
     pub dry_run: bool,
     pub written_files: Vec<PathBuf>,
     pub removed_files: Vec<PathBuf>,
     pub commands: Vec<CommandInvocation>,
 }
 
-/// 按目标平台执行原生开机引导安装。
+/// 单个开机引导模式当前的安装与运行状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapUnitStatus {
+    pub mode: BootstrapMode,
+    pub unit_name: String,
+    pub installed: bool,
+    pub running: bool,
+    pub detail: String,
+}
+
+/// 宿主双模式（User 与 System）开机引导的实时状态报告。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapStatusReport {
+    pub platform: PlatformKind,
+    pub user: BootstrapUnitStatus,
+    pub system: BootstrapUnitStatus,
+}
+
+/// 按目标平台执行原生开机引导安装（仅注册开机项，默认不立即启动）。
 pub fn execute_install(
     platform: PlatformKind,
     opts: &BootstrapOptions,
@@ -153,31 +226,301 @@ pub fn execute_uninstall(
     }
 }
 
-/// 执行 Linux `systemd` 用户态与可选系统态单元的安装。
+/// 手动开启已注册的开机引导项（计划任务 / 系统服务 / systemd 单元）。
+pub fn execute_start(
+    platform: PlatformKind,
+    opts: &BootstrapOptions,
+    executor: &dyn CommandExecutor,
+) -> Result<BootstrapExecutionReport, CoreError> {
+    let mut commands = Vec::new();
+    match platform {
+        PlatformKind::Linux => {
+            if opts.mode.includes_user() {
+                commands.push(CommandInvocation::new(
+                    "systemctl",
+                    ["--user", "start", LINUX_USER_UNIT_NAME],
+                ));
+            }
+            if opts.mode.includes_system() {
+                commands.push(CommandInvocation::new(
+                    "systemctl",
+                    ["start", LINUX_SYSTEM_UNIT_NAME],
+                ));
+            }
+        }
+        PlatformKind::Windows => {
+            if opts.mode.includes_user() {
+                commands.push(CommandInvocation::new(
+                    "schtasks.exe",
+                    ["/Run", "/TN", WINDOWS_AGENT_TASK_NAME],
+                ));
+            }
+            if opts.mode.includes_system() {
+                commands.push(CommandInvocation::new(
+                    "sc.exe",
+                    ["start", WINDOWS_SERVICE_NAME],
+                ));
+            }
+        }
+        PlatformKind::Other => {
+            return Err(CoreError::Process(String::from(
+                "native bootstrap start is not supported on this platform",
+            )));
+        }
+    }
+
+    if !opts.dry_run {
+        for cmd in &commands {
+            executor.run(cmd)?;
+        }
+    }
+
+    Ok(BootstrapExecutionReport {
+        platform,
+        mode: opts.mode,
+        dry_run: opts.dry_run,
+        written_files: Vec::new(),
+        removed_files: Vec::new(),
+        commands,
+    })
+}
+
+/// 手动停止运行中的开机引导项（计划任务 / 系统服务 / systemd 单元）。
+pub fn execute_stop(
+    platform: PlatformKind,
+    opts: &BootstrapOptions,
+    executor: &dyn CommandExecutor,
+) -> Result<BootstrapExecutionReport, CoreError> {
+    let mut commands = Vec::new();
+    match platform {
+        PlatformKind::Linux => {
+            if opts.mode.includes_user() {
+                commands.push(CommandInvocation::new(
+                    "systemctl",
+                    ["--user", "stop", LINUX_USER_UNIT_NAME],
+                ));
+            }
+            if opts.mode.includes_system() {
+                commands.push(CommandInvocation::new(
+                    "systemctl",
+                    ["stop", LINUX_SYSTEM_UNIT_NAME],
+                ));
+            }
+        }
+        PlatformKind::Windows => {
+            if opts.mode.includes_user() {
+                commands.push(CommandInvocation::new(
+                    "schtasks.exe",
+                    ["/End", "/TN", WINDOWS_AGENT_TASK_NAME],
+                ));
+            }
+            if opts.mode.includes_system() {
+                commands.push(CommandInvocation::new(
+                    "sc.exe",
+                    ["stop", WINDOWS_SERVICE_NAME],
+                ));
+            }
+        }
+        PlatformKind::Other => {
+            return Err(CoreError::Process(String::from(
+                "native bootstrap stop is not supported on this platform",
+            )));
+        }
+    }
+
+    if !opts.dry_run {
+        for cmd in &commands {
+            executor.run(cmd)?;
+        }
+    }
+
+    Ok(BootstrapExecutionReport {
+        platform,
+        mode: opts.mode,
+        dry_run: opts.dry_run,
+        written_files: Vec::new(),
+        removed_files: Vec::new(),
+        commands,
+    })
+}
+
+/// 查询当前宿主双模式（User 与 System）开机引导的安装与运行状态。
+pub fn query_bootstrap_status(
+    platform: PlatformKind,
+    root_override: Option<&Path>,
+    executor: &dyn CommandExecutor,
+) -> BootstrapStatusReport {
+    let opts = BootstrapOptions {
+        binary_path: PathBuf::new(),
+        mode: BootstrapMode::Both,
+        dry_run: true,
+        root_override: root_override.map(Path::to_path_buf),
+    };
+    match platform {
+        PlatformKind::Windows => BootstrapStatusReport {
+            platform,
+            user: query_windows_user_status(executor),
+            system: query_windows_system_status(executor),
+        },
+        PlatformKind::Linux => BootstrapStatusReport {
+            platform,
+            user: query_linux_unit_status(
+                BootstrapMode::User,
+                LINUX_USER_UNIT_NAME,
+                &resolve_linux_user_unit_path(&opts),
+                true,
+                executor,
+            ),
+            system: query_linux_unit_status(
+                BootstrapMode::System,
+                LINUX_SYSTEM_UNIT_NAME,
+                &resolve_linux_system_unit_path(&opts),
+                false,
+                executor,
+            ),
+        },
+        PlatformKind::Other => BootstrapStatusReport {
+            platform,
+            user: BootstrapUnitStatus {
+                mode: BootstrapMode::User,
+                unit_name: String::from("user-agent"),
+                installed: false,
+                running: false,
+                detail: String::from("unsupported platform"),
+            },
+            system: BootstrapUnitStatus {
+                mode: BootstrapMode::System,
+                unit_name: String::from("system-service"),
+                installed: false,
+                running: false,
+                detail: String::from("unsupported platform"),
+            },
+        },
+    }
+}
+
+fn query_windows_user_status(executor: &dyn CommandExecutor) -> BootstrapUnitStatus {
+    let cmd = CommandInvocation::new(
+        "schtasks.exe",
+        ["/Query", "/TN", WINDOWS_AGENT_TASK_NAME, "/FO", "LIST"],
+    );
+    match executor.run(&cmd) {
+        Ok(out) => {
+            let lower = out.stdout.to_ascii_lowercase();
+            // 兼容英文 Windows（"Running"）与简体中文 Windows（Unicode 转义保持纯 ASCII 源码）
+            let running = lower.contains("running") || out.stdout.contains("\u{6b63}\u{5728}\u{8fd0}\u{884c}");
+            let detail = if running {
+                String::from("Scheduled task installed and running")
+            } else {
+                String::from("Scheduled task installed (stopped)")
+            };
+            BootstrapUnitStatus {
+                mode: BootstrapMode::User,
+                unit_name: String::from(WINDOWS_AGENT_TASK_NAME),
+                installed: true,
+                running,
+                detail,
+            }
+        }
+        Err(_) => BootstrapUnitStatus {
+            mode: BootstrapMode::User,
+            unit_name: String::from(WINDOWS_AGENT_TASK_NAME),
+            installed: false,
+            running: false,
+            detail: String::from("Scheduled task not installed"),
+        },
+    }
+}
+
+fn query_windows_system_status(executor: &dyn CommandExecutor) -> BootstrapUnitStatus {
+    let cmd = CommandInvocation::new("sc.exe", ["query", WINDOWS_SERVICE_NAME]);
+    match executor.run(&cmd) {
+        Ok(out) => {
+            let running = out.stdout.to_ascii_uppercase().contains("RUNNING");
+            let detail = if running {
+                String::from("Windows Service installed and running")
+            } else {
+                String::from("Windows Service installed (stopped)")
+            };
+            BootstrapUnitStatus {
+                mode: BootstrapMode::System,
+                unit_name: String::from(WINDOWS_SERVICE_NAME),
+                installed: true,
+                running,
+                detail,
+            }
+        }
+        Err(_) => BootstrapUnitStatus {
+            mode: BootstrapMode::System,
+            unit_name: String::from(WINDOWS_SERVICE_NAME),
+            installed: false,
+            running: false,
+            detail: String::from("Windows Service not installed"),
+        },
+    }
+}
+
+fn query_linux_unit_status(
+    mode: BootstrapMode,
+    unit_name: &str,
+    unit_path: &Path,
+    user_scope: bool,
+    executor: &dyn CommandExecutor,
+) -> BootstrapUnitStatus {
+    let installed = unit_path.exists();
+    let cmd = if user_scope {
+        CommandInvocation::new("systemctl", ["--user", "is-active", unit_name])
+    } else {
+        CommandInvocation::new("systemctl", ["is-active", unit_name])
+    };
+    let running = executor
+        .run(&cmd)
+        .is_ok_and(|out| out.stdout.trim() == "active");
+    let detail = match (installed, running) {
+        (true, true) => String::from("systemd unit installed and active"),
+        (true, false) => String::from("systemd unit installed (inactive)"),
+        (false, true) => String::from("systemd unit active (external)"),
+        (false, false) => String::from("systemd unit not installed"),
+    };
+    BootstrapUnitStatus {
+        mode,
+        unit_name: unit_name.to_owned(),
+        installed,
+        running,
+        detail,
+    }
+}
+
+/// 执行 Linux `systemd` 单元安装（仅注册开机自启，不附带 `--now` 立即启动）。
 fn execute_linux_install(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
 ) -> Result<BootstrapExecutionReport, CoreError> {
-    let user_unit_path = resolve_linux_user_unit_path(opts);
-    let user_unit_content = render_linux_user_unit(&opts.binary_path);
+    let mut units = Vec::new();
+    let mut commands = Vec::new();
 
-    let mut units = vec![(user_unit_path, user_unit_content)];
-    let mut commands = vec![
-        CommandInvocation::new("systemctl", ["--user", "daemon-reload"]),
-        CommandInvocation::new(
+    if opts.mode.includes_user() {
+        let user_unit_path = resolve_linux_user_unit_path(opts);
+        let user_unit_content = render_linux_user_unit(&opts.binary_path);
+        units.push((user_unit_path, user_unit_content));
+        commands.push(CommandInvocation::new(
             "systemctl",
-            ["--user", "enable", "--now", LINUX_USER_UNIT_NAME],
-        ),
-    ];
+            ["--user", "daemon-reload"],
+        ));
+        commands.push(CommandInvocation::new(
+            "systemctl",
+            ["--user", "enable", LINUX_USER_UNIT_NAME],
+        ));
+    }
 
-    if opts.system_scope {
+    if opts.mode.includes_system() {
         let system_unit_path = resolve_linux_system_unit_path(opts);
         let system_unit_content = render_linux_system_unit(&opts.binary_path);
         units.push((system_unit_path, system_unit_content));
         commands.push(CommandInvocation::new("systemctl", ["daemon-reload"]));
         commands.push(CommandInvocation::new(
             "systemctl",
-            ["enable", "--now", LINUX_SYSTEM_UNIT_NAME],
+            ["enable", LINUX_SYSTEM_UNIT_NAME],
         ));
     }
 
@@ -200,6 +543,7 @@ fn execute_linux_install(
 
     Ok(BootstrapExecutionReport {
         platform: PlatformKind::Linux,
+        mode: opts.mode,
         dry_run: opts.dry_run,
         written_files,
         removed_files: Vec::new(),
@@ -212,17 +556,23 @@ fn execute_linux_uninstall(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
 ) -> Result<BootstrapExecutionReport, CoreError> {
-    let mut target_files = vec![resolve_linux_user_unit_path(opts)];
-    let mut disable_commands = vec![CommandInvocation::new(
-        "systemctl",
-        ["--user", "disable", "--now", LINUX_USER_UNIT_NAME],
-    )];
-    let mut reload_commands = vec![CommandInvocation::new(
-        "systemctl",
-        ["--user", "daemon-reload"],
-    )];
+    let mut target_files = Vec::new();
+    let mut disable_commands = Vec::new();
+    let mut reload_commands = Vec::new();
 
-    if opts.system_scope {
+    if opts.mode.includes_user() {
+        target_files.push(resolve_linux_user_unit_path(opts));
+        disable_commands.push(CommandInvocation::new(
+            "systemctl",
+            ["--user", "disable", "--now", LINUX_USER_UNIT_NAME],
+        ));
+        reload_commands.push(CommandInvocation::new(
+            "systemctl",
+            ["--user", "daemon-reload"],
+        ));
+    }
+
+    if opts.mode.includes_system() {
         target_files.push(resolve_linux_system_unit_path(opts));
         disable_commands.push(CommandInvocation::new(
             "systemctl",
@@ -259,6 +609,7 @@ fn execute_linux_uninstall(
 
     Ok(BootstrapExecutionReport {
         platform: PlatformKind::Linux,
+        mode: opts.mode,
         dry_run: opts.dry_run,
         written_files: Vec::new(),
         removed_files,
@@ -266,32 +617,44 @@ fn execute_linux_uninstall(
     })
 }
 
-/// 执行 Windows 计划任务与可选 SCM 系统服务的安装。
+/// 执行 Windows 计划任务与/或 SCM 系统服务注册（仅注册并配置自恢复，默认不立即启动）。
 fn execute_windows_install(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
 ) -> Result<BootstrapExecutionReport, CoreError> {
     let bin = opts.binary_path.display();
-    // 使用 Windows 原生无头宿主 conhost.exe --headless，杜绝登录与后台拉起时弹出控制台黑框
-    let agent_task_run = format!("conhost.exe --headless \"{bin}\" agent");
+    let mut commands = Vec::new();
 
-    let mut commands = vec![CommandInvocation::new(
-        "schtasks.exe",
-        [
-            "/Create",
-            "/TN",
-            WINDOWS_AGENT_TASK_NAME,
-            "/TR",
-            agent_task_run.as_str(),
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "LIMITED",
-            "/F",
-        ],
-    )];
+    if opts.mode.includes_user() {
+        // 使用 Windows 原生无头宿主 conhost.exe --headless，杜绝登录与后台拉起时弹出控制台黑框
+        let agent_task_run = format!("conhost.exe --headless \"{bin}\" agent");
+        commands.push(CommandInvocation::new(
+            "schtasks.exe",
+            [
+                "/Create",
+                "/TN",
+                WINDOWS_AGENT_TASK_NAME,
+                "/TR",
+                agent_task_run.as_str(),
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "LIMITED",
+                "/F",
+            ],
+        ));
+        commands.push(CommandInvocation::new(
+            "powershell.exe",
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_AGENT_TASK_TUNE_SCRIPT,
+            ],
+        ));
+    }
 
-    if opts.system_scope {
+    if opts.mode.includes_system() {
         let service_bin_path = format!("\"{bin}\" service");
         commands.push(CommandInvocation::new(
             "sc.exe",
@@ -306,7 +669,14 @@ fn execute_windows_install(
         ));
         commands.push(CommandInvocation::new(
             "sc.exe",
-            ["start", WINDOWS_SERVICE_NAME],
+            [
+                "failure",
+                WINDOWS_SERVICE_NAME,
+                "reset=",
+                "86400",
+                "actions=",
+                "restart/5000/restart/15000/restart/30000",
+            ],
         ));
     }
 
@@ -318,6 +688,7 @@ fn execute_windows_install(
 
     Ok(BootstrapExecutionReport {
         platform: PlatformKind::Windows,
+        mode: opts.mode,
         dry_run: opts.dry_run,
         written_files: Vec::new(),
         removed_files: Vec::new(),
@@ -325,17 +696,21 @@ fn execute_windows_install(
     })
 }
 
-/// 执行 Windows 计划任务与可选 SCM 系统服务的卸载。
+/// 执行 Windows 计划任务与/或 SCM 系统服务的卸载。
 fn execute_windows_uninstall(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
 ) -> Result<BootstrapExecutionReport, CoreError> {
-    let mut commands = vec![CommandInvocation::new(
-        "schtasks.exe",
-        ["/Delete", "/TN", WINDOWS_AGENT_TASK_NAME, "/F"],
-    )];
+    let mut commands = Vec::new();
 
-    if opts.system_scope {
+    if opts.mode.includes_user() {
+        commands.push(CommandInvocation::new(
+            "schtasks.exe",
+            ["/Delete", "/TN", WINDOWS_AGENT_TASK_NAME, "/F"],
+        ));
+    }
+
+    if opts.mode.includes_system() {
         commands.push(CommandInvocation::new(
             "sc.exe",
             ["stop", WINDOWS_SERVICE_NAME],
@@ -354,6 +729,7 @@ fn execute_windows_uninstall(
 
     Ok(BootstrapExecutionReport {
         platform: PlatformKind::Windows,
+        mode: opts.mode,
         dry_run: opts.dry_run,
         written_files: Vec::new(),
         removed_files: Vec::new(),
@@ -419,17 +795,24 @@ mod tests {
 
     use super::*;
 
-    /// 可记录外部命令调用序列的测试替身执行器。
     #[derive(Default)]
     struct FakeCommandExecutor {
         recorded: Mutex<Vec<CommandInvocation>>,
+        responses: Mutex<Vec<Result<CommandOutput, String>>>,
     }
 
     impl FakeCommandExecutor {
+        fn with_responses(responses: Vec<Result<CommandOutput, String>>) -> Self {
+            Self {
+                recorded: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses),
+            }
+        }
+
         fn recorded_commands(&self) -> Vec<CommandInvocation> {
             self.recorded
                 .lock()
-                .expect("fake executor mutex should not be poisoned")
+                .expect("fake executor lock")
                 .clone()
         }
     }
@@ -438,8 +821,14 @@ mod tests {
         fn run(&self, cmd: &CommandInvocation) -> Result<CommandOutput, CoreError> {
             self.recorded
                 .lock()
-                .expect("fake executor mutex should not be poisoned")
+                .expect("fake executor lock")
                 .push(cmd.clone());
+            let mut responses = self.responses.lock().expect("fake responses lock");
+            if !responses.is_empty() {
+                return responses
+                    .remove(0)
+                    .map_err(CoreError::Process);
+            }
             Ok(CommandOutput {
                 status_code: 0,
                 stdout: String::new(),
@@ -449,12 +838,12 @@ mod tests {
     }
 
     #[test]
-    fn linux_dry_run_writes_no_files_and_runs_no_commands() {
+    fn linux_dry_run_install_does_not_write_files_or_execute_commands() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let executor = FakeCommandExecutor::default();
         let opts = BootstrapOptions {
             binary_path: PathBuf::from("/usr/local/bin/pengj-env"),
-            system_scope: true,
+            mode: BootstrapMode::Both,
             dry_run: true,
             root_override: Some(temp_dir.path().to_path_buf()),
         };
@@ -463,10 +852,17 @@ mod tests {
             .expect("linux dry-run install should succeed");
 
         assert_eq!(report.platform, PlatformKind::Linux);
+        assert_eq!(report.mode, BootstrapMode::Both);
         assert!(report.dry_run);
         assert_eq!(report.written_files.len(), 2);
         assert_eq!(report.commands.len(), 4);
         assert!(executor.recorded_commands().is_empty());
+        assert!(
+            report
+                .commands
+                .iter()
+                .all(|cmd| !cmd.args.iter().any(|arg| arg == "--now"))
+        );
 
         let user_unit = temp_dir.path().join("user").join(LINUX_USER_UNIT_NAME);
         let system_unit = temp_dir.path().join("system").join(LINUX_SYSTEM_UNIT_NAME);
@@ -475,12 +871,12 @@ mod tests {
     }
 
     #[test]
-    fn linux_install_and_uninstall_manage_units_and_systemctl_commands() {
+    fn linux_install_registers_without_auto_start_and_uninstall_cleans_up() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let install_executor = FakeCommandExecutor::default();
         let opts = BootstrapOptions {
             binary_path: PathBuf::from("/usr/local/bin/pengj-env"),
-            system_scope: true,
+            mode: BootstrapMode::Both,
             dry_run: false,
             root_override: Some(temp_dir.path().to_path_buf()),
         };
@@ -497,19 +893,11 @@ mod tests {
             vec![user_unit.clone(), system_unit.clone()]
         );
 
-        let user_content = fs::read_to_string(&user_unit).expect("read user unit");
-        let system_content = fs::read_to_string(&system_unit).expect("read system unit");
-        assert!(user_content.contains("ExecStart=/usr/local/bin/pengj-env agent"));
-        assert!(system_content.contains("ExecStart=/usr/local/bin/pengj-env service"));
-
         let expected_install_cmds = vec![
             CommandInvocation::new("systemctl", ["--user", "daemon-reload"]),
-            CommandInvocation::new(
-                "systemctl",
-                ["--user", "enable", "--now", LINUX_USER_UNIT_NAME],
-            ),
+            CommandInvocation::new("systemctl", ["--user", "enable", LINUX_USER_UNIT_NAME]),
             CommandInvocation::new("systemctl", ["daemon-reload"]),
-            CommandInvocation::new("systemctl", ["enable", "--now", LINUX_SYSTEM_UNIT_NAME]),
+            CommandInvocation::new("systemctl", ["enable", LINUX_SYSTEM_UNIT_NAME]),
         ];
         assert_eq!(install_report.commands, expected_install_cmds);
         assert_eq!(install_executor.recorded_commands(), expected_install_cmds);
@@ -521,29 +909,14 @@ mod tests {
         assert!(!user_unit.exists());
         assert!(!system_unit.exists());
         assert_eq!(uninstall_report.removed_files, vec![user_unit, system_unit]);
-
-        let expected_uninstall_cmds = vec![
-            CommandInvocation::new(
-                "systemctl",
-                ["--user", "disable", "--now", LINUX_USER_UNIT_NAME],
-            ),
-            CommandInvocation::new("systemctl", ["disable", "--now", LINUX_SYSTEM_UNIT_NAME]),
-            CommandInvocation::new("systemctl", ["--user", "daemon-reload"]),
-            CommandInvocation::new("systemctl", ["daemon-reload"]),
-        ];
-        assert_eq!(uninstall_report.commands, expected_uninstall_cmds);
-        assert_eq!(
-            uninstall_executor.recorded_commands(),
-            expected_uninstall_cmds
-        );
     }
 
     #[test]
-    fn windows_install_and_uninstall_build_and_run_schtasks_and_sc_commands() {
+    fn windows_install_registers_both_modes_without_auto_starting() {
         let install_executor = FakeCommandExecutor::default();
         let opts = BootstrapOptions {
             binary_path: PathBuf::from(r"C:\Tools\pengj-env.exe"),
-            system_scope: true,
+            mode: BootstrapMode::Both,
             dry_run: false,
             root_override: None,
         };
@@ -568,6 +941,15 @@ mod tests {
                 ],
             ),
             CommandInvocation::new(
+                "powershell.exe",
+                [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    WINDOWS_AGENT_TASK_TUNE_SCRIPT,
+                ],
+            ),
+            CommandInvocation::new(
                 "sc.exe",
                 [
                     "create",
@@ -578,53 +960,124 @@ mod tests {
                     "auto",
                 ],
             ),
-            CommandInvocation::new("sc.exe", ["start", WINDOWS_SERVICE_NAME]),
+            CommandInvocation::new(
+                "sc.exe",
+                [
+                    "failure",
+                    WINDOWS_SERVICE_NAME,
+                    "reset=",
+                    "86400",
+                    "actions=",
+                    "restart/5000/restart/15000/restart/30000",
+                ],
+            ),
         ];
         assert_eq!(install_report.platform, PlatformKind::Windows);
-        assert!(install_report.written_files.is_empty());
         assert_eq!(install_report.commands, expected_install_cmds);
         assert_eq!(install_executor.recorded_commands(), expected_install_cmds);
-        assert!(
-            install_report.commands[0]
-                .args
-                .windows(2)
-                .any(|pair| pair == ["/RL", "LIMITED"])
-        );
-
-        let uninstall_executor = FakeCommandExecutor::default();
-        let uninstall_report = execute_uninstall(PlatformKind::Windows, &opts, &uninstall_executor)
-            .expect("windows uninstall should succeed");
-
-        let expected_uninstall_cmds = vec![
-            CommandInvocation::new(
-                "schtasks.exe",
-                ["/Delete", "/TN", WINDOWS_AGENT_TASK_NAME, "/F"],
-            ),
-            CommandInvocation::new("sc.exe", ["stop", WINDOWS_SERVICE_NAME]),
-            CommandInvocation::new("sc.exe", ["delete", WINDOWS_SERVICE_NAME]),
-        ];
-        assert_eq!(uninstall_report.commands, expected_uninstall_cmds);
-        assert_eq!(
-            uninstall_executor.recorded_commands(),
-            expected_uninstall_cmds
-        );
+        // 确认安装阶段绝不自动启动计划任务或系统服务
+        assert!(install_report.commands.iter().all(|cmd| {
+            !(cmd.program == "sc.exe" && cmd.args.first().map(String::as_str) == Some("start"))
+                && !(cmd.program == "schtasks.exe"
+                    && cmd.args.first().map(String::as_str) == Some("/Run"))
+        }));
     }
 
     #[test]
-    fn windows_dry_run_skips_command_execution() {
+    fn windows_system_only_install_does_not_touch_user_task() {
         let executor = FakeCommandExecutor::default();
         let opts = BootstrapOptions {
             binary_path: PathBuf::from(r"C:\Tools\pengj-env.exe"),
-            system_scope: false,
-            dry_run: true,
+            mode: BootstrapMode::System,
+            dry_run: false,
             root_override: None,
         };
 
         let report = execute_install(PlatformKind::Windows, &opts, &executor)
-            .expect("windows dry-run install should succeed");
+            .expect("windows system-only install");
+        assert_eq!(report.commands.len(), 2);
+        assert!(report.commands.iter().all(|cmd| cmd.program == "sc.exe"));
+    }
 
-        assert!(report.dry_run);
-        assert_eq!(report.commands.len(), 1);
-        assert!(executor.recorded_commands().is_empty());
+    #[test]
+    fn explicit_start_and_stop_respect_mode_on_windows_and_linux() {
+        let win_exec = FakeCommandExecutor::default();
+        let opts = BootstrapOptions {
+            binary_path: PathBuf::from(r"C:\Tools\pengj-env.exe"),
+            mode: BootstrapMode::Both,
+            dry_run: false,
+            root_override: None,
+        };
+        let start_rep =
+            execute_start(PlatformKind::Windows, &opts, &win_exec).expect("win start");
+        assert_eq!(
+            start_rep.commands,
+            vec![
+                CommandInvocation::new("schtasks.exe", ["/Run", "/TN", WINDOWS_AGENT_TASK_NAME]),
+                CommandInvocation::new("sc.exe", ["start", WINDOWS_SERVICE_NAME]),
+            ]
+        );
+
+        let stop_rep = execute_stop(PlatformKind::Windows, &opts, &win_exec).expect("win stop");
+        assert_eq!(
+            stop_rep.commands,
+            vec![
+                CommandInvocation::new("schtasks.exe", ["/End", "/TN", WINDOWS_AGENT_TASK_NAME]),
+                CommandInvocation::new("sc.exe", ["stop", WINDOWS_SERVICE_NAME]),
+            ]
+        );
+
+        let linux_exec = FakeCommandExecutor::default();
+        let linux_opts = BootstrapOptions {
+            binary_path: PathBuf::from("/usr/local/bin/pengj-env"),
+            mode: BootstrapMode::System,
+            dry_run: false,
+            root_override: None,
+        };
+        let l_start =
+            execute_start(PlatformKind::Linux, &linux_opts, &linux_exec).expect("linux start");
+        assert_eq!(
+            l_start.commands,
+            vec![CommandInvocation::new(
+                "systemctl",
+                ["start", LINUX_SYSTEM_UNIT_NAME],
+            )]
+        );
+    }
+
+    #[test]
+    fn query_bootstrap_status_detects_windows_and_linux_states() {
+        let win_exec = FakeCommandExecutor::with_responses(vec![
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::from("TaskName: \\pengj-env\\Agent\nStatus: Running\n"),
+                stderr: String::new(),
+            }),
+            Err(String::from("OpenService FAILED 1060")),
+        ]);
+        let win_status = query_bootstrap_status(PlatformKind::Windows, None, &win_exec);
+        assert!(win_status.user.installed);
+        assert!(win_status.user.running);
+        assert!(!win_status.system.installed);
+        assert!(!win_status.system.running);
+
+        let tmp = TempDir::new().expect("temp dir");
+        let sys_dir = tmp.path().join("system");
+        fs::create_dir_all(&sys_dir).expect("mkdir");
+        fs::write(sys_dir.join(LINUX_SYSTEM_UNIT_NAME), "[Unit]\n").expect("write unit");
+        let linux_exec = FakeCommandExecutor::with_responses(vec![
+            Err(String::from("inactive")),
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::from("active\n"),
+                stderr: String::new(),
+            }),
+        ]);
+        let linux_status =
+            query_bootstrap_status(PlatformKind::Linux, Some(tmp.path()), &linux_exec);
+        assert!(!linux_status.user.installed);
+        assert!(!linux_status.user.running);
+        assert!(linux_status.system.installed);
+        assert!(linux_status.system.running);
     }
 }

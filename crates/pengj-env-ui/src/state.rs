@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use pengj_env_core::RuntimeScope;
+use pengj_env_core::bootstrap::{BootstrapMode, BootstrapStatusReport};
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
 
@@ -65,8 +66,10 @@ pub enum FeedbackBanner {
 pub enum ConfirmAction {
     ShutdownAgent,
     ShutdownService,
-    InstallBootstrap { system_scope: bool },
-    UninstallBootstrap { system_scope: bool },
+    InstallBootstrap { mode: BootstrapMode },
+    UninstallBootstrap { mode: BootstrapMode },
+    StartBootstrap { mode: BootstrapMode },
+    StopBootstrap { mode: BootstrapMode },
     SelfUpdate,
     SyncEnv { scope: EnvScope },
     SyncShims,
@@ -79,18 +82,42 @@ impl ConfirmAction {
         match self {
             Self::ShutdownAgent => "Click again to confirm shutting down the running Agent",
             Self::ShutdownService => "Click again to confirm shutting down the running Service",
-            Self::InstallBootstrap { system_scope: true } => {
-                "Click again to confirm installing System OS bootstrap"
-            }
             Self::InstallBootstrap {
-                system_scope: false,
-            } => "Click again to confirm installing User OS bootstrap",
-            Self::UninstallBootstrap { system_scope: true } => {
-                "Click again to confirm uninstalling System OS bootstrap"
-            }
+                mode: BootstrapMode::User,
+            } => "Click again to register User bootstrap (will not auto-start)",
+            Self::InstallBootstrap {
+                mode: BootstrapMode::System,
+            } => "Click again to register System service bootstrap (will not auto-start)",
+            Self::InstallBootstrap {
+                mode: BootstrapMode::Both,
+            } => "Click again to register User + System bootstrap (will not auto-start)",
             Self::UninstallBootstrap {
-                system_scope: false,
-            } => "Click again to confirm uninstalling User OS bootstrap",
+                mode: BootstrapMode::User,
+            } => "Click again to uninstall User bootstrap",
+            Self::UninstallBootstrap {
+                mode: BootstrapMode::System,
+            } => "Click again to uninstall System service bootstrap",
+            Self::UninstallBootstrap {
+                mode: BootstrapMode::Both,
+            } => "Click again to uninstall User + System bootstrap",
+            Self::StartBootstrap {
+                mode: BootstrapMode::User,
+            } => "Click again to manually start User bootstrap",
+            Self::StartBootstrap {
+                mode: BootstrapMode::System,
+            } => "Click again to manually start System service",
+            Self::StartBootstrap {
+                mode: BootstrapMode::Both,
+            } => "Click again to manually start User + System bootstrap",
+            Self::StopBootstrap {
+                mode: BootstrapMode::User,
+            } => "Click again to stop User bootstrap",
+            Self::StopBootstrap {
+                mode: BootstrapMode::System,
+            } => "Click again to stop System service",
+            Self::StopBootstrap {
+                mode: BootstrapMode::Both,
+            } => "Click again to stop User + System bootstrap",
             Self::SelfUpdate => "Click again to confirm atomic self-update",
             Self::SyncEnv { .. } => "Click again to confirm syncing environment variables",
             Self::SyncShims => "Click again to confirm syncing managed shims",
@@ -118,7 +145,8 @@ pub struct UiState {
     pub plan_items: Vec<PlanItemView>,
     pub bootstrap_steps: Vec<BootstrapStepView>,
     pub bootstrap_step_count: usize,
-    pub bootstrap_system_scope: bool,
+    pub bootstrap_mode: BootstrapMode,
+    pub bootstrap_status: Option<BootstrapStatusReport>,
     pub bootstrap_preview: Option<BootstrapPreviewView>,
     pub doctor: DoctorSummary,
     pub validation_summary: Option<String>,
@@ -151,7 +179,8 @@ impl Default for UiState {
             plan_items: Vec::new(),
             bootstrap_steps: Vec::new(),
             bootstrap_step_count: 0,
-            bootstrap_system_scope: false,
+            bootstrap_mode: BootstrapMode::User,
+            bootstrap_status: None,
             bootstrap_preview: None,
             doctor: DoctorSummary {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -181,7 +210,7 @@ pub enum UiAction {
     SetLogQuery(String),
     SetLogsErrorsOnly(bool),
     SetLogLimit(usize),
-    SetBootstrapSystemScope(bool),
+    SetBootstrapMode(BootstrapMode),
     ApplyStatus(Box<AggregatedStatus>),
     ApplyLogs { task: String, lines: Vec<String> },
     SetValidationSummary(String),
@@ -246,8 +275,8 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         UiAction::SetLogQuery(query) => state.log_query = query,
         UiAction::SetLogsErrorsOnly(only) => state.logs_errors_only = only,
         UiAction::SetLogLimit(limit) => state.log_limit = limit.max(10),
-        UiAction::SetBootstrapSystemScope(system_scope) => {
-            state.bootstrap_system_scope = system_scope;
+        UiAction::SetBootstrapMode(mode) => {
+            state.bootstrap_mode = mode;
             state.pending_confirm = None;
         }
         UiAction::ApplyStatus(status) => {
@@ -260,6 +289,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             state.plan_items = status.plan_items;
             state.bootstrap_step_count = status.bootstrap_steps.len();
             state.bootstrap_steps = status.bootstrap_steps;
+            state.bootstrap_status = status.bootstrap_status;
             if !status.doctor.version.is_empty() || !status.doctor.backend.is_empty() {
                 state.doctor = status.doctor;
             }
@@ -405,6 +435,7 @@ mod tests {
             ],
             config_overview: ConfigOverview::default(),
             bootstrap_steps: Vec::new(),
+            bootstrap_status: None,
             plan_items: Vec::new(),
             doctor: DoctorSummary::default(),
         }

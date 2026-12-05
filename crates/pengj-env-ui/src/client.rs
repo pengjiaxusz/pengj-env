@@ -10,8 +10,9 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use pengj_env_core::bootstrap::{
-    BootstrapExecutionReport, BootstrapOptions, SystemCommandExecutor, execute_install,
-    execute_uninstall,
+    BootstrapExecutionReport, BootstrapMode, BootstrapOptions, BootstrapStatusReport,
+    SystemCommandExecutor, execute_install, execute_start, execute_stop, execute_uninstall,
+    query_bootstrap_status,
 };
 use pengj_env_core::broker::read_ipc_token;
 use pengj_env_core::config::{LoadContext, load_from_dir};
@@ -79,11 +80,34 @@ pub struct BootstrapStepView {
     pub detail: String,
 }
 
-/// 面向开机引导页的 Dry-Run 预览或实际执行报告（对应 `install` / `uninstall`）。
+/// 面向开机引导页的操作类型（与 CLI `install` / `uninstall` / `bootstrap start|stop` 对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapOperation {
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+}
+
+impl BootstrapOperation {
+    /// 返回用于报告与反馈提示的操作名称。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Uninstall => "uninstall",
+            Self::Start => "start",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// 面向开机引导页的 Dry-Run 预览或实际执行报告（对应 `install` / `uninstall` / `bootstrap start|stop`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapPreviewView {
     pub action: String,
-    pub system_scope: bool,
+    pub mode: BootstrapMode,
     pub dry_run: bool,
     pub lines: Vec<String>,
 }
@@ -144,6 +168,8 @@ pub struct AggregatedStatus {
     pub config_overview: ConfigOverview,
     pub bootstrap_steps: Vec<BootstrapStepView>,
     #[serde(default)]
+    pub bootstrap_status: Option<BootstrapStatusReport>,
+    #[serde(default)]
     pub plan_items: Vec<PlanItemView>,
     #[serde(default)]
     pub doctor: DoctorSummary,
@@ -184,11 +210,11 @@ pub trait ControlPlaneClient: Send + Sync {
         Err(String::from("validate is not supported by this client"))
     }
 
-    /// 预览或执行 OS 开机引导安装/卸载（对应 `install` / `uninstall`）。
+    /// 预览或执行 OS 开机引导安装/卸载/手动启停（对应 `install` / `uninstall` / `bootstrap start|stop`）。
     fn run_bootstrap(
         &self,
-        _install: bool,
-        _system_scope: bool,
+        _op: BootstrapOperation,
+        _mode: BootstrapMode,
         _dry_run: bool,
     ) -> Result<BootstrapPreviewView, String> {
         Err(String::from("bootstrap is not supported by this client"))
@@ -282,13 +308,13 @@ impl LocalControlPlaneClient {
 
     fn format_bootstrap_preview(
         action: &str,
-        system_scope: bool,
+        mode: BootstrapMode,
         report: &BootstrapExecutionReport,
     ) -> BootstrapPreviewView {
-        let mode = if report.dry_run { "dry-run" } else { "applied" };
-        let scope = if system_scope { "system" } else { "user" };
+        let run_kind = if report.dry_run { "dry-run" } else { "applied" };
         let mut lines = vec![format!(
-            "{action} ({scope}, {mode}, platform={:?}):",
+            "{action} (mode={}, {run_kind}, platform={:?}):",
+            mode.as_str(),
             report.platform
         )];
         for path in &report.written_files {
@@ -305,7 +331,7 @@ impl LocalControlPlaneClient {
         }
         BootstrapPreviewView {
             action: action.to_owned(),
-            system_scope,
+            mode,
             dry_run: report.dry_run,
             lines,
         }
@@ -456,6 +482,12 @@ impl ControlPlaneClient for LocalControlPlaneClient {
         let offline_fallback = agent_connection == ScopeConnectionState::Offline
             && service_connection == ScopeConnectionState::Offline;
 
+        let bootstrap_status = Some(query_bootstrap_status(
+            caps.platform,
+            None,
+            &SystemCommandExecutor,
+        ));
+
         AggregatedStatus {
             agent_connection,
             service_connection,
@@ -467,6 +499,7 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             },
             config_overview,
             bootstrap_steps,
+            bootstrap_status,
             plan_items,
             doctor,
         }
@@ -572,29 +605,33 @@ impl ControlPlaneClient for LocalControlPlaneClient {
 
     fn run_bootstrap(
         &self,
-        install: bool,
-        system_scope: bool,
+        op: BootstrapOperation,
+        mode: BootstrapMode,
         dry_run: bool,
     ) -> Result<BootstrapPreviewView, String> {
         let caps = HostBackend.capabilities();
         let opts = BootstrapOptions {
             binary_path: Self::resolve_cli_binary(),
-            system_scope,
+            mode,
             dry_run,
             root_override: None,
         };
         let executor = SystemCommandExecutor;
-        let report = if install {
-            execute_install(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
-        } else {
-            execute_uninstall(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
+        let report = match op {
+            BootstrapOperation::Install => {
+                execute_install(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
+            }
+            BootstrapOperation::Uninstall => {
+                execute_uninstall(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
+            }
+            BootstrapOperation::Start => {
+                execute_start(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
+            }
+            BootstrapOperation::Stop => {
+                execute_stop(caps.platform, &opts, &executor).map_err(|e| e.to_string())?
+            }
         };
-        let action = if install { "install" } else { "uninstall" };
-        Ok(Self::format_bootstrap_preview(
-            action,
-            system_scope,
-            &report,
-        ))
+        Ok(Self::format_bootstrap_preview(op.as_str(), mode, &report))
     }
 
     fn check_update(&self) -> Result<UpdateCheckView, String> {
