@@ -1,6 +1,7 @@
 name: Rust 工作区 CI
 
-# 薄调用壳：将声明式测试分区、双层缓存与定向调试重跑委托给上游可复用工作流统一维护。
+# 薄调用壳：将声明式测试分区、双层缓存与定向调试重跑委托给上游可复用工作流统一维护，
+# 并附加 Windows 真机全量测试与无头布局冒烟验证，确保 Windows SCM/计划任务/GUI 在合入前全部实测通过。
 on:
   pull_request:
     paths-ignore: &docs_only
@@ -43,3 +44,33 @@ jobs:
       submodules: true
       jobs: ${{ inputs.jobs || '' }}
       test_filter: ${{ inputs.test_filter || '' }}
+
+  windows-test:
+    name: windows-test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: 安装并锁定 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+      - name: 安装 cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: 复用 Windows 构建缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pengj-env-windows-test
+          cache-on-failure: true
+      - name: 运行 Windows 全工作区单元测试
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: 运行 Windows GUI 7 页无头布局校验
+        run: cargo run -p pengj-env-ui --bin pengj-env-gui -- --headless-check
+      - name: 运行 Windows CLI 双模式引导冒烟测试
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo run -p pengj-env-cli --bin pengj-env -- install --mode both --dry-run
+          cargo run -p pengj-env-cli --bin pengj-env -- bootstrap status --json

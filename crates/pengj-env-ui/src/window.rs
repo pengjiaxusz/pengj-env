@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pengj_env_core::RuntimeScope;
+use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, NavigationShell, NavigationViewEvent, StartupHandle, ThemeKind,
@@ -17,8 +18,8 @@ use unbound_ui::{
 };
 
 use crate::client::{
-    AggregatedStatus, BootstrapPreviewView, ControlPlaneClient, EnvSyncPreviewView,
-    ScopeConnectionState, ShimsPreviewView, UpdateCheckView,
+    AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
+    EnvSyncPreviewView, ScopeConnectionState, ShimsPreviewView, UpdateCheckView,
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
@@ -102,9 +103,10 @@ enum WorkerCommand {
     },
     ValidateConfig,
     RunBootstrap {
-        install: bool,
-        system_scope: bool,
+        op: BootstrapOperation,
+        mode: BootstrapMode,
         dry_run: bool,
+        log_limit: usize,
     },
     CheckUpdate,
     SelfUpdate {
@@ -213,18 +215,36 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     log_limit: self.state.log_limit,
                 });
             }
-            ConfirmAction::InstallBootstrap { system_scope } => {
+            ConfirmAction::InstallBootstrap { mode } => {
                 self.dispatch_worker_command(WorkerCommand::RunBootstrap {
-                    install: true,
-                    system_scope,
+                    op: BootstrapOperation::Install,
+                    mode,
                     dry_run: false,
+                    log_limit: self.state.log_limit,
                 });
             }
-            ConfirmAction::UninstallBootstrap { system_scope } => {
+            ConfirmAction::UninstallBootstrap { mode } => {
                 self.dispatch_worker_command(WorkerCommand::RunBootstrap {
-                    install: false,
-                    system_scope,
+                    op: BootstrapOperation::Uninstall,
+                    mode,
                     dry_run: false,
+                    log_limit: self.state.log_limit,
+                });
+            }
+            ConfirmAction::StartBootstrap { mode } => {
+                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
+                    op: BootstrapOperation::Start,
+                    mode,
+                    dry_run: false,
+                    log_limit: self.state.log_limit,
+                });
+            }
+            ConfirmAction::StopBootstrap { mode } => {
+                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
+                    op: BootstrapOperation::Stop,
+                    mode,
+                    dry_run: false,
+                    log_limit: self.state.log_limit,
                 });
             }
             ConfirmAction::SelfUpdate => {
@@ -369,21 +389,19 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             HitAction::ValidateConfig => {
                 self.dispatch_worker_command(WorkerCommand::ValidateConfig);
             }
-            HitAction::SetBootstrapScope(system_scope) => {
-                reduce(
-                    &mut self.state,
-                    UiAction::SetBootstrapSystemScope(system_scope),
-                );
+            HitAction::SetBootstrapMode(mode) => {
+                reduce(&mut self.state, UiAction::SetBootstrapMode(mode));
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
             }
-            HitAction::PreviewBootstrap { install } => {
+            HitAction::PreviewBootstrap { op } => {
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::RunBootstrap {
-                    install,
-                    system_scope: self.state.bootstrap_system_scope,
+                    op,
+                    mode: self.state.bootstrap_mode,
                     dry_run: true,
+                    log_limit: self.state.log_limit,
                 });
             }
             HitAction::CheckUpdate => {
@@ -637,17 +655,25 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         wake.wake();
                     }
                     Ok(WorkerCommand::RunBootstrap {
-                        install,
-                        system_scope,
+                        op,
+                        mode,
                         dry_run,
+                        log_limit,
                     }) => {
-                        match client.run_bootstrap(install, system_scope, dry_run) {
+                        match client.run_bootstrap(op, mode, dry_run) {
                             Ok(preview) => {
-                                let mode = if dry_run { "preview" } else { "completed" };
-                                let label = format!("bootstrap {} {mode}", preview.action);
+                                let suffix = if dry_run { "preview" } else { "completed" };
+                                let label = format!(
+                                    "bootstrap {} ({}) {suffix}",
+                                    preview.action,
+                                    mode.as_str()
+                                );
                                 let _ = updates_tx.send(WorkerUpdate::BootstrapPreview(preview));
                                 let _ = updates_tx
                                     .send(WorkerUpdate::Feedback(FeedbackBanner::Info(label)));
+                                if !dry_run {
+                                    push_refresh(None, log_limit);
+                                }
                             }
                             Err(err) => {
                                 let _ = updates_tx
@@ -904,6 +930,7 @@ mod tests {
                 }],
                 config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
+                bootstrap_status: None,
                 plan_items: Vec::new(),
                 doctor: DoctorSummary::default(),
             }
@@ -972,21 +999,18 @@ mod tests {
 
         fn run_bootstrap(
             &self,
-            install: bool,
-            system_scope: bool,
+            op: BootstrapOperation,
+            mode: BootstrapMode,
             dry_run: bool,
         ) -> Result<BootstrapPreviewView, String> {
-            self.calls
-                .lock()
-                .expect("lock")
-                .push(format!("bootstrap:{install}:{system_scope}:{dry_run}"));
+            self.calls.lock().expect("lock").push(format!(
+                "bootstrap:{}:{}:{dry_run}",
+                op.as_str(),
+                mode.as_str()
+            ));
             Ok(BootstrapPreviewView {
-                action: if install {
-                    String::from("install")
-                } else {
-                    String::from("uninstall")
-                },
-                system_scope,
+                action: op.as_str().to_owned(),
+                mode,
                 dry_run,
                 lines: vec![String::from("preview ok")],
             })
@@ -1094,7 +1118,12 @@ mod tests {
         assert_eq!(app.state().theme, ThemeMode::Light);
 
         app.handle_hit_action(HitAction::ValidateConfig, None);
-        app.handle_hit_action(HitAction::PreviewBootstrap { install: true }, None);
+        app.handle_hit_action(
+            HitAction::PreviewBootstrap {
+                op: BootstrapOperation::Install,
+            },
+            None,
+        );
         app.handle_hit_action(HitAction::CheckUpdate, None);
         app.handle_hit_action(
             HitAction::LaunchElevated(String::from("example-daemon")),
@@ -1127,7 +1156,7 @@ mod tests {
         let calls = app.client.calls.lock().expect("lock").clone();
         assert!(calls.iter().any(|c| c == "reload:User"));
         assert!(calls.iter().any(|c| c == "validate"));
-        assert!(calls.iter().any(|c| c == "bootstrap:true:false:true"));
+        assert!(calls.iter().any(|c| c == "bootstrap:install:user:true"));
         assert!(calls.iter().any(|c| c == "check_update"));
         assert!(calls.iter().any(|c| c == "launch_elevated:example-daemon"));
         assert!(calls.iter().any(|c| c == "shutdown:User"));

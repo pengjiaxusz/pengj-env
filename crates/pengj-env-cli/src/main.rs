@@ -8,9 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+mod windows_scm;
+
 use pengj_env_core::bootstrap::{
-    BootstrapExecutionReport, BootstrapOptions, SystemCommandExecutor, execute_install,
-    execute_uninstall,
+    BootstrapExecutionReport, BootstrapMode, BootstrapOptions, BootstrapStatusReport,
+    SystemCommandExecutor, execute_install, execute_start, execute_stop, execute_uninstall,
+    query_bootstrap_status,
 };
 use pengj_env_core::broker::{
     CallerIdentity, ElevationBroker, SystemElevatedLauncher, current_principal_id,
@@ -83,13 +86,29 @@ enum Command {
     },
     Install {
         dry_run: bool,
-        system: bool,
+        mode: BootstrapMode,
         root: Option<PathBuf>,
         json: bool,
     },
     Uninstall {
         dry_run: bool,
-        system: bool,
+        mode: BootstrapMode,
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    BootstrapStatus {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    BootstrapStart {
+        dry_run: bool,
+        mode: BootstrapMode,
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    BootstrapStop {
+        dry_run: bool,
+        mode: BootstrapMode,
         root: Option<PathBuf>,
         json: bool,
     },
@@ -193,23 +212,24 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
             Ok(Command::LaunchElevated { task, ipc })
         }
         "install" => {
-            let (dry_run, system, root, json) = parse_bootstrap_flags(rest)?;
+            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
             Ok(Command::Install {
                 dry_run,
-                system,
+                mode,
                 root,
                 json,
             })
         }
         "uninstall" => {
-            let (dry_run, system, root, json) = parse_bootstrap_flags(rest)?;
+            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
             Ok(Command::Uninstall {
                 dry_run,
-                system,
+                mode,
                 root,
                 json,
             })
         }
+        "bootstrap" => parse_bootstrap_subcommand(rest),
         "service" => parse_service_flags(rest),
         "agent" => {
             let (config_dir, state_dir, ipc) = parse_agent_flags(rest)?;
@@ -461,9 +481,11 @@ fn parse_agent_flags(args: &[&str]) -> Result<AgentFlags, String> {
     Ok((config_dir, state_dir, ipc))
 }
 
-fn parse_bootstrap_flags(args: &[&str]) -> Result<(bool, bool, Option<PathBuf>, bool), String> {
+fn parse_bootstrap_flags(
+    args: &[&str],
+) -> Result<(bool, BootstrapMode, Option<PathBuf>, bool), String> {
     let mut dry_run = false;
-    let mut system = false;
+    let mut mode = BootstrapMode::User;
     let mut root = None;
     let mut json = false;
     let mut i = 0;
@@ -474,8 +496,15 @@ fn parse_bootstrap_flags(args: &[&str]) -> Result<(bool, bool, Option<PathBuf>, 
                 i += 1;
             }
             "--system" => {
-                system = true;
+                mode = BootstrapMode::System;
                 i += 1;
+            }
+            "--mode" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--mode requires user|system|both"))?;
+                mode = BootstrapMode::parse_mode(val)?;
+                i += 2;
             }
             "--root" => {
                 let val = args
@@ -491,7 +520,61 @@ fn parse_bootstrap_flags(args: &[&str]) -> Result<(bool, bool, Option<PathBuf>, 
             other => return Err(format!("unknown flag: {other}")),
         }
     }
-    Ok((dry_run, system, root, json))
+    Ok((dry_run, mode, root, json))
+}
+
+fn parse_bootstrap_subcommand(args: &[&str]) -> Result<Command, String> {
+    let Some(&sub) = args.first() else {
+        return Err(String::from(
+            "bootstrap requires a subcommand: status, start, or stop",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "status" => {
+            let mut root = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--root" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--root requires a directory path"))?;
+                        root = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for bootstrap status: {other}")),
+                }
+            }
+            Ok(Command::BootstrapStatus { root, json })
+        }
+        "start" => {
+            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
+            Ok(Command::BootstrapStart {
+                dry_run,
+                mode,
+                root,
+                json,
+            })
+        }
+        "stop" => {
+            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
+            Ok(Command::BootstrapStop {
+                dry_run,
+                mode,
+                root,
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown bootstrap subcommand: {other} (expected: status, start, or stop)"
+        )),
+    }
 }
 
 fn parse_check_update_flags(args: &[&str]) -> Result<Command, String> {
@@ -950,10 +1033,11 @@ fn format_bootstrap_report(
     if json {
         return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
     }
-    let mode = if report.dry_run { " (dry-run)" } else { "" };
+    let dry = if report.dry_run { " (dry-run)" } else { "" };
     let mut lines = vec![format!(
-        "{action} plan{mode} (platform={:?}):",
-        report.platform
+        "{action} plan{dry} (platform={:?}, mode={}):",
+        report.platform,
+        report.mode.as_str()
     )];
     for path in &report.written_files {
         lines.push(format!("- write: {}", path.display()));
@@ -965,6 +1049,81 @@ fn format_bootstrap_report(
         lines.push(format!("- run: {} {}", cmd.program, cmd.args.join(" ")));
     }
     Ok(lines.join("\n"))
+}
+
+/// 格式化双模式开机引导的当前安装与运行状态（纯文本或 JSON）。
+fn format_bootstrap_status(report: &BootstrapStatusReport, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let fmt_row = |label: &str, unit: &pengj_env_core::bootstrap::BootstrapUnitStatus| {
+        format!(
+            "- {label} ({}): installed={} running={} ({})",
+            unit.unit_name, unit.installed, unit.running, unit.detail
+        )
+    };
+    Ok(format!(
+        "bootstrap status (platform={:?}):\n{}\n{}",
+        report.platform,
+        fmt_row("user", &report.user),
+        fmt_row("system", &report.system)
+    ))
+}
+
+/// 运行 System 作用域常驻服务主循环（可由 Windows SCM 或命令行前台驱动）。
+fn run_service_loop(
+    cfg_dir: PathBuf,
+    system_dir: Option<PathBuf>,
+    st_dir: PathBuf,
+    endpoint: String,
+    stop: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let log_dir = st_dir.join("logs");
+    let token = load_or_create_ipc_token(&st_dir).map_err(|e| e.to_string())?;
+    let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
+    let handle = AgentRuntime::new_system(ctx, system_dir, st_dir)
+        .map_err(|e| e.to_string())?
+        .into_handle();
+    let principal = current_principal_id();
+    let broker = Arc::new(ElevationBroker::new(
+        principal.clone(),
+        SystemElevatedLauncher::with_log_dir(log_dir),
+    ));
+    let caller = CallerIdentity {
+        principal_id: principal,
+    };
+
+    let ipc_handle = handle.clone();
+    let ipc_broker = Arc::clone(&broker);
+    let ipc_stop = Arc::clone(&stop);
+    let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> = Arc::new(move |req| {
+        dispatch_service_request(
+            &ipc_handle,
+            &ipc_broker,
+            &caller,
+            Some(token.as_str()),
+            req,
+            &ipc_stop,
+        )
+    });
+
+    let server =
+        spawn_ipc_server(&endpoint, handler, Arc::clone(&stop)).map_err(|e| e.to_string())?;
+    let bound = server.bound_endpoint().to_string();
+
+    while !stop.load(Ordering::SeqCst) {
+        if let Err(err) = handle.step() {
+            eprintln!("warning: service step failed: {err}");
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(AGENT_STEP_INTERVAL);
+    }
+
+    let _ = handle.shutdown_daemons();
+    server.join();
+    Ok(format!("service stopped gracefully (ipc={bound})"))
 }
 
 /// 执行对应子命令并返回标准输出文本。
@@ -1152,14 +1311,14 @@ fn execute(command: Command) -> Result<String, String> {
         }
         Command::Install {
             dry_run,
-            system,
+            mode,
             root,
             json,
         } => {
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
             let opts = BootstrapOptions {
                 binary_path: exe,
-                system_scope: system,
+                mode,
                 dry_run,
                 root_override: root,
             };
@@ -1170,14 +1329,14 @@ fn execute(command: Command) -> Result<String, String> {
         }
         Command::Uninstall {
             dry_run,
-            system,
+            mode,
             root,
             json,
         } => {
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
             let opts = BootstrapOptions {
                 binary_path: exe,
-                system_scope: system,
+                mode,
                 dry_run,
                 root_override: root,
             };
@@ -1185,6 +1344,47 @@ fn execute(command: Command) -> Result<String, String> {
             let report =
                 execute_uninstall(caps.platform, &opts, &executor).map_err(|e| e.to_string())?;
             format_bootstrap_report("uninstall", &report, json)
+        }
+        Command::BootstrapStatus { root, json } => {
+            let executor = SystemCommandExecutor;
+            let report = query_bootstrap_status(caps.platform, root.as_deref(), &executor);
+            format_bootstrap_status(&report, json)
+        }
+        Command::BootstrapStart {
+            dry_run,
+            mode,
+            root,
+            json,
+        } => {
+            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
+            let opts = BootstrapOptions {
+                binary_path: exe,
+                mode,
+                dry_run,
+                root_override: root,
+            };
+            let executor = SystemCommandExecutor;
+            let report =
+                execute_start(caps.platform, &opts, &executor).map_err(|e| e.to_string())?;
+            format_bootstrap_report("bootstrap start", &report, json)
+        }
+        Command::BootstrapStop {
+            dry_run,
+            mode,
+            root,
+            json,
+        } => {
+            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
+            let opts = BootstrapOptions {
+                binary_path: exe,
+                mode,
+                dry_run,
+                root_override: root,
+            };
+            let executor = SystemCommandExecutor;
+            let report =
+                execute_stop(caps.platform, &opts, &executor).map_err(|e| e.to_string())?;
+            format_bootstrap_report("bootstrap stop", &report, json)
         }
         Command::Service {
             config_dir,
@@ -1195,55 +1395,22 @@ fn execute(command: Command) -> Result<String, String> {
             let cfg_dir = config_dir.unwrap_or(paths.config_dir);
             let st_dir = state_dir.unwrap_or(paths.state_dir);
             let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("service"));
-            let log_dir = st_dir.join("logs");
 
-            let token = load_or_create_ipc_token(&st_dir).map_err(|e| e.to_string())?;
-            let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
-            let handle = AgentRuntime::new_system(ctx, system_dir, st_dir)
-                .map_err(|e| e.to_string())?
-                .into_handle();
-            let principal = current_principal_id();
-            let broker = Arc::new(ElevationBroker::new(
-                principal.clone(),
-                SystemElevatedLauncher::with_log_dir(log_dir),
-            ));
-            let caller = CallerIdentity {
-                principal_id: principal,
-            };
-            let stop = Arc::new(AtomicBool::new(false));
-
-            let ipc_handle = handle.clone();
-            let ipc_broker = Arc::clone(&broker);
-            let ipc_stop = Arc::clone(&stop);
-            let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
-                Arc::new(move |req| {
-                    dispatch_service_request(
-                        &ipc_handle,
-                        &ipc_broker,
-                        &caller,
-                        Some(token.as_str()),
-                        req,
-                        &ipc_stop,
-                    )
-                });
-
-            let server = spawn_ipc_server(&endpoint, handler, Arc::clone(&stop))
-                .map_err(|e| e.to_string())?;
-            let bound = server.bound_endpoint().to_string();
-
-            while !stop.load(Ordering::SeqCst) {
-                if let Err(err) = handle.step() {
-                    eprintln!("warning: service step failed: {err}");
+            let scm_cfg = cfg_dir.clone();
+            let scm_sys = system_dir.clone();
+            let scm_st = st_dir.clone();
+            let scm_ep = endpoint.clone();
+            match windows_scm::try_run_as_windows_service(move |stop| {
+                run_service_loop(scm_cfg, scm_sys, scm_st, scm_ep, stop).map(|_| ())
+            })? {
+                windows_scm::ScmLaunchOutcome::HandledByScm => Ok(format!(
+                    "service stopped gracefully via SCM (ipc={endpoint})"
+                )),
+                windows_scm::ScmLaunchOutcome::NotStartedByScm => {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    run_service_loop(cfg_dir, system_dir, st_dir, endpoint, stop)
                 }
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                thread::sleep(AGENT_STEP_INTERVAL);
             }
-
-            let _ = handle.shutdown_daemons();
-            server.join();
-            Ok(format!("service stopped gracefully (ipc={bound})"))
         }
         Command::Agent {
             config_dir,
@@ -1660,17 +1827,51 @@ mod tests {
             ]),
             Ok(Command::Install {
                 dry_run: true,
-                system: true,
+                mode: BootstrapMode::System,
                 root: Some(PathBuf::from("/tmp/root")),
                 json: true,
+            })
+        );
+        assert_eq!(
+            parse_command(&["install", "--mode", "both", "--dry-run"]),
+            Ok(Command::Install {
+                dry_run: true,
+                mode: BootstrapMode::Both,
+                root: None,
+                json: false,
             })
         );
         assert_eq!(
             parse_command(&["uninstall", "--dry-run", "--root", "/tmp/root"]),
             Ok(Command::Uninstall {
                 dry_run: true,
-                system: false,
+                mode: BootstrapMode::User,
                 root: Some(PathBuf::from("/tmp/root")),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_command(&["bootstrap", "status", "--json"]),
+            Ok(Command::BootstrapStatus {
+                root: None,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_command(&["bootstrap", "start", "--mode", "system", "--dry-run"]),
+            Ok(Command::BootstrapStart {
+                dry_run: true,
+                mode: BootstrapMode::System,
+                root: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_command(&["bootstrap", "stop", "--mode", "both", "--dry-run"]),
+            Ok(Command::BootstrapStop {
+                dry_run: true,
+                mode: BootstrapMode::Both,
+                root: None,
                 json: false,
             })
         );
@@ -1778,7 +1979,7 @@ after = ["example-daemon"]
         let bootstrap_root = tmp.path().join("bootstrap-root");
         let install_out = execute(Command::Install {
             dry_run: true,
-            system: true,
+            mode: BootstrapMode::Both,
             root: Some(bootstrap_root.clone()),
             json: false,
         })
@@ -1787,7 +1988,7 @@ after = ["example-daemon"]
 
         let install_json = execute(Command::Install {
             dry_run: true,
-            system: false,
+            mode: BootstrapMode::User,
             root: Some(bootstrap_root.clone()),
             json: true,
         })
@@ -1795,6 +1996,7 @@ after = ["example-daemon"]
         let parsed: serde_json::Value =
             serde_json::from_str(&install_json).expect("valid install json");
         assert_eq!(parsed["dry_run"], true);
+        assert_eq!(parsed["mode"], "user");
         assert!(
             !parsed["commands"]
                 .as_array()
@@ -1802,9 +2004,27 @@ after = ["example-daemon"]
                 .is_empty()
         );
 
+        let start_out = execute(Command::BootstrapStart {
+            dry_run: true,
+            mode: BootstrapMode::System,
+            root: Some(bootstrap_root.clone()),
+            json: false,
+        })
+        .expect("bootstrap start dry-run succeeds");
+        assert!(start_out.contains("bootstrap start plan (dry-run)"));
+
+        let stop_out = execute(Command::BootstrapStop {
+            dry_run: true,
+            mode: BootstrapMode::User,
+            root: Some(bootstrap_root.clone()),
+            json: false,
+        })
+        .expect("bootstrap stop dry-run succeeds");
+        assert!(stop_out.contains("bootstrap stop plan (dry-run)"));
+
         let uninstall_out = execute(Command::Uninstall {
             dry_run: true,
-            system: false,
+            mode: BootstrapMode::User,
             root: Some(bootstrap_root.clone()),
             json: false,
         })
