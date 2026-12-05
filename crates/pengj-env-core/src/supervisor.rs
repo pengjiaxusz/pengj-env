@@ -134,7 +134,13 @@ fn is_process_running_windows(target_name: &str) -> bool {
     };
 
     let Ok(output) = Command::new("tasklist.exe")
-        .args(["/FI", &format!("IMAGENAME eq {image_name}"), "/FO", "CSV", "/NH"])
+        .args([
+            "/FI",
+            &format!("IMAGENAME eq {image_name}"),
+            "/FO",
+            "CSV",
+            "/NH",
+        ])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -496,7 +502,7 @@ where
             let external_daemon_stopped = self.entries.get(name).is_some_and(|entry| {
                 entry.task.kind == TaskKind::Daemon
                     && entry.state == TaskState::AlreadyRunning
-                    && !self.is_external_daemon_alive(&entry.task)
+                    && !is_external_daemon_alive(&self.probe, &self.readiness, &entry.task)
             });
 
             let Some(entry) = self.entries.get_mut(name) else {
@@ -547,7 +553,8 @@ where
             let already_running = match entry.task.kind {
                 TaskKind::GuiApp => entry.task.if_not_running && self.probe.is_running(&entry.task),
                 TaskKind::Daemon => {
-                    entry.task.if_not_running && self.is_external_daemon_alive(&entry.task)
+                    entry.task.if_not_running
+                        && is_external_daemon_alive(&self.probe, &self.readiness, &entry.task)
                 }
                 TaskKind::OneshotScript => false,
             };
@@ -663,15 +670,20 @@ where
         true
     }
 
-    /// 检查外部启动的 `Daemon` 是否仍在运行（优先 `readiness` 端口探测，其次进程名探测）。
-    fn is_external_daemon_alive(&self, task: &ManagedTask) -> bool {
-        if let Some(probe) = &task.readiness
-            && self.readiness.check(probe)
-        {
-            return true;
-        }
-        self.probe.is_running(task)
+}
+
+/// 检查外部启动的 `Daemon` 是否仍在运行（优先 `readiness` 端口探测，其次进程名探测）。
+fn is_external_daemon_alive<P: ProcessProbe, R: ReadinessChecker>(
+    probe: &P,
+    readiness: &R,
+    task: &ManagedTask,
+) -> bool {
+    if let Some(check) = &task.readiness
+        && readiness.check(check)
+    {
+        return true;
     }
+    probe.is_running(task)
 }
 
 fn schedule_backoff(entry: &mut ManagedEntry, now_ms: u64) {
