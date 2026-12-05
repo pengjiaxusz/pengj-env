@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.7.0...v0.8.0) (2026-12-05)
+
+
+### Features
+
+* **supervisor:** 支持开机自动安装重试、永不熔断守护与外部实例接管 ([#60](https://github.com/pengjiaxusz/pengj-env/issues/60)) ([7c5f2b8](https://github.com/pengjiaxusz/pengj-env/commit/7c5f2b8469e22a34ab32c5d445ba7f398cc6d9e6))
+
 ## [0.7.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.6.0...v0.7.0) (2026-12-04)
 
 
