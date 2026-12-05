@@ -56,6 +56,7 @@ export const DEPRECATED_LABELS = new Set([
 
 const SCOPE_PATTERN = "[a-z0-9][a-z0-9,._/-]*";
 const INTERNAL_QUESTION_RE = /\bQ\d+\b/i;
+export const ASSIGNEE_REQUIRED_STATUSES = new Set(["in progress", "in review", "done"]);
 
 export function validateIssueRecord(issue, options = {}) {
   const violations = [];
@@ -123,15 +124,27 @@ export function validateIssueRecord(issue, options = {}) {
     }
   }
 
+  const assignees = (issue?.assignees || [])
+    .map((a) => (typeof a === "string" ? a.trim() : a?.login?.trim()))
+    .filter(Boolean);
+
   if (!status) {
     violations.push("Native Issue Status must be set (Backlog, Todo, In progress, In review, or Done)");
-  } else if (
-    options.expectStatus &&
-    status.toLowerCase() !== String(options.expectStatus).trim().toLowerCase()
-  ) {
-    violations.push(
-      `Native Issue Status is "${status}", expected "${options.expectStatus}"`
-    );
+  } else {
+    if (
+      options.expectStatus &&
+      status.toLowerCase() !== String(options.expectStatus).trim().toLowerCase()
+    ) {
+      violations.push(
+        `Native Issue Status is "${status}", expected "${options.expectStatus}"`
+      );
+    }
+    if (ASSIGNEE_REQUIRED_STATUSES.has(status.toLowerCase()) && assignees.length === 0) {
+      const issueHint = issue?.number ? ` --issue ${issue.number}` : " --issue <N>";
+      violations.push(
+        `Issue with status "${status}" must have at least one assignee (run: node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs assign-issue${issueHint} --assignee @me)`
+      );
+    }
   }
 
   return {
@@ -392,6 +405,20 @@ function linkBlockedBy(repo, childNum, blockerNums) {
   console.log(JSON.stringify({ repo, child: childNum, blocked_by: linked, status: "linked_and_verified" }));
 }
 
+function assignIssue(repo, issueNums, assignee = "@me") {
+  const results = [];
+  for (const num of issueNums) {
+    runGh(["issue", "edit", String(num), "--repo", repo, "--add-assignee", assignee]);
+    const verified = ghJson(["api", `repos/${repo}/issues/${num}`]);
+    const assignees = (verified?.assignees || []).map((a) => a.login).filter(Boolean);
+    if (assignees.length === 0) {
+      throw new Error(`Verification failed: issue #${num} still has no assignees after adding "${assignee}"`);
+    }
+    results.push({ issue: num, assignees });
+  }
+  console.log(JSON.stringify({ repo, assigned: results }, null, 2));
+}
+
 function setStatus(repo, issueNums, targetStatus) {
   const [owner, name] = repo.split("/");
   const statusQuery = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){planningStatuses(first:20){nodes{id name}}}}`;
@@ -415,7 +442,7 @@ function setStatus(repo, issueNums, targetStatus) {
 
   const results = [];
   for (const num of issueNums) {
-    const issueQuery = `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){id}}}`;
+    const issueQuery = `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){id assignees(first:5){nodes{login}}}}}`;
     const issueResp = ghJson([
       "api",
       "graphql",
@@ -428,10 +455,12 @@ function setStatus(repo, issueNums, targetStatus) {
       "-F",
       `num=${num}`,
     ]);
-    const issueId = issueResp?.data?.repository?.issue?.id;
+    const issueNode = issueResp?.data?.repository?.issue;
+    const issueId = issueNode?.id;
     if (!issueId) {
       throw new Error(`Issue #${num} not found in ${repo}`);
     }
+    const existingAssignees = (issueNode?.assignees?.nodes || []).map((a) => a.login).filter(Boolean);
     const mut = `mutation($id:ID!,$statusId:ID!){updateIssue(input:{id:$id,statusId:$statusId}){issue{number status{name}}}}`;
     const mutResp = ghJson([
       "api",
@@ -447,7 +476,12 @@ function setStatus(repo, issueNums, targetStatus) {
     if (!finalName || finalName.toLowerCase() !== matched.name.toLowerCase()) {
       throw new Error(`Verification failed: issue #${num} status is "${finalName}", expected "${matched.name}"`);
     }
-    results.push({ issue: num, status: finalName });
+    let autoAssigned = false;
+    if (ASSIGNEE_REQUIRED_STATUSES.has(finalName.toLowerCase()) && existingAssignees.length === 0) {
+      runGh(["issue", "edit", String(num), "--repo", repo, "--add-assignee", "@me"]);
+      autoAssigned = true;
+    }
+    results.push({ issue: num, status: finalName, auto_assigned: autoAssigned });
   }
   console.log(JSON.stringify({ repo, updated: results }, null, 2));
 }
@@ -455,11 +489,14 @@ function setStatus(repo, issueNums, targetStatus) {
 function verifyIssue(repo, issueNum, expectStatus) {
   const issue = ghJson(["api", `repos/${repo}/issues/${issueNum}`]);
   const status = issue.status?.name || fetchNativeStatus(repo, issueNum);
+  const assignees = (issue.assignees || []).map((a) => a.login).filter(Boolean);
   const check = validateIssueRecord(
     {
+      number: issue.number,
       title: issue.title,
       body: issue.body,
       labels: issue.labels,
+      assignees,
       status,
     },
     { expectStatus }
@@ -472,6 +509,7 @@ function verifyIssue(repo, issueNum, expectStatus) {
       title: issue.title,
       state: issue.state,
       status,
+      assignees,
       labels: (issue.labels || []).map((l) => l.name),
     },
     violations: check.violations,
@@ -485,10 +523,13 @@ function verifyIssue(repo, issueNum, expectStatus) {
 function verifySpec(repo, specNum) {
   const spec = ghJson(["api", `repos/${repo}/issues/${specNum}`]);
   const specStatus = spec.status?.name || fetchNativeStatus(repo, specNum);
+  const specAssignees = (spec.assignees || []).map((a) => a.login).filter(Boolean);
   const specCheck = validateIssueRecord({
+    number: spec.number,
     title: spec.title,
     body: spec.body,
     labels: spec.labels,
+    assignees: specAssignees,
     status: specStatus,
   });
 
@@ -496,10 +537,13 @@ function verifySpec(repo, specNum) {
   let allOk = specCheck.ok;
   const tickets = subs.map((t) => {
     const tStatus = t.status?.name || fetchNativeStatus(repo, t.number);
+    const tAssignees = (t.assignees || []).map((a) => a.login).filter(Boolean);
     const tCheck = validateIssueRecord({
+      number: t.number,
       title: t.title,
       body: t.body,
       labels: t.labels,
+      assignees: tAssignees,
       status: tStatus,
     });
     if (!tCheck.ok) {
@@ -510,6 +554,7 @@ function verifySpec(repo, specNum) {
       title: t.title,
       state: t.state,
       status: tStatus,
+      assignees: tAssignees,
       labels: (t.labels || []).map((l) => l.name),
       blocked_by_open: t.issue_dependencies_summary?.blocked_by || 0,
       blocked_by_total: t.issue_dependencies_summary?.total_blocked_by || 0,
@@ -526,6 +571,7 @@ function verifySpec(repo, specNum) {
       title: spec.title,
       state: spec.state,
       status: specStatus,
+      assignees: specAssignees,
       labels: (spec.labels || []).map((l) => l.name),
       sub_issues_total: spec.sub_issues_summary?.total || 0,
       ok: specCheck.ok,
@@ -550,6 +596,7 @@ function main() {
         "  ensure-labels    --issue <N> --labels <a,b> [--repo owner/repo]",
         "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
+        "  assign-issue     --issue <N1,N2> [--assignee @me] [--repo owner/repo]",
         "  set-status       --issue <N1,N2> --status <Backlog|Todo|In progress|In review|Done> [--repo owner/repo]",
         "  verify-issue     --issue <N> [--expect-status <Status>] [--repo owner/repo]",
         "  verify-spec      --spec <N> [--repo owner/repo]",
@@ -583,6 +630,13 @@ function main() {
       const [childNum] = parseNumberList(flags.child, "child");
       const blockers = parseNumberList(flags.blocker, "blocker");
       linkBlockedBy(repo, childNum, blockers);
+      break;
+    }
+    case "assign-issue": {
+      const issues = parseNumberList(flags.issue, "issue");
+      const assignee =
+        typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : "@me";
+      assignIssue(repo, issues, assignee);
       break;
     }
     case "set-status": {

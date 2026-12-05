@@ -29,10 +29,9 @@
 
 无论是上游还是下游，每个仓库都必须通过同等硬门禁并**实际合并进各自默认分支**：
 1. **独立 Code Review**：无阻断缺陷、无架构妥协补丁。
-2. **远程 CI 全绿（`verify-routing`）**：
-   - 公开仓 → 原生 GitHub Actions CI 全绿；
-   - 私有仓 → 同组织 `ci-worker` 回写的全部 `ci/*` Commit Status 全绿；
-   - 涉及 GPU/Vulkan/Win11/真机 Benchmark 且配置了 Dagu → 补齐 Dagu 实测。
+2. **远程验证全绿（`verify-routing`）**：
+   - 已配置高性能 PC Dagu 节点（默认首选）→ 直接在 Dagu 跑完 Windows + 同机 WSL2 Linux 双环境全绿（见 `dagu` 技能），跳过慢速云端 CI（仅当仓库有 GitHub 硬分支保护要求 `ci/*` 时，才在 Dagu 绿灯后临合并前触发一次云端 CI）；
+   - 未配置 Dagu（回落）→ 公开仓走原生 GitHub Actions CI，私有仓走同组织 `ci-worker` 回写的全部 `ci/*` Commit Status。
    - **严禁带红灯强行合并**。
 3. **默认分支自适应、强制执行合并与合后核验**：
    - 通过 GitHub API 动态探测目标仓默认分支（如 `main`、`dev`，不写死 `main`）；
@@ -47,4 +46,3 @@
 当某个**私有**业务仓的痛点触发了**公开**上游库或 `pengj-templates` 的改造时：
 - 发往**公开**上游仓库的 Issue、PR、Commit、ADR 与评论中，**严禁**泄漏任何私有业务仓的名称、业务细节、内部路径或凭据；
 - 先将通用抽象落地至公开上游主分支，再切回私有下游仓完成消费与适配。
-
