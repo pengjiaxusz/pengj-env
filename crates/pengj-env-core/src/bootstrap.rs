@@ -71,15 +71,13 @@ impl CommandExecutor for SystemCommandExecutor {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = command
-            .output()
-            .map_err(|err| {
-                CoreError::Process(format!(
-                    "failed to spawn `{}` ({}): {err}",
-                    cmd.program,
-                    cmd.args.join(" ")
-                ))
-            })?;
+        let output = command.output().map_err(|err| {
+            CoreError::Process(format!(
+                "failed to spawn `{}` ({}): {err}",
+                cmd.program,
+                cmd.args.join(" ")
+            ))
+        })?;
 
         let status_code = output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
