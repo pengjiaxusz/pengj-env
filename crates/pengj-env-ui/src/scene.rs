@@ -184,7 +184,8 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
             NavigationViewItem::new(NAV_ID_SHIMS, "App Shims").with_icon(FluentIcon::Play),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_CONFIG, "Config & Plan").with_icon(FluentIcon::Documents),
+            NavigationViewItem::new(NAV_ID_CONFIG, "Config & Plan")
+                .with_icon(FluentIcon::Documents),
         ),
         NavigationViewMenuItem::Item(
             NavigationViewItem::new(NAV_ID_BOOTSTRAP, "Bootstrap").with_icon(FluentIcon::Package),
@@ -1551,6 +1552,7 @@ mod tests {
                 }],
                 config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
+                bootstrap_status: None,
                 plan_items: vec![PlanItemView {
                     name: String::from("example-daemon"),
                     kind: TaskKind::Daemon,

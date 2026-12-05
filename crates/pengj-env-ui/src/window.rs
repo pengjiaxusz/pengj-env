@@ -1118,7 +1118,12 @@ mod tests {
         assert_eq!(app.state().theme, ThemeMode::Light);
 
         app.handle_hit_action(HitAction::ValidateConfig, None);
-        app.handle_hit_action(HitAction::PreviewBootstrap { op: BootstrapOperation::Install }, None);
+        app.handle_hit_action(
+            HitAction::PreviewBootstrap {
+                op: BootstrapOperation::Install,
+            },
+            None,
+        );
         app.handle_hit_action(HitAction::CheckUpdate, None);
         app.handle_hit_action(
             HitAction::LaunchElevated(String::from("example-daemon")),
