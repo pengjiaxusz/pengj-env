@@ -163,6 +163,11 @@ cargo run -p pengj-templates-cli -- audit --dir <目标项目目录> --diff
    - **精准暂存（红线）**：**只能单独 `git add <file>` 本次同步报告里的 `[更新]` / `[新增]` 路径与 `.pengj-templates/manifest.json`**，**严禁 `git add .` 或 `git commit -a`**，防止误将工作区既有的无关改动或脏文件一并带入提交。
    - **提交信息语言跟随目标项目**：读取目标项目 `.pengj-templates/manifest.json` 的 `options.commit_zh`；为 `true` 时标题必须中文（如 `chore: 同步分层模板更新`），为 `false` 时必须英文（如 `chore: sync layered template updates`），commit-msg 钩子会强制校验。
    - **仅在用户事先明确要求不提交时豁免**：极速脚本传 `-NoCommit` / `-NoPush`，或手动跳过本步骤。没有这种明确指示就直接提交推送，不要询问。
+3. **同步后强制验绿直合默认分支门禁（硬门禁）**：
+   - **严禁滞留未合并的同步 PR**：下游仓库完成模板同步并推送分支 / 开 PR 后，**严禁只开一个 PR 滞留在那里不合**。
+   - **验绿后直接合并进默认分支**：必须等待并确认远程 CI / 门禁（如 `gate`、`ci-worker` 等）全部绿灯，然后**直接执行合并进下游仓库的默认分支**（优先 `squash` / 线性合并），确保其他 Agent 第一时间能用上最新模板与技能。
+   - **合并后二次核验与关单闭环**：合并后必须二次核验 `merged == true`、默认分支 `HEAD` 已推进，并关闭对应同步 Issue（原生 Status 切至 `Done`，若适用）。
+   - **唯一豁免例外**：仅当遭遇 GitHub 硬分支保护强制要求外部人工审批，或主分支存在与本次模板同步无关的既有阻断性红灯时，才允许暂留 Ready PR 并明确上报具体阻塞原因。
 
 <!-- PENGJ_TEMPLATE_END -->
 
