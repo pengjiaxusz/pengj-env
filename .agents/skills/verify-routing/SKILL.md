@@ -46,7 +46,9 @@ description: >-
   1. `<org>/ci-worker-<repo>`
   2. `<org>/ci-worker`
 - 所有代理仓均为上游 `pengjiaxusz/ci-worker` 的**零差异 Fork**，完全由目标仓库内的 `.pengj-templates/ci-worker.toml`（代理作业清单）配置驱动，严禁修改 Fork 内的 workflow 代码。
-- 先推送目标分支，再通过 `repository_dispatch`（`event_type: "run-ci"`，载荷 `{ sha, base_sha, ref, suite }`）或 `gh workflow run ci-run.yml --repo <org>/<worker> -f sha=<sha> -f ref=<branch> -f suite=all` 触发。
+- 先推送目标分支，再按阶段选用**两档云端 CI 路由**：
+  - **排错 / 迭代档**：单点修错时优先用 `gh workflow run ci-run.yml --repo <org>/<worker> -f sha=<sha> -f ref=<branch> -f jobs=<job_id>`（如受影响分区）和/或 `-f test_filter='<nextest_expr>'` 触发轻量化定向验证（自动跳过 gate 且不回写 Commit Status、独立并发组不互相取消），避免每轮修改都等待全量 `suite=all`。
+  - **合并前全量档**：所有定向排错通过后，在临合并前通过 `repository_dispatch`（`event_type: "run-ci"`，载荷 `{ sha, base_sha, ref, suite }`）或 `gh workflow run ci-run.yml --repo <org>/<worker> -f sha=<sha> -f ref=<branch> -f suite=all` 跑一次完整全量验证，获取全套 `ci/*` Commit Status 通行证。
 - 轮询目标仓库该 Commit 的原生 Commit Status（`GET /repos/<org>/<repo>/commits/<sha>/status`）直至全部 `ci/*` 上下文终态，失败时从对应代理仓 run 链接拉取日志。
 
 <!-- PENGJ_TEMPLATE_END -->
