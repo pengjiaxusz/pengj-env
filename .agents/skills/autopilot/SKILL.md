@@ -28,7 +28,7 @@ disable-model-invocation: true
 
 ## 全自动覆写契约（保留全部原子子技能手动能力）
 
-所有底层原子技能（`wayfinder`、`grill-with-docs`、`research`、`prototype`、`to-spec`、`to-tickets`、`implement-spec`、`code-review`、`template-sync`、`subrepo-sync`、`handoff`、`verify-routing`、`dagu`、`pr`、`tdd`、`wait-what`）保持独立不变，供用户随时手动调用。当 `autopilot` 调度子 Agent 执行相关阶段时：
+所有底层原子技能（`wayfinder`、`six-thinking-hats`、`grill-with-docs`、`research`、`prototype`、`to-spec`、`to-tickets`、`implement-spec`、`code-review`、`template-sync`、`subrepo-sync`、`handoff`、`verify-routing`、`dagu`、`pr`、`tdd`、`wait-what`）保持独立不变，供用户随时手动调用。当 `autopilot` 调度子 Agent 执行相关阶段时：
 - 完整复用对应子技能的产物格式、确定性脚本（`gh-issue-ops.mjs`、`pengj-templates-cli`）、标签/原生 Status 规范与验证路由；
 - **`autopilot` 显式覆写**所有 HITL 停步、人工方案确认、“制图后停下”以及“止步于 PR Ready for Review”的约束（硬熔断除外）。
 
@@ -52,6 +52,7 @@ disable-model-invocation: true
 
 ### 阶段 1：自主规划与实证决策
 - **C 档**：建立 `wayfinder:map`，由专用子 Agent 全自动推进前沿 `research`、`prototype` 与架构推演工单，逐项记录结论并毕业迷雾，直至路线彻底清晰。
+- **多视角顾问团（`six-thinking-hats`）**：在 **B / C 档**遇到复杂问题、产品体验痛点、跨角色权衡或迷雾需求需要跳出单一工程视角彻底梳理透彻时，主动调用 `six-thinking-hats` 技能召开真正的德博诺平行思维会议（自动在专属 GitHub Issue 中逐帽留档并在蓝帽收口后自动关闭），直接以会议结论指导后续 Spec、ADR 与架构拍板。
 - **B / C 档**：凡存在 ≥2 个可行方案且涉及性能、内存、接口演进或边界行为差异时，必须先派 **原型子 Agent（Prototyper）** 做一次性 Spike / Benchmark（重型编译与真机性能按 `verify-routing` 路由至远程 CI 或 Dagu），以量化数据拍板。
 - 概念与不可逆权衡落定时，同步更新 `GLOSSARY.md` 并起草/替代对应 ADR。
 - 按 `to-spec` 规范发布 Spec（`Backlog`），按 `to-tickets` 规范拆分垂直曳光弹工单并经 `gh-issue-ops.mjs` 完成原生父子/阻塞绑定与 `Todo` 流转，执行 `verify-spec` 确认 100% 完整。
@@ -67,7 +68,7 @@ disable-model-invocation: true
 ### 阶段 3：强制直合默认分支与联邦下游级联
 - **主仓库硬性合入门禁**：
   1. 将 PR 转为 Ready for Review，按目标仓库允许的线性合并方式（优先 `rebase` / `squash`，仅仓库限制时回退 `merge`）**实际执行合并进默认分支**。
-  2. **合后强制核验**：再次查询 GitHub API / `gh` 确认主 PR 的 `merged == true`（默认分支 HEAD 已推进）、主 Issue 状态为 `CLOSED`（若关闭关键词未自动关闭则显式关闭）、原生 Status 已切为 `Done`，并运行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs verify-issue --issue <N> --expect-status Done`（B/C 档运行 `verify-spec`）通过。**主 PR 仍处于 OPEN 或 `verify-issue` 未通过时严禁进入阶段 4 汇报**（除非命中需要外部人工审批的硬分支保护）。
+  2. **合后强制核验与合并关单防呆**：**严禁将 `gh pr merge` 与 `gh issue close` / `set-status Done` 拼在同一条未设 `set -e`（或等价错误中止）的命令链中**；必须先执行合并并经 GitHub API / `gh` 确认主 PR 的 `merged == true`（默认分支 HEAD 已推进）后，才允许执行 Issue 关闭与 `set-status Done`，杜绝“PR 合并冲突失败却误关 Issue”的中间态。随后确认主 Issue 状态为 `CLOSED`（若关闭关键词未自动关闭则显式关闭）、原生 Status 已切为 `Done`，并运行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs verify-issue --issue <N> --expect-status Done`（B/C 档运行 `verify-spec`）通过。**主 PR 仍处于 OPEN 或 `verify-issue` 未通过时严禁进入阶段 4 汇报**（除非命中需要外部人工审批的硬分支保护）。
 - **联邦下游级联**：若本次合入涉及 `pengj-templates` 或任意上游库/子仓库，立即触发**联邦下游级联**（见 `references/cross-repo-topology.md`）：动态扫描可访问账号/组织下的受影响仓库，按拓扑序逐仓拉起独立子 Agent 执行同步/破坏性适配/审查/CI 验收，并**逐仓执行合并 + 核验 `merged == true`** 进各自默认分支。
 
 ### 阶段 4：最终交付总结（`wait-what` 风格）
