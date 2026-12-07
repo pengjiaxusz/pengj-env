@@ -279,7 +279,7 @@ pub fn load_from_dirs(
         let raw: RawConfigFile =
             toml::from_str(&content).map_err(|source| CoreError::TomlParse {
                 path: path.clone(),
-                source,
+                source: Box::new(source),
             })?;
         if raw.runtime.strict_elevated_acl {
             runtime.strict_elevated_acl = true;
@@ -360,7 +360,7 @@ fn load_local_profile(path: &Path) -> Result<LocalProfileConfig, CoreError> {
     let content = fs::read_to_string(path)?;
     toml::from_str(&content).map_err(|source| CoreError::TomlParse {
         path: path.to_path_buf(),
-        source,
+        source: Box::new(source),
     })
 }
 
