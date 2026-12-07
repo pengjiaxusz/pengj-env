@@ -232,7 +232,7 @@ pub enum CoreError {
     TomlParse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),

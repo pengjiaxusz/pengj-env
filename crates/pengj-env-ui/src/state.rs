@@ -1,6 +1,7 @@
 //! 桌面客户端纯函数状态机与筛选归约逻辑。
 
 use serde::{Deserialize, Serialize};
+use unbound_ui::{SettingsState, ThemePreference};
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::{BootstrapMode, BootstrapStatusReport};
@@ -13,7 +14,7 @@ use crate::client::{
     UpdateCheckView,
 };
 
-/// 桌面客户端七大主导航页（完整覆盖 CLI 含 EnvSync / ShimSync 全部功能域）。
+/// 桌面客户端八大主导航页（完整覆盖 CLI 全部功能域与 Win11 模块化设置系统）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavPage {
@@ -25,16 +26,11 @@ pub enum NavPage {
     Config,
     Bootstrap,
     System,
+    Settings,
 }
 
-/// 界面明暗主题模式。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeMode {
-    #[default]
-    Dark,
-    Light,
-}
+/// 统一复用 `unbound-theme` 三态主题偏好（Light / Dark / System / HighContrast）。
+pub type ThemeMode = ThemePreference;
 
 /// 任务总览页的作用域筛选条件。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -129,7 +125,8 @@ impl ConfirmAction {
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub page: NavPage,
-    pub theme: ThemeMode,
+    pub theme: ThemePreference,
+    pub settings: SettingsState,
     pub scope_filter: ScopeFilter,
     pub state_filter: StateFilter,
     pub selected_task: Option<String>,
@@ -161,9 +158,11 @@ pub struct UiState {
 
 impl Default for UiState {
     fn default() -> Self {
+        let settings = SettingsState::default();
         Self {
             page: NavPage::Tasks,
-            theme: ThemeMode::Dark,
+            theme: settings.appearance.theme,
+            settings,
             scope_filter: ScopeFilter::All,
             state_filter: StateFilter::All,
             selected_task: None,
@@ -202,7 +201,12 @@ impl Default for UiState {
 #[derive(Debug, Clone)]
 pub enum UiAction {
     Navigate(NavPage),
+    /// 按标准三态顺序循环主题（`Light -> Dark -> System -> Light`）。
     ToggleTheme,
+    /// 显式设置三态或高对比度主题偏好并同步至 `settings.appearance.theme`。
+    SetTheme(ThemePreference),
+    /// 应用完整的 `unbound_ui::SettingsState` 并同步顶层主题偏好。
+    ApplySettings(Box<SettingsState>),
     SetScopeFilter(ScopeFilter),
     SetStateFilter(StateFilter),
     SelectTask(Option<String>),
@@ -212,7 +216,10 @@ pub enum UiAction {
     SetLogLimit(usize),
     SetBootstrapMode(BootstrapMode),
     ApplyStatus(Box<AggregatedStatus>),
-    ApplyLogs { task: String, lines: Vec<String> },
+    ApplyLogs {
+        task: String,
+        lines: Vec<String>,
+    },
     SetValidationSummary(String),
     SetBootstrapPreview(BootstrapPreviewView),
     SetUpdateStatus(UpdateCheckView),
@@ -233,10 +240,18 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             state.pending_confirm = None;
         }
         UiAction::ToggleTheme => {
-            state.theme = match state.theme {
-                ThemeMode::Dark => ThemeMode::Light,
-                ThemeMode::Light => ThemeMode::Dark,
-            };
+            let next = state.theme.cycle_three_state();
+            state.theme = next;
+            state.settings.appearance.theme = next;
+        }
+        UiAction::SetTheme(pref) => {
+            state.theme = pref;
+            state.settings.appearance.theme = pref;
+        }
+        UiAction::ApplySettings(settings) => {
+            let settings = *settings;
+            state.theme = settings.appearance.theme;
+            state.settings = settings;
         }
         UiAction::SetScopeFilter(filter) => {
             state.scope_filter = filter;
@@ -397,8 +412,17 @@ impl UiState {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use pengj_env_core::{PrivilegeLevel, TaskKind};
+    use super::{
+        ConfirmAction, NavPage, ScopeFilter, StateFilter, ThemePreference, UiAction, UiState,
+        reduce,
+    };
+    use crate::client::{
+        AggregatedStatus, ConfigOverview, DoctorSummary, ScopeConnectionState, TaskViewItem,
+    };
+    use pengj_env_core::env_sync::EnvScope;
+    use pengj_env_core::supervisor::TaskState;
+    use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
+    use unbound_ui::SettingsState;
 
     fn sample_status(offline: bool) -> AggregatedStatus {
         AggregatedStatus {
@@ -445,6 +469,7 @@ mod tests {
     fn reducer_filters_tasks_logs_and_toggles_offline_controls() {
         let mut state = UiState::default();
         assert!(!state.controls_enabled());
+        assert_eq!(state.theme, ThemePreference::System);
 
         reduce(
             &mut state,
@@ -492,8 +517,30 @@ mod tests {
         reduce(&mut state, UiAction::Navigate(NavPage::System));
         assert_eq!(state.pending_confirm, None);
 
+        // 验证三态循环：System -> Light -> Dark -> System 并同步到 SettingsState
         reduce(&mut state, UiAction::ToggleTheme);
-        assert_eq!(state.theme, ThemeMode::Light);
+        assert_eq!(state.theme, ThemePreference::Light);
+        assert_eq!(state.settings.appearance.theme, ThemePreference::Light);
+        reduce(&mut state, UiAction::ToggleTheme);
+        assert_eq!(state.theme, ThemePreference::Dark);
+        assert_eq!(state.settings.appearance.theme, ThemePreference::Dark);
+        reduce(&mut state, UiAction::ToggleTheme);
+        assert_eq!(state.theme, ThemePreference::System);
+        assert_eq!(state.settings.appearance.theme, ThemePreference::System);
+
+        // 验证 ApplySettings 同步状态并支持导航至 Settings 页
+        let mut updated_settings = SettingsState::default();
+        updated_settings.appearance.theme = ThemePreference::Light;
+        updated_settings.display.ui_scale = 1.25;
+        reduce(
+            &mut state,
+            UiAction::ApplySettings(Box::new(updated_settings)),
+        );
+        assert_eq!(state.theme, ThemePreference::Light);
+        assert!((state.settings.display.ui_scale - 1.25).abs() < f32::EPSILON);
+
+        reduce(&mut state, UiAction::Navigate(NavPage::Settings));
+        assert_eq!(state.page, NavPage::Settings);
 
         reduce(
             &mut state,

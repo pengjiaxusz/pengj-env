@@ -14,8 +14,9 @@ use pengj_env_core::ipc::default_ipc_endpoint;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_ui::client::{ControlPlaneClient, LocalControlPlaneClient};
 use pengj_env_ui::layout::{DEFAULT_VIEWPORT, verify_layout};
-use pengj_env_ui::state::{NavPage, ThemeMode, UiAction, UiState, reduce};
-use pengj_env_ui::window::{WindowHostConfig, run_windowed};
+use pengj_env_ui::state::{NavPage, UiAction, UiState, reduce};
+use pengj_env_ui::window::{UI_SETTINGS_FILE_NAME, WindowHostConfig, run_windowed};
+use unbound_ui::{JsonSettingsStore, ThemePreference};
 
 /// `pengj-env-gui` 命令行运行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +26,7 @@ struct GuiArgs {
     agent_ipc: Option<String>,
     service_ipc: Option<String>,
     page: NavPage,
-    theme: ThemeMode,
+    theme: Option<ThemePreference>,
     headless_check: bool,
     show_help: bool,
     show_version: bool,
@@ -39,7 +40,7 @@ impl Default for GuiArgs {
             agent_ipc: None,
             service_ipc: None,
             page: NavPage::Tasks,
-            theme: ThemeMode::Dark,
+            theme: None,
             headless_check: false,
             show_help: false,
             show_version: false,
@@ -94,7 +95,9 @@ fn parse_args(args: &[&str]) -> Result<GuiArgs, String> {
             }
             "--page" => {
                 let val = args.get(i + 1).ok_or_else(|| {
-                    String::from("--page requires tasks|logs|env|shims|config|bootstrap|system")
+                    String::from(
+                        "--page requires tasks|logs|env|shims|config|bootstrap|system|settings",
+                    )
                 })?;
                 parsed.page = match *val {
                     "tasks" => NavPage::Tasks,
@@ -104,19 +107,22 @@ fn parse_args(args: &[&str]) -> Result<GuiArgs, String> {
                     "config" => NavPage::Config,
                     "bootstrap" => NavPage::Bootstrap,
                     "system" => NavPage::System,
+                    "settings" => NavPage::Settings,
                     other => return Err(format!("invalid --page value: {other}")),
                 };
                 i += 2;
             }
             "--theme" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| String::from("--theme requires dark|light"))?;
-                parsed.theme = match *val {
-                    "dark" => ThemeMode::Dark,
-                    "light" => ThemeMode::Light,
+                let val = args.get(i + 1).ok_or_else(|| {
+                    String::from("--theme requires system|dark|light|high-contrast")
+                })?;
+                parsed.theme = Some(match *val {
+                    "system" => ThemePreference::System,
+                    "dark" => ThemePreference::Dark,
+                    "light" => ThemePreference::Light,
+                    "high-contrast" => ThemePreference::HighContrast,
                     other => return Err(format!("invalid --theme value: {other}")),
-                };
+                });
                 i += 2;
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -136,8 +142,8 @@ fn usage() -> &'static str {
        --state-dir <dir>        Override state/log directory\n\
        --agent-ipc <endpoint>   Override Agent IPC endpoint\n\
        --service-ipc <endpoint> Override Service IPC endpoint\n\
-       --page <tasks|logs|env|shims|config|bootstrap|system> Initial navigation page\n\
-       --theme <dark|light>     Initial color theme\n\
+       --page <tasks|logs|env|shims|config|bootstrap|system|settings> Initial navigation page\n\
+       --theme <system|dark|light|high-contrast> Initial color theme preference\n\
        --headless-check         Run unbound-headless layout verification and print JSON report\n\
        -V, --version            Print version\n\
        -h, --help               Print this help message"
@@ -168,11 +174,18 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
     }
 
     let client = build_client(&args);
+    let settings_path = client.config_dir.join(UI_SETTINGS_FILE_NAME);
+    let mut persisted_settings = JsonSettingsStore::new(&settings_path).load_or_default();
+    if let Some(theme_override) = args.theme {
+        persisted_settings.appearance.theme = theme_override;
+    }
+
     let status = client.fetch_status();
 
     let mut state = UiState {
         page: args.page,
-        theme: args.theme,
+        theme: persisted_settings.appearance.theme,
+        settings: persisted_settings,
         ..UiState::default()
     };
     reduce(&mut state, UiAction::ApplyStatus(Box::new(status)));
@@ -201,6 +214,7 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
             NavPage::Config,
             NavPage::Bootstrap,
             NavPage::System,
+            NavPage::Settings,
         ] {
             let mut probe_state = state.clone();
             probe_state.page = page;
@@ -236,7 +250,11 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
     }
 
     // 默认路径：启动原生可交互桌面窗口（Windows Win32 / Linux Wayland+X11 + Vulkan 1.3）
-    run_windowed(client, state, WindowHostConfig::default())?;
+    let window_cfg = WindowHostConfig {
+        settings_path: Some(settings_path),
+        ..WindowHostConfig::default()
+    };
+    run_windowed(client, state, window_cfg)?;
     Ok(None)
 }
 
@@ -258,30 +276,33 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{GuiArgs, parse_args, run_gui};
+    use pengj_env_ui::state::NavPage;
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::TempDir;
+    use unbound_ui::ThemePreference;
 
     #[test]
     fn parses_gui_cli_arguments() {
         let parsed = parse_args(&[
             "--page",
-            "logs",
+            "settings",
             "--theme",
-            "light",
+            "system",
             "--headless-check",
             "--config",
             "/tmp/cfg",
         ])
         .expect("parse args");
-        assert_eq!(parsed.page, NavPage::Logs);
-        assert_eq!(parsed.theme, ThemeMode::Light);
+        assert_eq!(parsed.page, NavPage::Settings);
+        assert_eq!(parsed.theme, Some(ThemePreference::System));
         assert!(parsed.headless_check);
         assert_eq!(parsed.config_dir, Some(PathBuf::from("/tmp/cfg")));
     }
 
     #[test]
-    fn headless_check_verifies_all_five_pages_and_outputs_clean_json() {
+    fn headless_check_verifies_all_eight_pages_and_outputs_clean_json() {
         let tmp = TempDir::new().expect("create temp dir");
         let cfg_dir = tmp.path().join("cfg");
         let state_dir = tmp.path().join("state");
@@ -314,6 +335,6 @@ kind = "daemon"
         assert_eq!(val["all_clean"], true);
         assert_eq!(val["offline_fallback"], true);
         assert_eq!(val["task_count"], 1);
-        assert_eq!(val["pages"].as_array().expect("pages array").len(), 7);
+        assert_eq!(val["pages"].as_array().expect("pages array").len(), 8);
     }
 }

@@ -4,6 +4,7 @@
 //! 仅在数据就绪时通过 `WakeHandle::wake()` 唤醒 `FramePacer` 重绘；
 //! 并在 `poll_updates` 中推进 `NavigationShell::tick_now()` 弹簧动效实现丝滑侧栏折叠。
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -12,9 +13,11 @@ use std::time::Duration;
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
+use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use unbound_ui::{
-    AppConfig, AppContext, AppIcon, NavigationShell, NavigationViewEvent, StartupHandle, ThemeKind,
-    UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
+    AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind, JsonSettingsStore,
+    NavigationShell, NavigationViewEvent, SettingsCanvasView, SettingsEvent, StartupHandle,
+    ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
 };
 
 use crate::client::{
@@ -23,10 +26,13 @@ use crate::client::{
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
-    HitAction, NAV_ID_THEME, build_navigation_shell, draw_with_navigation_and_cursor,
-    id_to_nav_page, sync_navigation_shell,
+    HitAction, NAV_ID_THEME, build_navigation_shell, build_settings_canvas_view,
+    draw_with_navigation_and_settings, id_to_nav_page, sync_navigation_shell,
 };
-use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ThemeMode, UiAction, UiState, reduce};
+use crate::state::{ConfirmAction, FeedbackBanner, NavPage, UiAction, UiState, reduce};
+
+/// 桌面端模块化设置持久化文件名（位于 `pengj-env` 配置目录下）。
+pub const UI_SETTINGS_FILE_NAME: &str = "ui-settings.json";
 
 /// 原生窗口宿主启动参数。
 #[derive(Debug, Clone)]
@@ -35,6 +41,8 @@ pub struct WindowHostConfig {
     pub width: u32,
     pub height: u32,
     pub refresh_interval: Duration,
+    /// 可选 UI 设置 JSON 文件路径；为 `None` 时默认落盘至 `pengj-env` 配置目录下的 `ui-settings.json`。
+    pub settings_path: Option<PathBuf>,
 }
 
 impl Default for WindowHostConfig {
@@ -44,7 +52,25 @@ impl Default for WindowHostConfig {
             width: DEFAULT_VIEWPORT.size.x as u32,
             height: DEFAULT_VIEWPORT.size.y as u32,
             refresh_interval: Duration::from_secs(2),
+            settings_path: None,
         }
+    }
+}
+
+/// 将设置系统的后景材质偏好与透明开关映射为 `AppConfig::backdrop`。
+#[must_use]
+pub const fn resolve_backdrop_preference(
+    kind: BackdropPreferenceKind,
+    transparency_enabled: bool,
+) -> BackdropPreference {
+    if !transparency_enabled {
+        return BackdropPreference::None;
+    }
+    match kind {
+        BackdropPreferenceKind::Mica => BackdropPreference::Mica,
+        BackdropPreferenceKind::Tabbed => BackdropPreference::Tabbed,
+        BackdropPreferenceKind::Acrylic => BackdropPreference::Acrylic,
+        BackdropPreferenceKind::None => BackdropPreference::None,
     }
 }
 
@@ -135,6 +161,9 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     client: Arc<C>,
     state: UiState,
     nav_shell: NavigationShell,
+    settings_view: SettingsCanvasView,
+    settings_store: Option<JsonSettingsStore>,
+    last_applied_theme: ThemeKind,
     router: WidgetRouter<HitAction>,
     refresh_interval: Duration,
     updates_rx: mpsc::Receiver<WorkerUpdate>,
@@ -159,12 +188,28 @@ impl<C: ControlPlaneClient + 'static> Drop for PengjEnvDesktopApp<C> {
 impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     /// 构建桌面客户端应用；真实 IPC 轮询将在后台线程非阻塞运行。
     pub fn new(client: C, state: UiState, refresh_interval: Duration) -> Self {
+        Self::with_settings_store(client, state, refresh_interval, None)
+    }
+
+    /// 构建带可选 [`JsonSettingsStore`] 持久化适配器的桌面客户端应用。
+    pub fn with_settings_store(
+        client: C,
+        mut state: UiState,
+        refresh_interval: Duration,
+        settings_store: Option<JsonSettingsStore>,
+    ) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel();
+        state.settings.appearance.theme = state.theme;
         let nav_shell = build_navigation_shell(&state);
+        let settings_view = build_settings_canvas_view(state.settings.clone());
+        let last_applied_theme = settings_view.effective_theme_kind();
         Self {
             client: Arc::new(client),
             state,
             nav_shell,
+            settings_view,
+            settings_store,
+            last_applied_theme,
             router: WidgetRouter::new(),
             refresh_interval,
             updates_rx,
@@ -180,6 +225,98 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     /// 只读访问当前视图状态（便于单元测试）。
     pub fn state(&self) -> &UiState {
         &self.state
+    }
+
+    /// 只读访问模块化设置画布视图（便于单元测试与状态检视）。
+    pub fn settings_view(&self) -> &SettingsCanvasView {
+        &self.settings_view
+    }
+
+    /// 可变访问模块化设置画布视图。
+    pub fn settings_view_mut(&mut self) -> &mut SettingsCanvasView {
+        &mut self.settings_view
+    }
+
+    fn persist_settings(&self) {
+        if let Some(store) = &self.settings_store {
+            let _ = store.save(&self.settings_view.state);
+        }
+    }
+
+    fn sync_settings_to_state_and_ctx(&mut self, persist: bool, ctx: Option<&mut AppContext>) {
+        reduce(
+            &mut self.state,
+            UiAction::ApplySettings(Box::new(self.settings_view.state.clone())),
+        );
+        sync_navigation_shell(&mut self.nav_shell, &self.state);
+        let desired = self.settings_view.effective_theme_kind();
+        self.last_applied_theme = desired;
+        if let Some(c) = ctx {
+            c.set_theme(desired);
+            c.invalidate();
+        }
+        if persist {
+            self.persist_settings();
+        }
+    }
+
+    /// 响应操作系统深浅色主题切换（在 `ThemePreference::System` 下实时生效）。
+    pub fn handle_system_theme_changed(&mut self, system_dark: bool, ctx: Option<&mut AppContext>) {
+        self.settings_view.apply_system_dark(system_dark);
+        let desired = self.settings_view.effective_theme_kind();
+        self.last_applied_theme = desired;
+        if let Some(c) = ctx {
+            c.set_theme(desired);
+            c.invalidate();
+        }
+    }
+
+    /// 将设置页字符输入（全局搜索框 / Hex 颜色输入框）路由至 [`SettingsCanvasView`]。
+    pub fn handle_settings_text_input(&mut self, ch: char, ctx: Option<&mut AppContext>) {
+        if self.state.page == NavPage::Settings {
+            self.settings_view.handle_text_input(ch);
+            if let Some(c) = ctx {
+                c.invalidate();
+            }
+        }
+    }
+
+    /// 将设置页退格键路由至 [`SettingsCanvasView`]。
+    pub fn handle_settings_backspace(&mut self, ctx: Option<&mut AppContext>) {
+        if self.state.page == NavPage::Settings {
+            self.settings_view.handle_backspace();
+            if let Some(c) = ctx {
+                c.invalidate();
+            }
+        }
+    }
+
+    /// 将设置页垂直滚轮增量路由至 [`SettingsCanvasView`]。
+    pub fn handle_settings_scroll(&mut self, delta_y: f32, ctx: Option<&mut AppContext>) {
+        if self.state.page == NavPage::Settings {
+            self.settings_view.handle_scroll(delta_y);
+            if let Some(c) = ctx {
+                c.invalidate();
+            }
+        }
+    }
+
+    /// 将设置页点击路由至 [`SettingsCanvasView`]，并在设置项变更时实时同步与持久化。
+    pub fn handle_settings_click(
+        &mut self,
+        pos: Vec2,
+        ctx: Option<&mut AppContext>,
+    ) -> Vec<SettingsEvent> {
+        let events = self.settings_view.handle_click(pos);
+        let should_persist = events
+            .iter()
+            .any(|ev| !matches!(ev, SettingsEvent::ModuleNavigated { .. }));
+        if !events.is_empty() {
+            self.sync_settings_to_state_and_ctx(should_persist, ctx);
+        } else if let Some(c) = ctx {
+            c.invalidate();
+        }
+        events
     }
 
     fn dispatch_worker_command(&self, cmd: WorkerCommand) {
@@ -280,14 +417,8 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
             }
             HitAction::ToggleTheme => {
-                reduce(&mut self.state, UiAction::ToggleTheme);
-                sync_navigation_shell(&mut self.nav_shell, &self.state);
-                if let Some(c) = ctx {
-                    c.set_theme(match self.state.theme {
-                        ThemeMode::Dark => ThemeKind::Dark,
-                        ThemeMode::Light => ThemeKind::Light,
-                    });
-                }
+                let _ = self.settings_view.cycle_theme_three_state();
+                self.sync_settings_to_state_and_ctx(true, ctx);
             }
             HitAction::ReloadAll => {
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
@@ -793,6 +924,16 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         if self.drain_worker_updates() {
             ctx.invalidate();
         }
+        // 同步操作系统强调色至模块化设置视图。
+        if self.settings_view.system_accent != ctx.system_accent() {
+            self.settings_view.apply_system_accent(ctx.system_accent());
+            ctx.invalidate();
+        }
+        // 捕获操作系统深浅色切换（RunnerHost 在 System 模式下更新 ctx.theme），
+        // 同步刷新 system_dark 并按当前 ThemePreference 施加目标主题。
+        if ctx.theme() != self.last_applied_theme {
+            self.handle_system_theme_changed(ctx.theme() == ThemeKind::Dark, Some(ctx));
+        }
         // 持续推进 NavigationShell 侧栏折叠与指示条弹簧动画，收敛后自动恢复零重绘。
         if self.nav_shell.tick_now() {
             ctx.request_animation_frame();
@@ -800,9 +941,12 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
     }
 
     fn draw(&mut self, ctx: &AppContext, canvas: &mut UiCanvas<'_>) {
-        let targets = draw_with_navigation_and_cursor(
+        let settings_path = self.settings_store.as_ref().map(JsonSettingsStore::path);
+        let targets = draw_with_navigation_and_settings(
             &self.state,
             &mut self.nav_shell,
+            Some(&mut self.settings_view),
+            settings_path,
             ctx.content_rect(),
             ctx.is_backdrop_active(),
             self.router.cursor(),
@@ -818,26 +962,39 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         let pos = Vec2::new(x, y);
         let nav_changed = self.nav_shell.on_pointer_move(ctx.content_rect(), pos);
         let content_changed = self.router.on_pointer_move(pos);
-        if nav_changed || content_changed {
+        let settings_changed = if self.state.page == NavPage::Settings {
+            self.settings_view.on_pointer_move(pos)
+        } else {
+            false
+        };
+        if nav_changed || content_changed || settings_changed {
             ctx.invalidate();
         }
     }
 
     fn on_click(&mut self, ctx: &mut AppContext, x: f32, y: f32) {
-        if let Some(action) = self.router.hit_test(Vec2::new(x, y)) {
+        let pos = Vec2::new(x, y);
+        if let Some(action) = self.router.hit_test(pos) {
             self.handle_hit_action(action, Some(ctx));
             return;
         }
 
-        let events = self.nav_shell.on_click(ctx.content_rect(), Vec2::new(x, y));
+        let events = self.nav_shell.on_click(ctx.content_rect(), pos);
         let mut animate = false;
         let mut navigated = false;
         for event in events {
             match event {
-                NavigationViewEvent::ItemInvoked { item_id: id, .. } => {
+                NavigationViewEvent::ItemInvoked {
+                    item_id: id,
+                    is_settings_invoked,
+                } => {
                     if id == NAV_ID_THEME {
                         self.handle_hit_action(HitAction::ToggleTheme, Some(ctx));
                         navigated = true;
+                    } else if is_settings_invoked {
+                        self.handle_hit_action(HitAction::Navigate(NavPage::Settings), Some(ctx));
+                        navigated = true;
+                        animate = true;
                     } else if let Some(page) = id_to_nav_page(id) {
                         self.handle_hit_action(HitAction::Navigate(page), Some(ctx));
                         navigated = true;
@@ -845,10 +1002,16 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                     }
                 }
                 NavigationViewEvent::SelectionChanged {
-                    selected_item_id: Some(id),
-                    ..
+                    selected_item_id,
+                    is_settings_selected,
                 } => {
-                    if let Some(page) = id_to_nav_page(id) {
+                    if is_settings_selected {
+                        self.handle_hit_action(HitAction::Navigate(NavPage::Settings), Some(ctx));
+                        navigated = true;
+                        animate = true;
+                    } else if let Some(id) = selected_item_id
+                        && let Some(page) = id_to_nav_page(id)
+                    {
                         self.handle_hit_action(HitAction::Navigate(page), Some(ctx));
                         navigated = true;
                         animate = true;
@@ -862,6 +1025,10 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                 }
                 _ => {}
             }
+        }
+        if !navigated && self.state.page == NavPage::Settings {
+            let _ = self.handle_settings_click(pos, Some(ctx));
+            return;
         }
         if animate {
             ctx.request_animation_frame();
@@ -877,28 +1044,62 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
     initial_state: UiState,
     config: WindowHostConfig,
 ) -> Result<(), String> {
-    let initial_theme = match initial_state.theme {
-        ThemeMode::Dark => ThemeKind::Dark,
-        ThemeMode::Light => ThemeKind::Light,
-    };
+    let settings_path = config.settings_path.unwrap_or_else(|| {
+        HostBackend
+            .default_paths()
+            .config_dir
+            .join(UI_SETTINGS_FILE_NAME)
+    });
+    let settings_store = JsonSettingsStore::new(settings_path);
+    let backdrop = resolve_backdrop_preference(
+        initial_state.settings.appearance.backdrop,
+        initial_state.settings.appearance.transparency_enabled,
+    );
     let app_cfg = AppConfig {
         title: config.title,
         width: config.width,
         height: config.height,
-        initial_theme,
+        initial_theme: initial_state.theme.resolve(true),
+        // 宿主始终保持 System 监听以接收平台 ThemeChanged 事件，
+        // 由 PengjEnvDesktopApp 按用户 ThemePreference 精确裁决最终生效主题。
+        theme_preference: ThemePreference::System,
+        backdrop,
         icon: load_app_icon(),
         ..AppConfig::default()
     };
-    let app = PengjEnvDesktopApp::new(client, initial_state, config.refresh_interval);
+    let app = PengjEnvDesktopApp::with_settings_store(
+        client,
+        initial_state,
+        config.refresh_interval,
+        Some(settings_store),
+    );
     run_app(app_cfg, app)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::client::{ConfigOverview, DoctorSummary, TaskViewItem};
+    use super::{
+        PengjEnvDesktopApp, UI_SETTINGS_FILE_NAME, load_app_icon, resolve_backdrop_preference,
+    };
+    use crate::client::{
+        AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ConfigOverview,
+        ControlPlaneClient, DoctorSummary, EnvSyncPreviewView, ScopeConnectionState,
+        ShimsPreviewView, TaskViewItem, UpdateCheckView,
+    };
+    use crate::scene::HitAction;
+    use crate::state::{ConfirmAction, NavPage, UiAction, UiState, reduce};
+    use pengj_env_core::bootstrap::BootstrapMode;
+    use pengj_env_core::env_sync::EnvScope;
     use pengj_env_core::supervisor::TaskState;
-    use pengj_env_core::{PrivilegeLevel, TaskKind};
+    use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use unbound_ui::{
+        BackdropPreference, BackdropPreferenceKind, JsonSettingsStore, StartupHandle, ThemeKind,
+        ThemePreference, UnboundApp, WakeHandle,
+    };
 
     struct MockClient {
         calls: Mutex<Vec<String>>,
@@ -1119,8 +1320,13 @@ mod tests {
         app.handle_hit_action(HitAction::Navigate(NavPage::Logs), None);
         assert_eq!(app.state().page, NavPage::Logs);
 
+        // 默认 ThemePreference::System -> Light -> Dark -> System
         app.handle_hit_action(HitAction::ToggleTheme, None);
-        assert_eq!(app.state().theme, ThemeMode::Light);
+        assert_eq!(app.state().theme, ThemePreference::Light);
+        assert_eq!(
+            app.settings_view().state.appearance.theme,
+            ThemePreference::Light
+        );
 
         app.handle_hit_action(HitAction::ValidateConfig, None);
         app.handle_hit_action(
@@ -1197,5 +1403,68 @@ mod tests {
         assert!(calls2.iter().any(|c| c == "sync_shims:false"));
         assert!(app.state().env_preview.is_some());
         assert!(app.state().shims_preview.is_some());
+    }
+
+    #[test]
+    fn settings_persistence_three_state_sync_and_input_routing_work_end_to_end() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let settings_path = tmp.path().join(UI_SETTINGS_FILE_NAME);
+        let store = JsonSettingsStore::new(&settings_path);
+
+        let client = MockClient::new();
+        let initial = UiState::default();
+        let mut app = PengjEnvDesktopApp::with_settings_store(
+            client,
+            initial,
+            Duration::from_secs(10),
+            Some(store.clone()),
+        );
+
+        // 三态切换：System -> Light -> Dark -> System，每次均实时落盘 ui-settings.json
+        assert_eq!(app.state().theme, ThemePreference::System);
+        app.handle_hit_action(HitAction::ToggleTheme, None);
+        assert_eq!(app.state().theme, ThemePreference::Light);
+        assert_eq!(
+            store.load_or_default().appearance.theme,
+            ThemePreference::Light
+        );
+
+        app.handle_hit_action(HitAction::ToggleTheme, None);
+        assert_eq!(app.state().theme, ThemePreference::Dark);
+        assert_eq!(
+            store.load_or_default().appearance.theme,
+            ThemePreference::Dark
+        );
+
+        // 固定 Dark 模式下，系统切换为浅色不应改变有效主题
+        app.handle_system_theme_changed(false, None);
+        assert_eq!(app.settings_view().effective_theme_kind(), ThemeKind::Dark);
+
+        // 切回 System 模式后立即跟随最新记录的 system_dark=false（Light）
+        app.handle_hit_action(HitAction::ToggleTheme, None);
+        assert_eq!(app.state().theme, ThemePreference::System);
+        assert_eq!(app.settings_view().effective_theme_kind(), ThemeKind::Light);
+        app.handle_system_theme_changed(true, None);
+        assert_eq!(app.settings_view().effective_theme_kind(), ThemeKind::Dark);
+
+        // 导航至 Settings 页并验证文本输入（搜索）、退格与滚轮路由
+        app.handle_hit_action(HitAction::Navigate(NavPage::Settings), None);
+        assert_eq!(app.state().page, NavPage::Settings);
+        app.handle_settings_text_input('m', None);
+        app.handle_settings_text_input('i', None);
+        assert_eq!(app.settings_view().view_state.search_query, "mi");
+        app.handle_settings_backspace(None);
+        assert_eq!(app.settings_view().view_state.search_query, "m");
+        app.handle_settings_scroll(48.0, None);
+
+        // 验证后景材质映射
+        assert_eq!(
+            resolve_backdrop_preference(BackdropPreferenceKind::Mica, true),
+            BackdropPreference::Mica
+        );
+        assert_eq!(
+            resolve_backdrop_preference(BackdropPreferenceKind::Acrylic, false),
+            BackdropPreference::None
+        );
     }
 }
