@@ -1258,7 +1258,6 @@ fn draw_tasks_page(
             task.kind, task.scope, task.privilege, pid_str, task.restart_count, task.source_label
         );
 
-
         let show_elevated = state.controls_enabled()
             && task.privilege == PrivilegeLevel::Elevated
             && state.service_online();
@@ -1622,19 +1621,21 @@ fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
     );
     let summary =
         DescriptionsDesc::new(desc_rect, format!("System Diagnostics (v{})", doc.version))
-        .columns(2)
-        .item("Platform", format!("{} ({})", doc.platform, doc.backend))
-        .item(
-            "Capabilities",
-            format!(
-                "agent={} · service={} · broker={}",
-                doc.supports_user_agent, doc.supports_system_service, doc.supports_elevated_broker
-            ),
-        )
-        .item("Agent IPC", &doc.agent_endpoint)
-        .item("Agent Status", format!("{:?}", state.agent_connection))
-        .item("Service IPC", &doc.service_endpoint)
-        .item("Service Status", format!("{:?}", state.service_connection));
+            .columns(2)
+            .item("Platform", format!("{} ({})", doc.platform, doc.backend))
+            .item(
+                "Capabilities",
+                format!(
+                    "agent={} · service={} · broker={}",
+                    doc.supports_user_agent,
+                    doc.supports_system_service,
+                    doc.supports_elevated_broker
+                ),
+            )
+            .item("Agent IPC", &doc.agent_endpoint)
+            .item("Agent Status", format!("{:?}", state.agent_connection))
+            .item("Service IPC", &doc.service_endpoint)
+            .item("Service Status", format!("{:?}", state.service_connection));
     canvas.emit_widget(
         NODE_INFO_ROW_BASE,
         &summary,
@@ -1790,13 +1791,7 @@ fn draw_info_cards(rows: &[InfoCardRow], body_rect: Rect, canvas: &mut UiCanvas<
             if !row.description.is_empty() {
                 alert = alert.with_message(&row.description);
             }
-            canvas.emit_widget(
-                node_id,
-                &alert,
-                row_rect,
-                ControlState::default(),
-                &(),
-            );
+            canvas.emit_widget(node_id, &alert, row_rect, ControlState::default(), &());
         } else {
             let card = SettingsCardDesc::new(row_rect, &row.title)
                 .with_description(&row.description)
