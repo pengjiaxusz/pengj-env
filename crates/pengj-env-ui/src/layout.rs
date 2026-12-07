@@ -19,7 +19,6 @@ use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
 /// 桌面窗口默认逻辑视口尺寸。
 pub const DEFAULT_VIEWPORT: Rect = Rect::new(0.0, 0.0, 1120.0, 720.0);
 
-
 /// 应用侧语义颜色表（映射到 `unbound-theme` 调色板）。
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedColors {

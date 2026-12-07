@@ -24,8 +24,7 @@ use crate::client::{
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
     HitAction, HitTarget, NAV_ID_THEME, build_navigation_shell, draw_with_navigation_and_cursor,
-    hit_test,
-    id_to_nav_page, sync_navigation_shell,
+    hit_test, id_to_nav_page, sync_navigation_shell,
 };
 use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ThemeMode, UiAction, UiState, reduce};
 

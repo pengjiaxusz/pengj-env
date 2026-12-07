@@ -15,8 +15,8 @@ use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
 use unbound_ui::{
     ControlState, FluentIcon, NavigationShell, NavigationViewIcon, NavigationViewItem,
-    NavigationViewLayout, NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase, Rect,
-    Token, UiCanvas, Vec2,
+    NavigationViewLayout, NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase,
+    Rect, Token, UiCanvas, Vec2,
 };
 use unbound_widgets::alert::{AlertDesc, Severity};
 use unbound_widgets::badge::{BadgeDesc, BadgeVariant};
@@ -525,7 +525,12 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut x,
                 3,
                 &[
-                    ("50", 48.0, state.log_limit == 50, HitAction::SetLogLimit(50)),
+                    (
+                        "50",
+                        48.0,
+                        state.log_limit == 50,
+                        HitAction::SetLogLimit(50),
+                    ),
                     (
                         "100",
                         52.0,
@@ -1260,7 +1265,7 @@ fn draw_tasks_page(
             (_, PrivilegeLevel::Elevated) => FluentIcon::Shield,
             (TaskKind::GuiApp, _) => FluentIcon::Window,
             (TaskKind::Daemon, _) => FluentIcon::Cpu,
-            (TaskKind::OneShot, _) => FluentIcon::Rocket,
+            (TaskKind::OneshotScript, _) => FluentIcon::Rocket,
         };
         let pid_str = task
             .pid
@@ -1334,7 +1339,12 @@ fn draw_tasks_page(
             let action_base = NODE_TASK_ACTION_BASE + (idx as u64) * 3;
 
             if show_elevated {
-                let elev_rect = Rect::new(row_rect.origin.x + row_rect.size.x - 278.0, btn_y, 92.0, btn_h);
+                let elev_rect = Rect::new(
+                    row_rect.origin.x + row_rect.size.x - 278.0,
+                    btn_y,
+                    92.0,
+                    btn_h,
+                );
                 let elev_btn = ButtonDesc::label("Elevated")
                     .variant(ButtonVariant::Secondary)
                     .size(ButtonSize::Sm)
@@ -1349,8 +1359,12 @@ fn draw_tasks_page(
                 );
             }
 
-            let restart_rect =
-                Rect::new(row_rect.origin.x + row_rect.size.x - 178.0, btn_y, 82.0, btn_h);
+            let restart_rect = Rect::new(
+                row_rect.origin.x + row_rect.size.x - 178.0,
+                btn_y,
+                82.0,
+                btn_h,
+            );
             let restart_btn = ButtonDesc::label("Restart")
                 .variant(ButtonVariant::Primary)
                 .size(ButtonSize::Sm);
@@ -1363,8 +1377,12 @@ fn draw_tasks_page(
                 canvas,
             );
 
-            let stop_rect =
-                Rect::new(row_rect.origin.x + row_rect.size.x - 88.0, btn_y, 72.0, btn_h);
+            let stop_rect = Rect::new(
+                row_rect.origin.x + row_rect.size.x - 88.0,
+                btn_y,
+                72.0,
+                btn_h,
+            );
             let stop_btn = ButtonDesc::label("Stop")
                 .variant(ButtonVariant::Secondary)
                 .size(ButtonSize::Sm);
@@ -1404,7 +1422,12 @@ fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
 
     let term_y = header_rect.origin.y + header_rect.size.y + ROW_GAP;
     let term_h = (body_rect.origin.y + body_rect.size.y - term_y).max(80.0);
-    let term_rect = Rect::new(body_rect.origin.x, term_y, body_rect.size.x.max(160.0), term_h);
+    let term_rect = Rect::new(
+        body_rect.origin.x,
+        term_y,
+        body_rect.size.x.max(160.0),
+        term_h,
+    );
 
     // 传入非空占位行，规避 TerminalViewDesc 空列表时回退展示示例占位文本的缺陷。
     let display_lines: Vec<String> = if lines.is_empty() {
@@ -1468,7 +1491,10 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
         .or(state.validation_summary.as_deref())
         .unwrap_or("OK (read-only declarative config)");
     if state.config_overview.validation_error.is_some() {
-        rows.push(InfoCardRow::warning("Config Validation Error", validation_text));
+        rows.push(InfoCardRow::warning(
+            "Config Validation Error",
+            validation_text,
+        ));
     } else {
         rows.push(InfoCardRow::card(
             "Validation",
@@ -1557,7 +1583,11 @@ fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'
         rows.push(InfoCardRow::card(
             format!("User Mode ({})", st.user.unit_name),
             user_state,
-            if st.user.running { "Running" } else { "Stopped" },
+            if st.user.running {
+                "Running"
+            } else {
+                "Stopped"
+            },
             FluentIcon::User,
         ));
         rows.push(InfoCardRow::card(
@@ -1577,7 +1607,11 @@ fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'
             rows.push(InfoCardRow::card(
                 format!("Preview #{}", idx + 1),
                 line,
-                if preview.dry_run { "Dry-Run" } else { "Applied" },
+                if preview.dry_run {
+                    "Dry-Run"
+                } else {
+                    "Applied"
+                },
                 FluentIcon::FileText,
             ));
         }
