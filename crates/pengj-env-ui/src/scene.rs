@@ -9,6 +9,8 @@
 //! - 主体列表与详情：`SettingsCardDesc`、`BadgeDesc`、`TerminalViewDesc`；
 //! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
+use std::path::Path;
+
 use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
@@ -27,15 +29,15 @@ use unbound_ui::widgets::settings_card::{
 use unbound_ui::widgets::terminal_view::{TerminalViewDesc, TerminalViewState};
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 use unbound_ui::{
-    ControlState, FluentIcon, NavigationShell, NavigationViewIcon, NavigationViewItem,
-    NavigationViewLayout, NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase,
-    Rect, Token, UiCanvas, Vec2,
+    ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
+    NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
+    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsCanvasView, SettingsItemMeta,
+    SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsState, ThemePreference,
+    Token, UiCanvas, Vec2,
 };
 
 use crate::client::BootstrapOperation;
-use crate::state::{
-    ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, ThemeMode, UiState,
-};
+use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, UiState};
 
 /// 导航项 ID：Tasks。
 pub const NAV_ID_TASKS: u64 = 1;
@@ -51,8 +53,10 @@ pub const NAV_ID_SYSTEM: u64 = 5;
 pub const NAV_ID_ENV: u64 = 6;
 /// 导航项 ID：App Shims。
 pub const NAV_ID_SHIMS: u64 = 7;
-/// 页脚导航项 ID：主题切换。
+/// 页脚导航项 ID：三态主题切换（Light -> Dark -> System）。
 pub const NAV_ID_THEME: u64 = 100;
+/// `pengj-env` 自定义设置模块标识（展示环境目录与设置持久化概览）。
+pub const SETTINGS_MODULE_PENGJ_ENV: &str = "pengj-env";
 
 /// 离线只读降级横幅展示文案。
 pub const OFFLINE_BANNER_TEXT: &str = "Offline read-only mode — Agent and Service are stopped";
@@ -160,6 +164,7 @@ pub const fn nav_page_to_id(page: NavPage) -> u64 {
         NavPage::Config => NAV_ID_CONFIG,
         NavPage::Bootstrap => NAV_ID_BOOTSTRAP,
         NavPage::System => NAV_ID_SYSTEM,
+        NavPage::Settings => NAVIGATION_VIEW_SETTINGS_ID,
     }
 }
 
@@ -174,21 +179,30 @@ pub const fn id_to_nav_page(id: u64) -> Option<NavPage> {
         NAV_ID_CONFIG => Some(NavPage::Config),
         NAV_ID_BOOTSTRAP => Some(NavPage::Bootstrap),
         NAV_ID_SYSTEM => Some(NavPage::System),
+        NAVIGATION_VIEW_SETTINGS_ID => Some(NavPage::Settings),
         _ => None,
     }
 }
 
-fn theme_footer_label(theme: ThemeMode) -> &'static str {
+/// 返回侧栏页脚三态主题切换项的文本标签。
+#[must_use]
+pub const fn theme_footer_label(theme: ThemePreference) -> &'static str {
     match theme {
-        ThemeMode::Dark => "Theme: Dark",
-        ThemeMode::Light => "Theme: Light",
+        ThemePreference::Light => "Theme: Light",
+        ThemePreference::Dark => "Theme: Dark",
+        ThemePreference::System => "Theme: System",
+        ThemePreference::HighContrast => "Theme: Contrast",
     }
 }
 
-const fn theme_footer_icon(theme: ThemeMode) -> FluentIcon {
+/// 返回侧栏页脚三态主题切换项的矢量图标。
+#[must_use]
+pub const fn theme_footer_icon(theme: ThemePreference) -> FluentIcon {
     match theme {
-        ThemeMode::Dark => FluentIcon::Moon,
-        ThemeMode::Light => FluentIcon::Sun,
+        ThemePreference::Light => FluentIcon::Sun,
+        ThemePreference::Dark => FluentIcon::Moon,
+        ThemePreference::System => FluentIcon::Desktop,
+        ThemePreference::HighContrast => FluentIcon::Eye,
     }
 }
 
@@ -203,10 +217,86 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
         NavPage::Config => "Config & Plan",
         NavPage::Bootstrap => "OS Bootstrap",
         NavPage::System => "System & Updates",
+        NavPage::Settings => "Settings",
     }
 }
 
-/// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（七大 CLI 功能页 + 页脚主题切换）。
+/// 构建 `pengj-env` 模块化设置注册表（包含全部 5 大内置模块 + `pengj-env` 环境概览自定义模块）。
+#[must_use]
+pub fn build_settings_registry() -> SettingsRegistry {
+    let mut registry = SettingsRegistry::with_default_modules();
+    let module_id = SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
+    registry.register_module(SettingsModuleDescriptor {
+        id: module_id.clone(),
+        title_en: String::from("Environment"),
+        title_zh: String::from("Environment"),
+        description_en: String::from("pengj-env directories, IPC endpoints, and UI settings file"),
+        description_zh: String::from("pengj-env directories, IPC endpoints, and UI settings file"),
+        icon: FluentIcon::EnvVars,
+        items: vec![
+            SettingsItemMeta {
+                item_id: String::from("pengj_env.config_dir"),
+                module_id: module_id.clone(),
+                subpage_id: None,
+                title_en: String::from("Configuration Directory"),
+                title_zh: String::from("Configuration Directory"),
+                description_en: String::from(
+                    "Directory containing config.toml and ui-settings.json",
+                ),
+                description_zh: String::from(
+                    "Directory containing config.toml and ui-settings.json",
+                ),
+                keywords: vec![
+                    String::from("config"),
+                    String::from("pengj-env"),
+                    String::from("directory"),
+                    String::from("toml"),
+                ],
+            },
+            SettingsItemMeta {
+                item_id: String::from("pengj_env.state_dir"),
+                module_id: module_id.clone(),
+                subpage_id: None,
+                title_en: String::from("State & Logs Directory"),
+                title_zh: String::from("State & Logs Directory"),
+                description_en: String::from("Directory storing runtime state and task logs"),
+                description_zh: String::from("Directory storing runtime state and task logs"),
+                keywords: vec![
+                    String::from("state"),
+                    String::from("logs"),
+                    String::from("runtime"),
+                ],
+            },
+            SettingsItemMeta {
+                item_id: String::from("pengj_env.ipc"),
+                module_id,
+                subpage_id: None,
+                title_en: String::from("Control Plane IPC"),
+                title_zh: String::from("Control Plane IPC"),
+                description_en: String::from(
+                    "Agent and Service local NDJSON IPC connection status",
+                ),
+                description_zh: String::from(
+                    "Agent and Service local NDJSON IPC connection status",
+                ),
+                keywords: vec![
+                    String::from("ipc"),
+                    String::from("agent"),
+                    String::from("service"),
+                ],
+            },
+        ],
+    });
+    registry
+}
+
+/// 使用初始 [`SettingsState`] 构建开箱即用的 [`SettingsCanvasView`]。
+#[must_use]
+pub fn build_settings_canvas_view(settings: SettingsState) -> SettingsCanvasView {
+    SettingsCanvasView::new(settings, build_settings_registry())
+}
+
+/// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（七大 CLI 功能页 + 页脚三态主题切换 + 内置 Settings 入口）。
 #[must_use]
 pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
     let menu_items = vec![
@@ -230,7 +320,7 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
             NavigationViewItem::new(NAV_ID_BOOTSTRAP, "Bootstrap").with_icon(FluentIcon::Package),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_SYSTEM, "System").with_icon(FluentIcon::Settings),
+            NavigationViewItem::new(NAV_ID_SYSTEM, "System").with_icon(FluentIcon::Info),
         ),
     ];
     let footer_items = vec![NavigationViewMenuItem::Item(
@@ -241,7 +331,7 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
 
     NavigationShell::new(menu_items)
         .with_pane_display_mode(NavigationViewPaneDisplayMode::Auto)
-        .with_settings_visible(false)
+        .with_settings_visible(true)
         .with_footer_items(footer_items)
         .with_header(page_header_title(state.page))
         .with_selected(nav_page_to_id(state.page))
@@ -864,6 +954,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::RequestConfirm(ConfirmAction::SelfUpdate),
             );
         }
+        NavPage::Settings => {}
     }
 
     buttons
@@ -1028,6 +1119,33 @@ pub fn draw_with_navigation_and_cursor(
     cursor_pos: Option<Vec2>,
     canvas: &mut UiCanvas<'_>,
 ) -> Vec<HitTarget> {
+    draw_with_navigation_and_settings(
+        state,
+        shell,
+        None,
+        None,
+        content,
+        backdrop_active,
+        cursor_pos,
+        canvas,
+    )
+}
+
+/// 完整桌面内容区绘制入口（支持将 [`SettingsCanvasView`] 挂载至 [`NavPage::Settings`] 路由）。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "desktop scene renderer forwards navigation shell, settings view, and canvas context"
+)]
+pub fn draw_with_navigation_and_settings(
+    state: &UiState,
+    shell: &mut NavigationShell,
+    settings_view: Option<&mut SettingsCanvasView>,
+    settings_path: Option<&Path>,
+    content: Rect,
+    backdrop_active: bool,
+    cursor_pos: Option<Vec2>,
+    canvas: &mut UiCanvas<'_>,
+) -> Vec<HitTarget> {
     if !backdrop_active {
         canvas.rect(content, 0.0, Token::SURFACE);
     }
@@ -1095,25 +1213,108 @@ pub fn draw_with_navigation_and_cursor(
     let body_rect = content_layout.page_body_rect;
     canvas.push_clip(body_rect);
 
-    draw_toolbar_buttons(
-        &compute_page_toolbar_buttons(state, body_rect),
-        cursor_pos,
-        canvas,
-    );
-    let list_rect = page_content_below_toolbar(body_rect);
+    if state.page == NavPage::Settings {
+        let active_locale = Locale::from_tag(&state.settings.language.locale_tag);
+        if let Some(view) = settings_view {
+            view.render_with_custom(canvas, body_rect, active_locale, |c, r, custom_id, _| {
+                if custom_id == SETTINGS_MODULE_PENGJ_ENV {
+                    draw_pengj_env_settings_module(state, settings_path, c, r);
+                }
+            });
+        } else {
+            let mut fallback_view = build_settings_canvas_view(state.settings.clone());
+            fallback_view.render_with_custom(
+                canvas,
+                body_rect,
+                active_locale,
+                |c, r, custom_id, _| {
+                    if custom_id == SETTINGS_MODULE_PENGJ_ENV {
+                        draw_pengj_env_settings_module(state, settings_path, c, r);
+                    }
+                },
+            );
+        }
+    } else {
+        draw_toolbar_buttons(
+            &compute_page_toolbar_buttons(state, body_rect),
+            cursor_pos,
+            canvas,
+        );
+        let list_rect = page_content_below_toolbar(body_rect);
 
-    match state.page {
-        NavPage::Tasks => draw_tasks_page(state, list_rect, cursor_pos, canvas),
-        NavPage::Logs => draw_logs_page(state, list_rect, canvas),
-        NavPage::Env => draw_env_page(state, list_rect, canvas),
-        NavPage::Shims => draw_shims_page(state, list_rect, canvas),
-        NavPage::Config => draw_config_page(state, list_rect, canvas),
-        NavPage::Bootstrap => draw_bootstrap_page(state, list_rect, canvas),
-        NavPage::System => draw_system_page(state, list_rect, canvas),
+        match state.page {
+            NavPage::Tasks => draw_tasks_page(state, list_rect, cursor_pos, canvas),
+            NavPage::Logs => draw_logs_page(state, list_rect, canvas),
+            NavPage::Env => draw_env_page(state, list_rect, canvas),
+            NavPage::Shims => draw_shims_page(state, list_rect, canvas),
+            NavPage::Config => draw_config_page(state, list_rect, canvas),
+            NavPage::Bootstrap => draw_bootstrap_page(state, list_rect, canvas),
+            NavPage::System => draw_system_page(state, list_rect, canvas),
+            NavPage::Settings => {}
+        }
     }
 
     canvas.pop_clip();
     compute_content_hit_targets(state, &content_layout)
+}
+
+fn draw_pengj_env_settings_module(
+    state: &UiState,
+    settings_path: Option<&Path>,
+    canvas: &mut UiCanvas<'_>,
+    body_rect: Rect,
+) {
+    let settings_file = settings_path.map_or_else(
+        || String::from("<default config dir>/ui-settings.json"),
+        |p| p.display().to_string(),
+    );
+    let profiles = if state.config_overview.active_profiles.is_empty() {
+        String::from("<default>")
+    } else {
+        state.config_overview.active_profiles.join(", ")
+    };
+    let rows = vec![
+        InfoCardRow::card(
+            "UI Settings File",
+            settings_file,
+            "Auto-save",
+            FluentIcon::FileText,
+        ),
+        InfoCardRow::card(
+            "Configuration Directory",
+            if state.config_overview.config_dir.is_empty() {
+                "<not loaded>"
+            } else {
+                state.config_overview.config_dir.as_str()
+            },
+            "Read-only",
+            FluentIcon::Folder,
+        ),
+        InfoCardRow::card(
+            "State & Logs Directory",
+            if state.config_overview.state_dir.is_empty() {
+                "<not loaded>"
+            } else {
+                state.config_overview.state_dir.as_str()
+            },
+            "",
+            FluentIcon::Drive,
+        ),
+        InfoCardRow::card(
+            "Control Plane Status",
+            format!(
+                "Agent: {:?} · Service: {:?} · Profiles: {profiles}",
+                state.agent_connection, state.service_connection
+            ),
+            if state.offline_fallback {
+                "Offline"
+            } else {
+                "Online"
+            },
+            FluentIcon::EnvVars,
+        ),
+    ];
+    draw_info_cards(&rows, body_rect, canvas);
 }
 
 /// 兼容旧无状态绘制接口（内部创建临时 `NavigationShell` 并按非云母底色渲染）。
@@ -1814,15 +2015,25 @@ fn draw_info_cards(rows: &[InfoCardRow], body_rect: Rect, canvas: &mut UiCanvas<
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        HitAction, NAV_ID_BOOTSTRAP, NAV_ID_THEME, SETTINGS_MODULE_PENGJ_ENV,
+        build_navigation_shell, build_settings_canvas_view, build_settings_registry,
+        compute_content_layout, draw_content, draw_with_navigation_and_cursor,
+        draw_with_navigation_and_settings, nav_page_to_id, theme_footer_icon, theme_footer_label,
+    };
     use crate::client::{
         AggregatedStatus, ConfigOverview, DoctorSummary, EnvSyncPreviewView, PlanItemView,
         ScopeConnectionState, ShimsPreviewView, TaskViewItem,
     };
     use crate::layout::DEFAULT_VIEWPORT;
-    use crate::state::{UiAction, reduce};
-    use pengj_env_core::{PrivilegeLevel, TaskKind};
-    use unbound_ui::{IconAtlas, NavigationViewEvent, TextSystem};
+    use crate::state::{NavPage, UiAction, UiState, reduce};
+    use pengj_env_core::env_sync::EnvScope;
+    use pengj_env_core::supervisor::TaskState;
+    use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
+    use unbound_ui::{
+        BuiltinSettingsModule, FluentIcon, IconAtlas, NAVIGATION_VIEW_SETTINGS_ID,
+        NavigationViewEvent, SettingsModuleId, TextSystem, ThemePreference, UiCanvas, Vec2,
+    };
 
     fn sample_state(offline: bool) -> UiState {
         let mut state = UiState::default();
@@ -1904,7 +2115,7 @@ mod tests {
     }
 
     #[test]
-    fn navigation_shell_renders_all_seven_pages_with_standard_widgets() {
+    fn navigation_shell_renders_all_eight_pages_with_standard_widgets() {
         let mut text = TextSystem::new();
         for backdrop in [false, true] {
             for offline in [false, true] {
@@ -1916,6 +2127,7 @@ mod tests {
                     NavPage::Config,
                     NavPage::Bootstrap,
                     NavPage::System,
+                    NavPage::Settings,
                 ] {
                     let mut state = sample_state(offline);
                     state.page = page;
@@ -2035,5 +2247,75 @@ mod tests {
             "offline fallback must not expose Reload/Restart/Stop hit targets"
         );
         assert!(targets.iter().any(|t| t.action == HitAction::StartAgent));
+    }
+
+    #[test]
+    fn settings_registry_and_sidebar_entry_expose_all_modules_and_three_state_theme() {
+        let registry = build_settings_registry();
+        for builtin in BuiltinSettingsModule::ALL {
+            assert!(
+                registry
+                    .find_module(&SettingsModuleId::Builtin(builtin))
+                    .is_some(),
+                "missing builtin settings module {builtin:?}"
+            );
+        }
+        assert!(
+            registry
+                .find_module(&SettingsModuleId::Custom(String::from(
+                    SETTINGS_MODULE_PENGJ_ENV
+                )))
+                .is_some()
+        );
+
+        assert_eq!(theme_footer_label(ThemePreference::Light), "Theme: Light");
+        assert_eq!(theme_footer_icon(ThemePreference::Light), FluentIcon::Sun);
+        assert_eq!(theme_footer_label(ThemePreference::Dark), "Theme: Dark");
+        assert_eq!(theme_footer_icon(ThemePreference::Dark), FluentIcon::Moon);
+        assert_eq!(theme_footer_label(ThemePreference::System), "Theme: System");
+        assert_eq!(
+            theme_footer_icon(ThemePreference::System),
+            FluentIcon::Desktop
+        );
+
+        // 点击侧栏内置 Settings 入口应选中 NAVIGATION_VIEW_SETTINGS_ID
+        let mut state = sample_state(false);
+        let mut shell = build_navigation_shell(&state);
+        let _ = shell.sync_bounds(DEFAULT_VIEWPORT);
+        let settings_row = shell
+            .layout()
+            .rows
+            .iter()
+            .find(|r| r.item_id() == Some(NAVIGATION_VIEW_SETTINGS_ID))
+            .expect("built-in Settings row must be visible")
+            .rect;
+        let events = shell.on_click(DEFAULT_VIEWPORT, settings_row.center());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NavigationViewEvent::SelectionChanged {
+                selected_item_id: Some(NAVIGATION_VIEW_SETTINGS_ID),
+                is_settings_selected: true,
+            }
+        )));
+
+        // 在 Settings 页渲染 SettingsCanvasView（含自定义 pengj-env 模块）
+        state.page = NavPage::Settings;
+        let mut settings_view = build_settings_canvas_view(state.settings.clone());
+        settings_view.view_state.active_module =
+            SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
+        let mut text = TextSystem::new();
+        let mut icons = IconAtlas::new();
+        let mut canvas = UiCanvas::new(&mut text, &mut icons, 1.0);
+        let _ = draw_with_navigation_and_settings(
+            &state,
+            &mut shell,
+            Some(&mut settings_view),
+            None,
+            DEFAULT_VIEWPORT,
+            false,
+            None,
+            &mut canvas,
+        );
+        assert!(!text.take_updates().is_empty());
     }
 }

@@ -1,4 +1,4 @@
-//! 基于 `unbound-ui` `NavigationShell` 同源几何的五页视图无头布局验证。
+//! 基于 `unbound-ui` `NavigationShell` 同源几何的八页视图无头布局验证。
 //!
 //! 本模块直接消费 [`crate::scene::build_navigation_shell`]、
 //! [`crate::scene::compute_content_layout`] 与 [`crate::scene::compute_page_toolbar_buttons`]
@@ -7,14 +7,14 @@
 
 use unbound_headless::{Frame, FrameBuilder, Harness, NodeKind, Report};
 use unbound_math::{Rect, Vec2};
-use unbound_theme::{Palette, ThemeKind, Token};
+use unbound_theme::{Palette, ThemeKind, ThemePreference, Token};
 
 use crate::scene::{
     INFO_ROW_HEIGHT, OFFLINE_BANNER_TEXT, ROW_GAP, TASK_ROW_HEIGHT, build_navigation_shell,
     compute_content_layout, compute_page_toolbar_buttons, page_content_below_toolbar,
     page_header_title,
 };
-use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
+use crate::state::{FeedbackBanner, NavPage, UiState};
 
 /// 桌面窗口默认逻辑视口尺寸。
 pub const DEFAULT_VIEWPORT: Rect = Rect::new(0.0, 0.0, 1120.0, 720.0);
@@ -32,10 +32,10 @@ pub struct ResolvedColors {
     pub banner_fg: [u8; 3],
 }
 
-/// 根据明暗主题构建 `unbound-theme::Palette` 并解析用于几何对比度检查的 sRGB 配色。
-pub fn resolve_theme_colors(mode: ThemeMode) -> (Palette, ResolvedColors) {
-    match mode {
-        ThemeMode::Dark => {
+/// 根据三态主题偏好构建 `unbound-theme::Palette` 并解析用于几何对比度检查的 sRGB 配色。
+pub fn resolve_theme_colors(mode: ThemePreference) -> (Palette, ResolvedColors) {
+    match mode.resolve(true) {
+        ThemeKind::Dark | ThemeKind::HighContrast => {
             let colors = ResolvedColors {
                 kind: ThemeKind::Dark,
                 surface_bg: [24, 24, 28],
@@ -57,7 +57,7 @@ pub fn resolve_theme_colors(mode: ThemeMode) -> (Palette, ResolvedColors) {
             );
             (palette, colors)
         }
-        ThemeMode::Light => {
+        ThemeKind::Light => {
             let colors = ResolvedColors {
                 kind: ThemeKind::Light,
                 surface_bg: [246, 247, 250],
@@ -304,6 +304,22 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
             colors,
             "SystemRow",
         ),
+        NavPage::Settings => build_info_list_page(
+            &mut b,
+            &[
+                format!("Theme Preference: {:?}", state.settings.appearance.theme),
+                format!("Backdrop: {:?}", state.settings.appearance.backdrop),
+                format!(
+                    "Display Scale: {:.0}%",
+                    state.settings.display.clamped_ui_scale() * 100.0
+                ),
+                format!("Language: {}", state.settings.language.locale_tag),
+                format!("Reduced Motion: {:?}", state.settings.motion.reduced_motion),
+            ],
+            body_rect,
+            colors,
+            "SettingsRow",
+        ),
     }
 
     b.close(); // 关闭 PageBody
@@ -537,13 +553,15 @@ pub fn verify_layout(state: &UiState, viewport: Rect) -> Report {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DEFAULT_VIEWPORT, verify_layout};
     use crate::client::{
         AggregatedStatus, ConfigOverview, DoctorSummary, ScopeConnectionState, TaskViewItem,
     };
+    use crate::state::{NavPage, UiState};
     use crate::state::{UiAction, reduce};
     use pengj_env_core::supervisor::TaskState;
     use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
+    use unbound_theme::ThemePreference;
 
     fn populated_state(offline: bool) -> UiState {
         let mut state = UiState::default();
@@ -618,9 +636,13 @@ mod tests {
     }
 
     #[test]
-    fn all_five_pages_themes_and_offline_modes_pass_unbound_headless_harness() {
+    fn all_eight_pages_themes_and_offline_modes_pass_unbound_headless_harness() {
         for offline in [false, true] {
-            for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            for theme in [
+                ThemePreference::System,
+                ThemePreference::Dark,
+                ThemePreference::Light,
+            ] {
                 for page in [
                     NavPage::Tasks,
                     NavPage::Logs,
@@ -629,9 +651,11 @@ mod tests {
                     NavPage::Config,
                     NavPage::Bootstrap,
                     NavPage::System,
+                    NavPage::Settings,
                 ] {
                     let mut state = populated_state(offline);
                     state.theme = theme;
+                    state.settings.appearance.theme = theme;
                     state.page = page;
                     state.env_preview = Some(crate::client::EnvSyncPreviewView {
                         scope: pengj_env_core::env_sync::EnvScope::All,
