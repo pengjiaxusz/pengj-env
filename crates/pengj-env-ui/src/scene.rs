@@ -20,7 +20,7 @@ use unbound_ui::widgets::descriptions::{
     DESCRIPTION_ROW_HEIGHT, DescriptionsDesc, DescriptionsState,
 };
 use unbound_ui::widgets::divider::DividerDesc;
-use unbound_ui::widgets::segmented::SegmentedDesc;
+use unbound_ui::widgets::segmented::{SegmentedDesc, SegmentedState};
 use unbound_ui::widgets::settings_card::{
     SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
 };
@@ -1193,12 +1193,14 @@ fn draw_segmented_group(
     desc.item_widths = Some(widths);
 
     let control = control_state_for(frame_rect, cursor_pos, false, false);
+    let mut seg_state = SegmentedState::new(selected);
+    seg_state.hovered_slot = cursor_pos.and_then(|pos| desc.slot_index_at(pos));
     canvas.emit_widget(
         NODE_SEGMENT_BASE + u64::from(group_id),
         &desc,
         frame_rect,
         control,
-        &(),
+        &seg_state,
     );
 }
 
