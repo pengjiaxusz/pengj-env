@@ -1,21 +1,34 @@
-//! 桌面客户端交互命中路由与基于 `NavigationShell` 的云母分层画布绘制器。
+//! 桌面客户端交互命中路由与基于 `unbound-ui` / `unbound-widgets` 标准组件的画布绘制器。
 //!
-//! 本模块使用 `unbound_ui::NavigationShell` 与 `unbound_ui::UiCanvas` 绘制
-//! Tasks / Logs / Config & Plan / Bootstrap / System & Updates 五页视图：
-//! - 左侧导航栏使用正式 `NavigationView`（支持 `Auto` 响应式展开/折叠与弹簧动效），
-//!   使用内置 `FluentIcon` 矢量图标，开启 Mica 云母时保持导航轨透明透出系统材质；
-//! - 右侧主内容区直接复用 `NavigationShell` 自带的 Win11 圆角内容卡片与 28px 页头，
-//!   避免叠加双层卡片边框或重复绘制标题；
+//! 本模块全面使用 `unbound-ui` / `unbound-widgets` 提供的默认样式标准控件构建
+//! Tasks / Logs / Env Sync / App Shims / Config & Plan / Bootstrap / System 七页视图，
+//! 零手绘自定义按钮、横幅或信息卡片：
+//! - 壳层：`NavigationShell`（Win11 云母透明导航轨 + 圆角内容区 + 28px 页头 + 弹簧动效）；
+//! - 页头与反馈：`DividerDesc`、`ButtonDesc`、`AlertDesc`；
+//! - 工具栏：`SegmentedDesc`（分组筛选）、`ToggleButtonDesc`（切换项）、`ButtonDesc`（主/次动作）；
+//! - 主体列表与详情：`SettingsCardDesc`、`BadgeDesc`、`TerminalViewDesc`；
 //! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
 use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
-use pengj_env_core::{PrivilegeLevel, RuntimeScope};
+use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
 use unbound_ui::{
-    FluentIcon, NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
-    NavigationViewMenuItem, NavigationViewPaneDisplayMode, Rect, Token, UiCanvas, Vec2,
+    ControlState, FluentIcon, NavigationShell, NavigationViewIcon, NavigationViewItem,
+    NavigationViewLayout, NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase,
+    Rect, Token, UiCanvas, Vec2,
 };
+use unbound_widgets::alert::{AlertDesc, Severity};
+use unbound_widgets::badge::{BadgeDesc, BadgeVariant};
+use unbound_widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
+use unbound_widgets::divider::DividerDesc;
+use unbound_widgets::ergonomics::UiWidget;
+use unbound_widgets::segmented::{SegmentedDesc, emit_segmented_with_shaper};
+use unbound_widgets::settings_card::{
+    SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
+};
+use unbound_widgets::terminal_view::{TerminalViewDesc, TerminalViewState};
+use unbound_widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 
 use crate::client::BootstrapOperation;
 use crate::state::{
@@ -42,16 +55,37 @@ pub const NAV_ID_THEME: u64 = 100;
 /// 离线只读降级横幅展示文案。
 pub const OFFLINE_BANNER_TEXT: &str = "Offline read-only mode — Agent and Service are stopped";
 
-const BANNER_HEIGHT: f32 = 36.0;
+/// 离线提示横幅标准高度（对齐 `AlertDesc` 默认高度）。
+pub const BANNER_HEIGHT: f32 = 44.0;
 const BANNER_GAP: f32 = 12.0;
-const FEEDBACK_HEIGHT: f32 = 28.0;
+/// 反馈提示横幅标准高度（对齐 `AlertDesc` 默认高度）。
+pub const FEEDBACK_HEIGHT: f32 = 44.0;
 const FEEDBACK_GAP: f32 = 10.0;
 const RELOAD_WIDTH: f32 = 104.0;
-const RELOAD_HEIGHT: f32 = 34.0;
+const RELOAD_HEIGHT: f32 = 32.0;
 const TOOLBAR_HEIGHT: f32 = 32.0;
 const TOOLBAR_GAP: f32 = 12.0;
-const ROW_HEIGHT: f32 = 40.0;
-const ROW_GAP: f32 = 8.0;
+/// 任务卡片标准行高（对齐 `SettingsCardDesc` 双行默认高度 68px）。
+pub const TASK_ROW_HEIGHT: f32 = SETTINGS_CARD_MIN_HEIGHT;
+/// 信息卡片标准行高（对齐 `SettingsCardDesc` 紧凑/双行默认高度）。
+pub const INFO_ROW_HEIGHT: f32 = SETTINGS_CARD_MIN_HEIGHT;
+/// 紧凑单行信息卡片高度（56px）。
+pub const COMPACT_ROW_HEIGHT: f32 = SETTINGS_CARD_COMPACT_HEIGHT;
+/// 卡片垂直间距。
+pub const ROW_GAP: f32 = 8.0;
+
+const NODE_DIVIDER: u64 = 1_000;
+const NODE_RELOAD: u64 = 1_001;
+const NODE_OFFLINE_ALERT: u64 = 1_002;
+const NODE_FEEDBACK_ALERT: u64 = 1_003;
+const NODE_TOOLBAR_BASE: u64 = 2_000;
+const NODE_SEGMENT_BASE: u64 = 2_500;
+const NODE_TASK_CARD_BASE: u64 = 3_000;
+const NODE_TASK_BADGE_BASE: u64 = 3_500;
+const NODE_TASK_ACTION_BASE: u64 = 4_000;
+const NODE_LOG_HEADER: u64 = 5_000;
+const NODE_LOG_TERMINAL: u64 = 5_001;
+const NODE_INFO_ROW_BASE: u64 = 6_000;
 
 /// 用户点击内容区某热区后触发的高层交互意图。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,13 +123,16 @@ pub struct HitTarget {
     pub action: HitAction,
 }
 
-/// 单个工具栏按钮描述（供绘制与无头几何验证共享）。
+/// 单个工具栏控件描述（供绘制与无头几何验证共享）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolbarButton {
     pub rect: Rect,
     pub label: String,
     pub active: bool,
     pub danger: bool,
+    pub icon: Option<FluentIcon>,
+    pub is_toggle: bool,
+    pub segment_group: Option<u8>,
     pub action: HitAction,
 }
 
@@ -167,7 +204,7 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
     }
 }
 
-/// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（五大 CLI 功能页 + 页脚主题切换）。
+/// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（七大 CLI 功能页 + 页脚主题切换）。
 #[must_use]
 pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
     let menu_items = vec![
@@ -175,13 +212,13 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
             NavigationViewItem::new(NAV_ID_TASKS, "Tasks").with_icon(FluentIcon::Layers),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_icon(FluentIcon::DetailsView),
+            NavigationViewItem::new(NAV_ID_LOGS, "Logs").with_icon(FluentIcon::Terminal),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_ENV, "Env Sync").with_icon(FluentIcon::Grid),
+            NavigationViewItem::new(NAV_ID_ENV, "Env Sync").with_icon(FluentIcon::EnvVars),
         ),
         NavigationViewMenuItem::Item(
-            NavigationViewItem::new(NAV_ID_SHIMS, "App Shims").with_icon(FluentIcon::Play),
+            NavigationViewItem::new(NAV_ID_SHIMS, "App Shims").with_icon(FluentIcon::AllApps),
         ),
         NavigationViewMenuItem::Item(
             NavigationViewItem::new(NAV_ID_CONFIG, "Config & Plan")
@@ -288,14 +325,39 @@ pub fn compute_content_layout(
     }
 }
 
-/// 计算当前页面顶部工具栏的同源按钮列表（供绘制、命中与无头校验共享）。
+/// 计算当前页面顶部工具栏的同源控件列表（供标准组件绘制、命中与无头校验共享）。
 #[must_use]
 pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<ToolbarButton> {
     let mut buttons = Vec::new();
     let y = body_rect.origin.y;
     let right_edge = body_rect.origin.x + body_rect.size.x;
     let mut x = body_rect.origin.x;
-    let gap = 6.0;
+    let gap = 8.0;
+
+    let push_segment = |buttons: &mut Vec<ToolbarButton>,
+                        x: &mut f32,
+                        group_id: u8,
+                        items: &[(&str, f32, bool, HitAction)]| {
+        let total_w: f32 = items.iter().map(|(_, w, _, _)| *w).sum();
+        if *x + total_w > right_edge {
+            return;
+        }
+        let mut sx = *x;
+        for (label, w, active, action) in items {
+            buttons.push(ToolbarButton {
+                rect: Rect::new(sx, y, *w, TOOLBAR_HEIGHT),
+                label: (*label).to_owned(),
+                active: *active,
+                danger: false,
+                icon: None,
+                is_toggle: false,
+                segment_group: Some(group_id),
+                action: action.clone(),
+            });
+            sx += *w;
+        }
+        *x = sx + gap;
+    };
 
     let push_left = |buttons: &mut Vec<ToolbarButton>,
                      x: &mut f32,
@@ -303,6 +365,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                      w: f32,
                      active: bool,
                      danger: bool,
+                     icon: Option<FluentIcon>,
+                     is_toggle: bool,
                      action: HitAction| {
         if *x + w <= right_edge {
             buttons.push(ToolbarButton {
@@ -310,6 +374,9 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 label: label.to_owned(),
                 active,
                 danger,
+                icon,
+                is_toggle,
+                segment_group: None,
                 action,
             });
             *x += w + gap;
@@ -318,67 +385,62 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
 
     match state.page {
         NavPage::Tasks => {
-            push_left(
+            push_segment(
                 &mut buttons,
                 &mut x,
-                "All",
-                46.0,
-                state.scope_filter == ScopeFilter::All,
-                false,
-                HitAction::SetScopeFilter(ScopeFilter::All),
+                1,
+                &[
+                    (
+                        "All",
+                        52.0,
+                        state.scope_filter == ScopeFilter::All,
+                        HitAction::SetScopeFilter(ScopeFilter::All),
+                    ),
+                    (
+                        "User",
+                        56.0,
+                        state.scope_filter == ScopeFilter::User,
+                        HitAction::SetScopeFilter(ScopeFilter::User),
+                    ),
+                    (
+                        "System",
+                        68.0,
+                        state.scope_filter == ScopeFilter::System,
+                        HitAction::SetScopeFilter(ScopeFilter::System),
+                    ),
+                ],
             );
-            push_left(
+            push_segment(
                 &mut buttons,
                 &mut x,
-                "User",
-                52.0,
-                state.scope_filter == ScopeFilter::User,
-                false,
-                HitAction::SetScopeFilter(ScopeFilter::User),
-            );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "System",
-                64.0,
-                state.scope_filter == ScopeFilter::System,
-                false,
-                HitAction::SetScopeFilter(ScopeFilter::System),
-            );
-            x += 8.0;
-            push_left(
-                &mut buttons,
-                &mut x,
-                "Any",
-                46.0,
-                state.state_filter == StateFilter::All,
-                false,
-                HitAction::SetStateFilter(StateFilter::All),
-            );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "Run",
-                48.0,
-                state.state_filter == StateFilter::Running,
-                false,
-                HitAction::SetStateFilter(StateFilter::Running),
-            );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "Alert",
-                54.0,
-                state.state_filter == StateFilter::Attention,
-                false,
-                HitAction::SetStateFilter(StateFilter::Attention),
+                2,
+                &[
+                    (
+                        "Any",
+                        52.0,
+                        state.state_filter == StateFilter::All,
+                        HitAction::SetStateFilter(StateFilter::All),
+                    ),
+                    (
+                        "Run",
+                        54.0,
+                        state.state_filter == StateFilter::Running,
+                        HitAction::SetStateFilter(StateFilter::Running),
+                    ),
+                    (
+                        "Alert",
+                        60.0,
+                        state.state_filter == StateFilter::Attention,
+                        HitAction::SetStateFilter(StateFilter::Attention),
+                    ),
+                ],
             );
 
             // 右侧常驻进程启停操作（离线可一键拉起 Agent，在线提供二次确认 Shutdown）
             let mut rx = right_edge;
             if state.service_online() {
                 let confirm = state.pending_confirm == Some(ConfirmAction::ShutdownService);
-                let w = if confirm { 126.0 } else { 116.0 };
+                let w = if confirm { 130.0 } else { 122.0 };
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
@@ -390,6 +452,9 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                         },
                         active: confirm,
                         danger: true,
+                        icon: Some(FluentIcon::Stop),
+                        is_toggle: false,
+                        segment_group: None,
                         action: HitAction::RequestConfirm(ConfirmAction::ShutdownService),
                     });
                     rx -= gap;
@@ -397,7 +462,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             }
             if state.agent_online() {
                 let confirm = state.pending_confirm == Some(ConfirmAction::ShutdownAgent);
-                let w = if confirm { 132.0 } else { 126.0 };
+                let w = if confirm { 136.0 } else { 132.0 };
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
@@ -409,11 +474,14 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                         },
                         active: confirm,
                         danger: true,
+                        icon: Some(FluentIcon::Stop),
+                        is_toggle: false,
+                        segment_group: None,
                         action: HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
                     });
                 }
             } else {
-                let w = 104.0;
+                let w = 114.0;
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
@@ -421,6 +489,9 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                         label: String::from("Start Agent"),
                         active: true,
                         danger: false,
+                        icon: Some(FluentIcon::Play),
+                        is_toggle: false,
+                        segment_group: None,
                         action: HitAction::StartAgent,
                     });
                 }
@@ -431,8 +502,10 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Prev",
-                54.0,
+                68.0,
                 false,
+                false,
+                Some(FluentIcon::ChevronLeft),
                 false,
                 HitAction::CycleTask(-1),
             );
@@ -440,40 +513,38 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Next",
-                54.0,
+                68.0,
                 false,
+                false,
+                Some(FluentIcon::ChevronRight),
                 false,
                 HitAction::CycleTask(1),
             );
-            x += 8.0;
-            push_left(
+            push_segment(
                 &mut buttons,
                 &mut x,
-                "50",
-                44.0,
-                state.log_limit == 50,
-                false,
-                HitAction::SetLogLimit(50),
+                3,
+                &[
+                    (
+                        "50",
+                        48.0,
+                        state.log_limit == 50,
+                        HitAction::SetLogLimit(50),
+                    ),
+                    (
+                        "100",
+                        52.0,
+                        state.log_limit == 100,
+                        HitAction::SetLogLimit(100),
+                    ),
+                    (
+                        "500",
+                        52.0,
+                        state.log_limit == 500,
+                        HitAction::SetLogLimit(500),
+                    ),
+                ],
             );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "100",
-                50.0,
-                state.log_limit == 100,
-                false,
-                HitAction::SetLogLimit(100),
-            );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "500",
-                50.0,
-                state.log_limit == 500,
-                false,
-                HitAction::SetLogLimit(500),
-            );
-            x += 8.0;
             push_left(
                 &mut buttons,
                 &mut x,
@@ -482,57 +553,61 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 } else {
                     "All Lines"
                 },
-                92.0,
+                104.0,
                 state.logs_errors_only,
                 false,
+                None,
+                true,
                 HitAction::ToggleLogsErrorsOnly,
             );
-            let w = 88.0;
+            let w = 96.0;
             if right_edge - w >= x + 8.0 {
                 buttons.push(ToolbarButton {
                     rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
                     label: String::from("Refresh"),
                     active: true,
                     danger: false,
+                    icon: Some(FluentIcon::Refresh),
+                    is_toggle: false,
+                    segment_group: None,
                     action: HitAction::RefreshLogs,
                 });
             }
         }
         NavPage::Env => {
-            push_left(
+            push_segment(
                 &mut buttons,
                 &mut x,
-                "All",
-                46.0,
-                state.env_scope == EnvScope::All,
-                false,
-                HitAction::SetEnvScope(EnvScope::All),
+                4,
+                &[
+                    (
+                        "All",
+                        52.0,
+                        state.env_scope == EnvScope::All,
+                        HitAction::SetEnvScope(EnvScope::All),
+                    ),
+                    (
+                        "User",
+                        58.0,
+                        state.env_scope == EnvScope::User,
+                        HitAction::SetEnvScope(EnvScope::User),
+                    ),
+                    (
+                        "System",
+                        70.0,
+                        state.env_scope == EnvScope::System,
+                        HitAction::SetEnvScope(EnvScope::System),
+                    ),
+                ],
             );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "User",
-                54.0,
-                state.env_scope == EnvScope::User,
-                false,
-                HitAction::SetEnvScope(EnvScope::User),
-            );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "System",
-                68.0,
-                state.env_scope == EnvScope::System,
-                false,
-                HitAction::SetEnvScope(EnvScope::System),
-            );
-            x += 8.0;
             push_left(
                 &mut buttons,
                 &mut x,
                 "Preview Plan",
-                108.0,
+                118.0,
                 false,
+                false,
+                Some(FluentIcon::Search),
                 false,
                 HitAction::PreviewEnv,
             );
@@ -540,7 +615,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 scope: state.env_scope,
             };
             let confirm = state.pending_confirm == Some(sync_action);
-            let w = if confirm { 132.0 } else { 96.0 };
+            let w = if confirm { 142.0 } else { 108.0 };
             if right_edge - w >= x + 8.0 {
                 buttons.push(ToolbarButton {
                     rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
@@ -551,6 +626,9 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     },
                     active: true,
                     danger: confirm,
+                    icon: Some(FluentIcon::Sync),
+                    is_toggle: false,
+                    segment_group: None,
                     action: HitAction::RequestConfirm(sync_action),
                 });
             }
@@ -560,8 +638,10 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Scan Apps",
-                96.0,
+                108.0,
                 false,
+                false,
+                Some(FluentIcon::Search),
                 false,
                 HitAction::ScanShims,
             );
@@ -569,13 +649,15 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Preview Sync",
-                108.0,
+                122.0,
                 false,
+                false,
+                Some(FluentIcon::Eye),
                 false,
                 HitAction::PreviewShims,
             );
             let confirm = state.pending_confirm == Some(ConfirmAction::SyncShims);
-            let w = if confirm { 132.0 } else { 104.0 };
+            let w = if confirm { 140.0 } else { 114.0 };
             if right_edge - w >= x + 8.0 {
                 buttons.push(ToolbarButton {
                     rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
@@ -586,6 +668,9 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     },
                     active: true,
                     danger: confirm,
+                    icon: Some(FluentIcon::Sync),
+                    is_toggle: false,
+                    segment_group: None,
                     action: HitAction::RequestConfirm(ConfirmAction::SyncShims),
                 });
             }
@@ -595,47 +680,48 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Validate Config",
-                128.0,
+                140.0,
                 true,
+                false,
+                Some(FluentIcon::Check),
                 false,
                 HitAction::ValidateConfig,
             );
         }
         NavPage::Bootstrap => {
-            push_left(
+            push_segment(
                 &mut buttons,
                 &mut x,
-                "User",
-                48.0,
-                state.bootstrap_mode == BootstrapMode::User,
-                false,
-                HitAction::SetBootstrapMode(BootstrapMode::User),
+                5,
+                &[
+                    (
+                        "User",
+                        54.0,
+                        state.bootstrap_mode == BootstrapMode::User,
+                        HitAction::SetBootstrapMode(BootstrapMode::User),
+                    ),
+                    (
+                        "System",
+                        66.0,
+                        state.bootstrap_mode == BootstrapMode::System,
+                        HitAction::SetBootstrapMode(BootstrapMode::System),
+                    ),
+                    (
+                        "Both",
+                        54.0,
+                        state.bootstrap_mode == BootstrapMode::Both,
+                        HitAction::SetBootstrapMode(BootstrapMode::Both),
+                    ),
+                ],
             );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "System",
-                62.0,
-                state.bootstrap_mode == BootstrapMode::System,
-                false,
-                HitAction::SetBootstrapMode(BootstrapMode::System),
-            );
-            push_left(
-                &mut buttons,
-                &mut x,
-                "Both",
-                48.0,
-                state.bootstrap_mode == BootstrapMode::Both,
-                false,
-                HitAction::SetBootstrapMode(BootstrapMode::Both),
-            );
-            x += 6.0;
             push_left(
                 &mut buttons,
                 &mut x,
                 "Preview",
-                68.0,
+                84.0,
                 false,
+                false,
+                Some(FluentIcon::Eye),
                 false,
                 HitAction::PreviewBootstrap {
                     op: BootstrapOperation::Install,
@@ -660,7 +746,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             let stop_confirm = state.pending_confirm == Some(stop_action);
 
             let mut rx = right_edge;
-            let stop_w = if stop_confirm { 98.0 } else { 56.0 };
+            let stop_w = if stop_confirm { 104.0 } else { 62.0 };
             if rx - stop_w >= x + 6.0 {
                 rx -= stop_w;
                 buttons.push(ToolbarButton {
@@ -672,11 +758,14 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     },
                     active: stop_confirm,
                     danger: true,
+                    icon: None,
+                    is_toggle: false,
+                    segment_group: None,
                     action: HitAction::RequestConfirm(stop_action),
                 });
                 rx -= gap;
             }
-            let start_w = if start_confirm { 102.0 } else { 58.0 };
+            let start_w = if start_confirm { 108.0 } else { 64.0 };
             if rx - start_w >= x + 6.0 {
                 rx -= start_w;
                 buttons.push(ToolbarButton {
@@ -688,11 +777,14 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     },
                     active: true,
                     danger: false,
+                    icon: None,
+                    is_toggle: false,
+                    segment_group: None,
                     action: HitAction::RequestConfirm(start_action),
                 });
                 rx -= gap;
             }
-            let un_w = if uninstall_confirm { 112.0 } else { 78.0 };
+            let un_w = if uninstall_confirm { 118.0 } else { 84.0 };
             if rx - un_w >= x + 6.0 {
                 rx -= un_w;
                 buttons.push(ToolbarButton {
@@ -704,11 +796,14 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     },
                     active: uninstall_confirm,
                     danger: true,
+                    icon: None,
+                    is_toggle: false,
+                    segment_group: None,
                     action: HitAction::RequestConfirm(uninstall_action),
                 });
                 rx -= gap;
             }
-            let in_w = if install_confirm { 112.0 } else { 66.0 };
+            let in_w = if install_confirm { 116.0 } else { 72.0 };
             if rx - in_w >= x + 6.0 {
                 rx -= in_w;
                 buttons.push(ToolbarButton {
@@ -720,6 +815,9 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     },
                     active: install_confirm,
                     danger: false,
+                    icon: None,
+                    is_toggle: false,
+                    segment_group: None,
                     action: HitAction::RequestConfirm(install_action),
                 });
             }
@@ -729,8 +827,10 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Check Update",
-                112.0,
+                124.0,
                 true,
+                false,
+                Some(FluentIcon::Refresh),
                 false,
                 HitAction::CheckUpdate,
             );
@@ -738,8 +838,10 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Dry-Run Update",
-                124.0,
+                134.0,
                 false,
+                false,
+                Some(FluentIcon::Eye),
                 false,
                 HitAction::DryRunSelfUpdate,
             );
@@ -752,9 +854,11 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 } else {
                     "Self Update"
                 },
-                if confirm { 124.0 } else { 104.0 },
+                if confirm { 134.0 } else { 116.0 },
                 confirm,
                 true,
+                Some(FluentIcon::Download),
+                false,
                 HitAction::RequestConfirm(ConfirmAction::SelfUpdate),
             );
         }
@@ -778,17 +882,55 @@ pub fn page_content_below_toolbar(body_rect: Rect) -> Rect {
 /// 在命中热区表中执行从顶层到底层的点命中检测（后压入的按钮优先于底层整行）。
 pub fn hit_test(targets: &[HitTarget], x: f32, y: f32) -> Option<HitAction> {
     targets.iter().rev().find_map(|target| {
-        let r = target.rect;
-        if x >= r.origin.x
-            && x <= r.origin.x + r.size.x
-            && y >= r.origin.y
-            && y <= r.origin.y + r.size.y
-        {
+        if point_in_rect(Vec2::new(x, y), target.rect) {
             Some(target.action.clone())
         } else {
             None
         }
     })
+}
+
+fn point_in_rect(point: Vec2, rect: Rect) -> bool {
+    point.x >= rect.origin.x
+        && point.x <= rect.origin.x + rect.size.x
+        && point.y >= rect.origin.y
+        && point.y <= rect.origin.y + rect.size.y
+}
+
+fn control_state_for(
+    rect: Rect,
+    cursor_pos: Option<Vec2>,
+    selected: bool,
+    disabled: bool,
+) -> ControlState {
+    let phase = if disabled {
+        PointerPhase::Idle
+    } else if cursor_pos.is_some_and(|p| point_in_rect(p, rect)) {
+        PointerPhase::Hovered
+    } else {
+        PointerPhase::Idle
+    };
+    ControlState {
+        phase,
+        focused: false,
+        disabled,
+        selected,
+    }
+}
+
+fn emit_widget<W: UiWidget>(
+    node_id: u64,
+    widget: &W,
+    rect: Rect,
+    control: ControlState,
+    widget_state: &W::State,
+    canvas: &mut UiCanvas<'_>,
+) {
+    let output = {
+        let mut text_ctx = canvas.text_ctx();
+        widget.emit_laid_out(node_id, rect, control, widget_state, &mut text_ctx)
+    };
+    canvas.widget(output);
 }
 
 /// 基于同源 [`ContentRegionLayout`] 计算右侧内容区交互热区（不含由 [`NavigationShell`] 托管的侧栏热区）。
@@ -816,12 +958,12 @@ pub fn compute_content_hit_targets(
     if state.page == NavPage::Tasks {
         let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
         for (idx, task) in state.visible_tasks().iter().enumerate() {
-            let row_y = list_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+            let row_y = list_rect.origin.y + (idx as f32) * (TASK_ROW_HEIGHT + ROW_GAP);
             let row_rect = Rect::new(
                 list_rect.origin.x,
                 row_y,
                 list_rect.size.x.max(240.0),
-                ROW_HEIGHT,
+                TASK_ROW_HEIGHT,
             );
             if row_rect.origin.y + row_rect.size.y > list_rect.origin.y + list_rect.size.y {
                 break;
@@ -831,14 +973,15 @@ pub fn compute_content_hit_targets(
                 action: HitAction::SelectTask(task.name.clone()),
             });
             if state.controls_enabled() {
+                let btn_y = row_rect.origin.y + (row_rect.size.y - ButtonSize::Sm.height()) * 0.5;
                 let show_elevated =
                     task.privilege == PrivilegeLevel::Elevated && state.service_online();
                 if show_elevated {
                     let elev_rect = Rect::new(
-                        row_rect.origin.x + row_rect.size.x - 270.0,
-                        row_rect.origin.y + 6.0,
-                        86.0,
-                        28.0,
+                        row_rect.origin.x + row_rect.size.x - 278.0,
+                        btn_y,
+                        92.0,
+                        ButtonSize::Sm.height(),
                     );
                     targets.push(HitTarget {
                         rect: elev_rect,
@@ -846,10 +989,10 @@ pub fn compute_content_hit_targets(
                     });
                 }
                 let restart_rect = Rect::new(
-                    row_rect.origin.x + row_rect.size.x - 176.0,
-                    row_rect.origin.y + 6.0,
-                    80.0,
-                    28.0,
+                    row_rect.origin.x + row_rect.size.x - 178.0,
+                    btn_y,
+                    82.0,
+                    ButtonSize::Sm.height(),
                 );
                 targets.push(HitTarget {
                     rect: restart_rect,
@@ -860,9 +1003,9 @@ pub fn compute_content_hit_targets(
                 });
                 let stop_rect = Rect::new(
                     row_rect.origin.x + row_rect.size.x - 88.0,
-                    row_rect.origin.y + 6.0,
-                    76.0,
-                    28.0,
+                    btn_y,
+                    72.0,
+                    ButtonSize::Sm.height(),
                 );
                 targets.push(HitTarget {
                     rect: stop_rect,
@@ -878,12 +1021,24 @@ pub fn compute_content_hit_targets(
     targets
 }
 
-/// 使用 [`NavigationShell`] 与云母分层容器绘制完整桌面内容区，并返回右侧内容热区。
+/// 使用 [`NavigationShell`] 与 `unbound-widgets` 标准控件绘制完整桌面内容区，并返回右侧内容热区。
 pub fn draw_with_navigation(
     state: &UiState,
     shell: &mut NavigationShell,
     content: Rect,
     backdrop_active: bool,
+    canvas: &mut UiCanvas<'_>,
+) -> Vec<HitTarget> {
+    draw_with_navigation_and_cursor(state, shell, content, backdrop_active, None, canvas)
+}
+
+/// 带指针悬停坐标的完整桌面内容区绘制入口，驱动所有标准组件默认的 Win11 悬停态表现。
+pub fn draw_with_navigation_and_cursor(
+    state: &UiState,
+    shell: &mut NavigationShell,
+    content: Rect,
+    backdrop_active: bool,
+    cursor_pos: Option<Vec2>,
     canvas: &mut UiCanvas<'_>,
 ) -> Vec<HitTarget> {
     if !backdrop_active {
@@ -894,86 +1049,78 @@ pub fn draw_with_navigation(
     let nav_layout = shell.draw(content, canvas);
     let content_layout = compute_content_layout(state, &nav_layout);
 
-    // 页头下方 1px 分隔线（完全复用 NavigationShell 原生圆角卡片与 28px 主标题）。
-    canvas.rect(
-        Rect::new(
-            content_layout.body_area.origin.x,
-            (content_layout.body_area.origin.y - 6.0).max(nav_layout.content_rect.origin.y),
-            content_layout.body_area.size.x.max(120.0),
-            1.0,
-        ),
-        0.0,
-        Token::OUTLINE,
+    // 页头下方使用标准 DividerDesc（1px 分隔线）
+    let divider_rect = Rect::new(
+        content_layout.body_area.origin.x,
+        (content_layout.body_area.origin.y - 6.0).max(nav_layout.content_rect.origin.y),
+        content_layout.body_area.size.x.max(120.0),
+        1.0,
+    );
+    emit_widget(
+        NODE_DIVIDER,
+        &DividerDesc::horizontal(divider_rect),
+        divider_rect,
+        ControlState::default(),
+        &(),
+        canvas,
     );
 
     if let Some(reload_rect) = content_layout.reload_rect {
-        canvas.rect(reload_rect, 6.0, Token::PRIMARY);
-        canvas.text_elided(
-            Rect::new(
-                reload_rect.origin.x + 14.0,
-                reload_rect.origin.y,
-                (reload_rect.size.x - 28.0).max(40.0),
-                reload_rect.size.y,
-            ),
-            "Reload",
-            13.0,
-            Token::ON_PRIMARY,
+        let reload_btn = ButtonDesc::label("Reload")
+            .variant(ButtonVariant::Primary)
+            .size(ButtonSize::Md)
+            .shell_icon(FluentIcon::Refresh);
+        emit_widget(
+            NODE_RELOAD,
+            &reload_btn,
+            reload_rect,
+            control_state_for(reload_rect, cursor_pos, false, false),
+            &(),
+            canvas,
         );
     }
 
     if let Some(banner_rect) = content_layout.offline_banner_rect {
-        canvas.outlined(banner_rect, 6.0, Token::WARNING_SOFT, Token::WARNING, 1.0);
-        canvas.rect(
-            Rect::new(
-                banner_rect.origin.x + 12.0,
-                banner_rect.origin.y + (banner_rect.size.y - 8.0) * 0.5,
-                8.0,
-                8.0,
-            ),
-            4.0,
-            Token::WARNING,
-        );
-        canvas.text_elided(
-            Rect::new(
-                banner_rect.origin.x + 28.0,
-                banner_rect.origin.y,
-                (banner_rect.size.x - 40.0).max(120.0),
-                banner_rect.size.y,
-            ),
-            OFFLINE_BANNER_TEXT,
-            12.5,
-            Token::WARNING,
+        let alert = AlertDesc::new(banner_rect, Severity::Warning, OFFLINE_BANNER_TEXT);
+        emit_widget(
+            NODE_OFFLINE_ALERT,
+            &alert,
+            banner_rect,
+            ControlState::default(),
+            &(),
+            canvas,
         );
     }
 
     if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
     {
-        let (bg, fg, msg) = match feedback {
-            FeedbackBanner::Info(m) => (Token::PRIMARY_SOFT, Token::PRIMARY, m.as_str()),
-            FeedbackBanner::Error(m) => (Token::ERROR_SOFT, Token::ERROR, m.as_str()),
+        let (severity, msg) = match feedback {
+            FeedbackBanner::Info(m) => (Severity::Info, m.as_str()),
+            FeedbackBanner::Error(m) => (Severity::Error, m.as_str()),
         };
-        canvas.rect(fb_rect, 6.0, bg);
-        canvas.text_elided(
-            Rect::new(
-                fb_rect.origin.x + 12.0,
-                fb_rect.origin.y,
-                (fb_rect.size.x - 24.0).max(80.0),
-                fb_rect.size.y,
-            ),
-            msg,
-            12.0,
-            fg,
+        let alert = AlertDesc::new(fb_rect, severity, msg);
+        emit_widget(
+            NODE_FEEDBACK_ALERT,
+            &alert,
+            fb_rect,
+            ControlState::default(),
+            &(),
+            canvas,
         );
     }
 
     let body_rect = content_layout.page_body_rect;
     canvas.push_clip(body_rect);
 
-    draw_toolbar_buttons(&compute_page_toolbar_buttons(state, body_rect), canvas);
+    draw_toolbar_buttons(
+        &compute_page_toolbar_buttons(state, body_rect),
+        cursor_pos,
+        canvas,
+    );
     let list_rect = page_content_below_toolbar(body_rect);
 
     match state.page {
-        NavPage::Tasks => draw_tasks_page(state, list_rect, canvas),
+        NavPage::Tasks => draw_tasks_page(state, list_rect, cursor_pos, canvas),
         NavPage::Logs => draw_logs_page(state, list_rect, canvas),
         NavPage::Env => draw_env_page(state, list_rect, canvas),
         NavPage::Shims => draw_shims_page(state, list_rect, canvas),
@@ -992,324 +1139,421 @@ pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -
     draw_with_navigation(state, &mut shell, content, false, canvas)
 }
 
-fn draw_toolbar_buttons(buttons: &[ToolbarButton], canvas: &mut UiCanvas<'_>) {
-    for btn in buttons {
-        let (bg, border, fg) = if btn.danger {
-            if btn.active {
-                (Token::ERROR, Token::ERROR, Token::ON_ERROR)
-            } else {
-                (Token::ERROR_SOFT, Token::ERROR, Token::ERROR)
+fn draw_toolbar_buttons(
+    buttons: &[ToolbarButton],
+    cursor_pos: Option<Vec2>,
+    canvas: &mut UiCanvas<'_>,
+) {
+    let mut idx = 0usize;
+    while idx < buttons.len() {
+        if let Some(group_id) = buttons[idx].segment_group {
+            let start = idx;
+            while idx < buttons.len() && buttons[idx].segment_group == Some(group_id) {
+                idx += 1;
             }
-        } else if btn.active {
-            (Token::PRIMARY, Token::PRIMARY, Token::ON_PRIMARY)
+            let group = &buttons[start..idx];
+            draw_segmented_group(group_id, group, cursor_pos, canvas);
+            continue;
+        }
+
+        let btn = &buttons[idx];
+        let node_id = NODE_TOOLBAR_BASE + idx as u64;
+        let control = control_state_for(btn.rect, cursor_pos, btn.active, false);
+        if btn.is_toggle {
+            let toggle = ToggleButtonDesc::new(btn.rect, &btn.label, btn.active);
+            let toggle_state = ToggleButtonState::new(btn.active);
+            emit_widget(node_id, &toggle, btn.rect, control, &toggle_state, canvas);
         } else {
-            (Token::SURFACE_RAISED, Token::OUTLINE, Token::TEXT_PRIMARY)
-        };
-        canvas.outlined(btn.rect, 6.0, bg, border, 1.0);
-        canvas.text_elided(
-            Rect::new(
-                btn.rect.origin.x + 8.0,
-                btn.rect.origin.y,
-                (btn.rect.size.x - 16.0).max(20.0),
-                btn.rect.size.y,
-            ),
-            &btn.label,
-            12.0,
-            fg,
-        );
+            let variant = if btn.active {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            };
+            let mut desc = ButtonDesc::label(&btn.label)
+                .variant(variant)
+                .size(ButtonSize::Md);
+            if let Some(icon) = btn.icon {
+                desc = desc.shell_icon(icon);
+            }
+            emit_widget(node_id, &desc, btn.rect, control, &(), canvas);
+        }
+        idx += 1;
     }
 }
 
-fn draw_tasks_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+fn draw_segmented_group(
+    group_id: u8,
+    group: &[ToolbarButton],
+    cursor_pos: Option<Vec2>,
+    canvas: &mut UiCanvas<'_>,
+) {
+    let Some(first) = group.first() else {
+        return;
+    };
+    let Some(last) = group.last() else {
+        return;
+    };
+    let total_w = (last.rect.origin.x + last.rect.size.x) - first.rect.origin.x;
+    let frame_rect = Rect::new(
+        first.rect.origin.x,
+        first.rect.origin.y,
+        total_w,
+        first.rect.size.y,
+    );
+    let labels: Vec<&str> = group.iter().map(|b| b.label.as_str()).collect();
+    let widths: Vec<f32> = group.iter().map(|b| b.rect.size.x).collect();
+    let selected = group.iter().position(|b| b.active).unwrap_or(0);
+
+    let mut desc = SegmentedDesc::new(frame_rect, &labels).with_selected(selected);
+    desc.item_widths = Some(widths);
+
+    let control = control_state_for(frame_rect, cursor_pos, false, false);
+    let scale = canvas.scale();
+    let output = emit_segmented_with_shaper(
+        NODE_SEGMENT_BASE + u64::from(group_id),
+        &desc,
+        control,
+        |s, pos, sz| canvas.text_system_mut().shape_line(s, pos, sz, scale),
+    );
+    canvas.widget(output);
+}
+
+fn draw_tasks_page(
+    state: &UiState,
+    body_rect: Rect,
+    cursor_pos: Option<Vec2>,
+    canvas: &mut UiCanvas<'_>,
+) {
     let visible = state.visible_tasks();
     if visible.is_empty() {
         let empty_rect = Rect::new(
             body_rect.origin.x,
             body_rect.origin.y,
             body_rect.size.x.max(200.0),
-            ROW_HEIGHT,
+            BANNER_HEIGHT,
         );
-        canvas.outlined(empty_rect, 8.0, Token::SURFACE_RAISED, Token::OUTLINE, 1.0);
-        canvas.text_elided(
-            Rect::new(
-                empty_rect.origin.x + 14.0,
-                empty_rect.origin.y,
-                (empty_rect.size.x - 28.0).max(120.0),
-                empty_rect.size.y,
-            ),
+        let alert = AlertDesc::new(
+            empty_rect,
+            Severity::Info,
             "No managed tasks match current filters",
-            13.0,
-            Token::TEXT_SECONDARY,
+        );
+        emit_widget(
+            NODE_TASK_CARD_BASE,
+            &alert,
+            empty_rect,
+            ControlState::default(),
+            &(),
+            canvas,
         );
         return;
     }
 
     for (idx, task) in visible.iter().enumerate() {
-        let row_y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+        let row_y = body_rect.origin.y + (idx as f32) * (TASK_ROW_HEIGHT + ROW_GAP);
         let row_rect = Rect::new(
             body_rect.origin.x,
             row_y,
             body_rect.size.x.max(240.0),
-            ROW_HEIGHT,
+            TASK_ROW_HEIGHT,
         );
         if row_rect.origin.y + row_rect.size.y > body_rect.origin.y + body_rect.size.y {
             break;
         }
 
         let is_selected = state.selected_task.as_deref() == Some(task.name.as_str());
-        canvas.outlined(
-            row_rect,
-            8.0,
-            if is_selected {
-                Token::SELECTION
-            } else {
-                Token::SURFACE_RAISED
-            },
-            if is_selected {
-                Token::PRIMARY
-            } else {
-                Token::OUTLINE
-            },
-            1.0,
-        );
-
-        let status_token = match task.state {
-            TaskState::Running | TaskState::AlreadyRunning | TaskState::Succeeded => Token::SUCCESS,
-            TaskState::Backoff | TaskState::CircuitOpen | TaskState::Failed => Token::WARNING,
-            TaskState::Pending | TaskState::Stopped => Token::TEXT_DISABLED,
-        };
-        canvas.rect(
-            Rect::new(
-                row_rect.origin.x + 12.0,
-                row_rect.origin.y + 14.0,
-                12.0,
-                12.0,
-            ),
-            6.0,
-            status_token,
-        );
-
-        let show_elevated = state.controls_enabled()
-            && task.privilege == PrivilegeLevel::Elevated
-            && state.service_online();
-        let action_space = if show_elevated {
-            284.0
-        } else if state.controls_enabled() {
-            190.0
-        } else {
-            24.0
+        let icon = match (task.kind, task.privilege) {
+            (_, PrivilegeLevel::Elevated) => FluentIcon::Shield,
+            (TaskKind::GuiApp, _) => FluentIcon::Window,
+            (TaskKind::Daemon, _) => FluentIcon::Cpu,
+            (TaskKind::OneshotScript, _) => FluentIcon::Rocket,
         };
         let pid_str = task
             .pid
             .map_or_else(|| String::from("-"), |p| p.to_string());
-        let label = format!(
-            "{}  |  {:?}  |  {:?}  |  {:?}  |  {:?}  |  pid={}  |  restarts={}  |  {}",
-            task.name,
-            task.state,
-            task.kind,
-            task.scope,
-            task.privilege,
-            pid_str,
-            task.restart_count,
-            task.source_label
-        );
-        canvas.text_elided(
-            Rect::new(
-                row_rect.origin.x + 34.0,
-                row_rect.origin.y,
-                (row_rect.size.x - action_space - 34.0).max(80.0),
-                row_rect.size.y,
-            ),
-            &label,
-            12.5,
-            if is_selected {
-                Token::ON_SELECTION
-            } else {
-                Token::TEXT_PRIMARY
-            },
+        let description = format!(
+            "{:?} · {:?} · {:?} · PID {} · Restarts {} · {}",
+            task.kind, task.scope, task.privilege, pid_str, task.restart_count, task.source_label
         );
 
+        let card = SettingsCardDesc::new(row_rect, &task.name)
+            .with_description(description)
+            .with_icon(icon)
+            .click_enabled(true)
+            .action_icon_visible(false);
+        emit_widget(
+            NODE_TASK_CARD_BASE + idx as u64,
+            &card,
+            row_rect,
+            control_state_for(row_rect, cursor_pos, is_selected, false),
+            &SettingsCardState::default(),
+            canvas,
+        );
+
+        let (badge_label, badge_variant) = match task.state {
+            TaskState::Running => ("Running", BadgeVariant::Success),
+            TaskState::AlreadyRunning => ("Active", BadgeVariant::Success),
+            TaskState::Succeeded => ("Done", BadgeVariant::Success),
+            TaskState::Backoff => ("Backoff", BadgeVariant::Warning),
+            TaskState::CircuitOpen => ("Circuit", BadgeVariant::Error),
+            TaskState::Failed => ("Failed", BadgeVariant::Error),
+            TaskState::Pending => ("Pending", BadgeVariant::Neutral),
+            TaskState::Stopped => ("Stopped", BadgeVariant::Neutral),
+        };
+
+        let show_elevated = state.controls_enabled()
+            && task.privilege == PrivilegeLevel::Elevated
+            && state.service_online();
+        let right_reserved = if show_elevated {
+            290.0
+        } else if state.controls_enabled() {
+            190.0
+        } else {
+            16.0
+        };
+        let badge_w = 80.0;
+        let badge_h = 22.0;
+        let badge_x = row_rect.origin.x + row_rect.size.x - right_reserved - badge_w;
+        if badge_x > row_rect.origin.x + 180.0 {
+            let badge_rect = Rect::new(
+                badge_x,
+                row_rect.origin.y + (row_rect.size.y - badge_h) * 0.5,
+                badge_w,
+                badge_h,
+            );
+            let badge = BadgeDesc::new(badge_rect, badge_label)
+                .variant(badge_variant)
+                .with_dot();
+            emit_widget(
+                NODE_TASK_BADGE_BASE + idx as u64,
+                &badge,
+                badge_rect,
+                ControlState::default(),
+                &(),
+                canvas,
+            );
+        }
+
         if state.controls_enabled() {
+            let btn_h = ButtonSize::Sm.height();
+            let btn_y = row_rect.origin.y + (row_rect.size.y - btn_h) * 0.5;
+            let action_base = NODE_TASK_ACTION_BASE + (idx as u64) * 3;
+
             if show_elevated {
                 let elev_rect = Rect::new(
-                    row_rect.origin.x + row_rect.size.x - 270.0,
-                    row_rect.origin.y + 6.0,
-                    86.0,
-                    28.0,
+                    row_rect.origin.x + row_rect.size.x - 278.0,
+                    btn_y,
+                    92.0,
+                    btn_h,
                 );
-                canvas.outlined(elev_rect, 6.0, Token::WARNING_SOFT, Token::WARNING, 1.0);
-                canvas.text_elided(
-                    Rect::new(
-                        elev_rect.origin.x + 8.0,
-                        elev_rect.origin.y,
-                        elev_rect.size.x - 16.0,
-                        elev_rect.size.y,
-                    ),
-                    "Elevated",
-                    12.0,
-                    Token::WARNING,
+                let elev_btn = ButtonDesc::label("Elevated")
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Sm)
+                    .shell_icon(FluentIcon::Shield);
+                emit_widget(
+                    action_base,
+                    &elev_btn,
+                    elev_rect,
+                    control_state_for(elev_rect, cursor_pos, false, false),
+                    &(),
+                    canvas,
                 );
             }
 
             let restart_rect = Rect::new(
-                row_rect.origin.x + row_rect.size.x - 176.0,
-                row_rect.origin.y + 6.0,
-                80.0,
-                28.0,
+                row_rect.origin.x + row_rect.size.x - 178.0,
+                btn_y,
+                82.0,
+                btn_h,
             );
-            canvas.rect(restart_rect, 6.0, Token::PRIMARY);
-            canvas.text_elided(
-                Rect::new(
-                    restart_rect.origin.x + 8.0,
-                    restart_rect.origin.y,
-                    restart_rect.size.x - 16.0,
-                    restart_rect.size.y,
-                ),
-                "Restart",
-                12.0,
-                Token::ON_PRIMARY,
+            let restart_btn = ButtonDesc::label("Restart")
+                .variant(ButtonVariant::Primary)
+                .size(ButtonSize::Sm);
+            emit_widget(
+                action_base + 1,
+                &restart_btn,
+                restart_rect,
+                control_state_for(restart_rect, cursor_pos, false, false),
+                &(),
+                canvas,
             );
 
             let stop_rect = Rect::new(
                 row_rect.origin.x + row_rect.size.x - 88.0,
-                row_rect.origin.y + 6.0,
-                76.0,
-                28.0,
+                btn_y,
+                72.0,
+                btn_h,
             );
-            canvas.rect(stop_rect, 6.0, Token::ERROR);
-            canvas.text_elided(
-                Rect::new(
-                    stop_rect.origin.x + 8.0,
-                    stop_rect.origin.y,
-                    stop_rect.size.x - 16.0,
-                    stop_rect.size.y,
-                ),
-                "Stop",
-                12.0,
-                Token::ON_ERROR,
+            let stop_btn = ButtonDesc::label("Stop")
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm);
+            emit_widget(
+                action_base + 2,
+                &stop_btn,
+                stop_rect,
+                control_state_for(stop_rect, cursor_pos, false, false),
+                &(),
+                canvas,
             );
         }
     }
 }
 
 fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
-    let panel_rect = Rect::new(
+    let lines = state.filtered_logs();
+    let selected = state.selected_task.as_deref().unwrap_or("<none>");
+
+    let header_rect = Rect::new(
         body_rect.origin.x,
         body_rect.origin.y,
         body_rect.size.x.max(160.0),
-        body_rect.size.y.max(80.0),
+        COMPACT_ROW_HEIGHT,
     );
-    canvas.outlined(panel_rect, 8.0, Token::SURFACE_RAISED, Token::OUTLINE, 1.0);
-
-    let lines = state.filtered_logs();
-    let selected = state.selected_task.as_deref().unwrap_or("<none>");
-    canvas.text_elided(
-        Rect::new(
-            panel_rect.origin.x + 16.0,
-            panel_rect.origin.y + 10.0,
-            (panel_rect.size.x - 32.0).max(120.0),
-            24.0,
-        ),
-        &format!(
-            "Logs for {selected} ({} / limit {})",
-            lines.len(),
-            state.log_limit
-        ),
-        14.0,
-        Token::TEXT_PRIMARY,
+    let header_card = SettingsCardDesc::new(header_rect, format!("Logs for {selected}"))
+        .with_icon(FluentIcon::Terminal)
+        .with_action_label(format!("{} / limit {}", lines.len(), state.log_limit));
+    emit_widget(
+        NODE_LOG_HEADER,
+        &header_card,
+        header_rect,
+        ControlState::default(),
+        &SettingsCardState::default(),
+        canvas,
     );
 
-    if lines.is_empty() {
-        canvas.text(
-            Vec2::new(panel_rect.origin.x + 16.0, panel_rect.origin.y + 44.0),
-            "No log lines available for selected task.",
-            13.0,
-            Token::TEXT_SECONDARY,
-        );
-        return;
+    let term_y = header_rect.origin.y + header_rect.size.y + ROW_GAP;
+    let term_h = (body_rect.origin.y + body_rect.size.y - term_y).max(80.0);
+    let term_rect = Rect::new(
+        body_rect.origin.x,
+        term_y,
+        body_rect.size.x.max(160.0),
+        term_h,
+    );
+
+    // 传入非空占位行，规避 TerminalViewDesc 空列表时回退展示示例占位文本的缺陷。
+    let display_lines: Vec<String> = if lines.is_empty() {
+        vec![String::from("(no log lines available for selected task)")]
+    } else {
+        lines.iter().map(|line| (*line).to_owned()).collect()
+    };
+    let terminal = TerminalViewDesc::new(term_rect).with_lines(display_lines);
+    let term_state = TerminalViewState::new();
+    emit_widget(
+        NODE_LOG_TERMINAL,
+        &terminal,
+        term_rect,
+        ControlState::default(),
+        &term_state,
+        canvas,
+    );
+}
+
+struct InfoCardRow {
+    title: String,
+    description: String,
+    action_label: String,
+    icon: FluentIcon,
+    warning: bool,
+}
+
+impl InfoCardRow {
+    fn card(
+        title: impl Into<String>,
+        description: impl Into<String>,
+        action_label: impl Into<String>,
+        icon: FluentIcon,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            description: description.into(),
+            action_label: action_label.into(),
+            icon,
+            warning: false,
+        }
     }
 
-    for (idx, line) in lines.iter().enumerate() {
-        let y = panel_rect.origin.y + 42.0 + (idx as f32) * 22.0;
-        if y + 20.0 > panel_rect.origin.y + panel_rect.size.y - 10.0 {
-            break;
+    fn warning(title: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            description: description.into(),
+            action_label: String::new(),
+            icon: FluentIcon::Warning,
+            warning: true,
         }
-        let lower = line.to_ascii_lowercase();
-        let is_err = lower.contains("err") || lower.contains("warn") || lower.contains("fail");
-        canvas.text_elided(
-            Rect::new(
-                panel_rect.origin.x + 16.0,
-                y,
-                (panel_rect.size.x - 32.0).max(120.0),
-                20.0,
-            ),
-            line,
-            12.0,
-            if is_err {
-                Token::WARNING
-            } else {
-                Token::TEXT_SECONDARY
-            },
-        );
     }
 }
 
 fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
-    let mut rows: Vec<(String, bool)> = vec![
-        (
-            format!(
-                "Validation: {}",
-                state
-                    .config_overview
-                    .validation_error
-                    .as_deref()
-                    .or(state.validation_summary.as_deref())
-                    .unwrap_or("OK (read-only declarative config)")
-            ),
-            state.config_overview.validation_error.is_some(),
+    let mut rows: Vec<InfoCardRow> = Vec::new();
+    let validation_text = state
+        .config_overview
+        .validation_error
+        .as_deref()
+        .or(state.validation_summary.as_deref())
+        .unwrap_or("OK (read-only declarative config)");
+    if state.config_overview.validation_error.is_some() {
+        rows.push(InfoCardRow::warning(
+            "Config Validation Error",
+            validation_text,
+        ));
+    } else {
+        rows.push(InfoCardRow::card(
+            "Validation",
+            validation_text,
+            "Valid",
+            FluentIcon::Check,
+        ));
+    }
+
+    rows.push(InfoCardRow::card(
+        "Config Directory",
+        &state.config_overview.config_dir,
+        "Read-only",
+        FluentIcon::Folder,
+    ));
+    rows.push(InfoCardRow::card(
+        "State Directory",
+        &state.config_overview.state_dir,
+        "",
+        FluentIcon::Drive,
+    ));
+
+    let profiles = if state.config_overview.active_profiles.is_empty() {
+        String::from("<default>")
+    } else {
+        state.config_overview.active_profiles.join(", ")
+    };
+    rows.push(InfoCardRow::card(
+        "Active Profiles & ACL",
+        format!(
+            "Profiles: {profiles} · Strict Elevated ACL: {}",
+            state.config_overview.strict_elevated_acl
         ),
-        (
-            format!("Config Dir: {}", state.config_overview.config_dir),
-            false,
-        ),
-        (
-            format!("State Dir: {}", state.config_overview.state_dir),
-            false,
-        ),
-        (
-            format!(
-                "Profiles: {}  |  Strict Elevated ACL: {}",
-                if state.config_overview.active_profiles.is_empty() {
-                    String::from("<default>")
-                } else {
-                    state.config_overview.active_profiles.join(", ")
-                },
-                state.config_overview.strict_elevated_acl
-            ),
-            false,
-        ),
-    ];
+        format!("{} tasks", state.plan_items.len()),
+        FluentIcon::Sliders,
+    ));
 
     if state.plan_items.is_empty() {
-        rows.push((String::from("Startup Plan: <empty>"), false));
+        rows.push(InfoCardRow::card(
+            "Startup Plan",
+            "No topological tasks resolved for current host/profiles.",
+            "Empty",
+            FluentIcon::List,
+        ));
     } else {
         for (i, item) in state.plan_items.iter().enumerate() {
-            rows.push((
+            rows.push(InfoCardRow::card(
+                format!("Plan #{}: {}", i + 1, item.name),
                 format!(
-                    "Plan #{}: {}  |  {:?}  |  {:?}  |  {:?}  |  fp={}",
-                    i + 1,
-                    item.name,
-                    item.kind,
-                    item.scope,
-                    item.privilege,
-                    item.fingerprint
+                    "{:?} · {:?} · {:?} · fp={}",
+                    item.kind, item.scope, item.privilege, item.fingerprint
                 ),
-                false,
+                format!("{:?}", item.scope),
+                FluentIcon::Layers,
             ));
         }
     }
 
-    draw_info_rows(&rows, body_rect, canvas);
+    draw_info_cards(&rows, body_rect, canvas);
 }
 
 fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
@@ -1318,9 +1562,11 @@ fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'
         BootstrapMode::System => "System (Windows Service / system unit)",
         BootstrapMode::Both => "Both (User + System)",
     };
-    let mut rows: Vec<(String, bool)> = vec![(
-        format!("Selected Mode: {mode_label}  |  Install registers only; click Start to run"),
-        false,
+    let mut rows: Vec<InfoCardRow> = vec![InfoCardRow::card(
+        format!("Selected Mode: {}", state.bootstrap_mode.as_str()),
+        format!("{mode_label} · Install registers only; click Start to run"),
+        state.bootstrap_mode.as_str(),
+        FluentIcon::Package,
     )];
 
     if let Some(st) = &state.bootstrap_status {
@@ -1334,180 +1580,257 @@ fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'
             (true, false) => "Installed · Stopped",
             (false, _) => "Not Installed",
         };
-        rows.push((
-            format!("User Mode ({}): {user_state}", st.user.unit_name),
-            !st.user.installed,
+        rows.push(InfoCardRow::card(
+            format!("User Mode ({})", st.user.unit_name),
+            user_state,
+            if st.user.running {
+                "Running"
+            } else {
+                "Stopped"
+            },
+            FluentIcon::User,
         ));
-        rows.push((
-            format!("System Mode ({}): {sys_state}", st.system.unit_name),
-            !st.system.installed,
+        rows.push(InfoCardRow::card(
+            format!("System Mode ({})", st.system.unit_name),
+            sys_state,
+            if st.system.running {
+                "Running"
+            } else {
+                "Stopped"
+            },
+            FluentIcon::Shield,
         ));
     }
 
     if let Some(preview) = &state.bootstrap_preview {
-        for line in &preview.lines {
-            rows.push((line.clone(), false));
+        for (idx, line) in preview.lines.iter().enumerate() {
+            rows.push(InfoCardRow::card(
+                format!("Preview #{}", idx + 1),
+                line,
+                if preview.dry_run {
+                    "Dry-Run"
+                } else {
+                    "Applied"
+                },
+                FluentIcon::FileText,
+            ));
         }
     } else if state.bootstrap_steps.is_empty() {
-        rows.push((
-            String::from(
-                "Click Preview to inspect actions, Install to register, and Start to launch.",
-            ),
-            false,
+        rows.push(InfoCardRow::card(
+            "Bootstrap Actions",
+            "Click Preview to inspect actions, Install to register, and Start to launch.",
+            "",
+            FluentIcon::Info,
         ));
     } else {
         for (i, step) in state.bootstrap_steps.iter().enumerate() {
-            rows.push((
-                format!("Step #{}: {} — {}", i + 1, step.name, step.detail),
-                false,
+            rows.push(InfoCardRow::card(
+                format!("Step #{}: {}", i + 1, step.name),
+                &step.detail,
+                "",
+                FluentIcon::Rocket,
             ));
         }
     }
 
-    draw_info_rows(&rows, body_rect, canvas);
+    draw_info_cards(&rows, body_rect, canvas);
 }
 
 fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
     let doc = &state.doctor;
-    let mut rows: Vec<(String, bool)> = vec![
-        (
-            format!(
-                "Version: pengj-env {}  |  Platform: {}  |  Backend: {}",
-                doc.version, doc.platform, doc.backend
-            ),
-            false,
+    let mut rows: Vec<InfoCardRow> = vec![
+        InfoCardRow::card(
+            format!("pengj-env {}", doc.version),
+            format!("Platform: {} · Backend: {}", doc.platform, doc.backend),
+            &doc.backend,
+            FluentIcon::Computer,
         ),
-        (
+        InfoCardRow::card(
+            "Host Capabilities",
             format!(
-                "Capabilities: user_agent={}  |  system_service={}  |  elevated_broker={}",
+                "user_agent={} · system_service={} · elevated_broker={}",
                 doc.supports_user_agent, doc.supports_system_service, doc.supports_elevated_broker
             ),
-            false,
+            "",
+            FluentIcon::Cpu,
         ),
-        (
-            format!(
-                "Agent IPC ({:?}): {}",
-                state.agent_connection, doc.agent_endpoint
-            ),
-            false,
+        InfoCardRow::card(
+            "Agent IPC Endpoint",
+            &doc.agent_endpoint,
+            format!("{:?}", state.agent_connection),
+            FluentIcon::Link,
         ),
-        (
-            format!(
-                "Service IPC ({:?}): {}",
-                state.service_connection, doc.service_endpoint
-            ),
-            false,
+        InfoCardRow::card(
+            "Service IPC Endpoint",
+            &doc.service_endpoint,
+            format!("{:?}", state.service_connection),
+            FluentIcon::Shield,
         ),
     ];
 
     if let Some(update) = &state.update_status {
-        let status = if update.update_available {
-            format!(
-                "Update Available: {} -> {} ({})",
-                update.current, update.latest, update.release_url
-            )
+        if update.update_available {
+            rows.push(InfoCardRow::warning(
+                format!("Update Available: {} -> {}", update.current, update.latest),
+                &update.release_url,
+            ));
         } else {
-            format!("Up to date: {} (latest {})", update.current, update.latest)
-        };
-        rows.push((status, update.update_available));
+            rows.push(InfoCardRow::card(
+                "Up to Date",
+                format!("Current {} (latest {})", update.current, update.latest),
+                "Latest",
+                FluentIcon::Check,
+            ));
+        }
     }
     if let Some(preview) = &state.update_preview {
-        rows.push((format!("Update Result: {preview}"), false));
+        rows.push(InfoCardRow::card(
+            "Update Result",
+            preview,
+            "",
+            FluentIcon::Download,
+        ));
     }
 
-    draw_info_rows(&rows, body_rect, canvas);
+    draw_info_cards(&rows, body_rect, canvas);
 }
 
 fn draw_env_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
-    let mut rows: Vec<(String, bool)> = Vec::new();
+    let mut rows: Vec<InfoCardRow> = Vec::new();
     match &state.env_preview {
         Some(preview) => {
-            rows.push((preview.summary.clone(), false));
+            rows.push(InfoCardRow::card(
+                format!("Environment Plan ({:?})", preview.scope),
+                &preview.summary,
+                format!("{} changes", preview.change_count),
+                FluentIcon::EnvVars,
+            ));
             if preview.lines.is_empty() {
-                rows.push((
-                    String::from("Environment variables and PATH are already in sync."),
-                    false,
+                rows.push(InfoCardRow::card(
+                    "In Sync",
+                    "Environment variables and PATH are already in sync.",
+                    "0 diff",
+                    FluentIcon::Check,
                 ));
             } else {
-                for line in &preview.lines {
-                    rows.push((line.clone(), false));
+                for (idx, line) in preview.lines.iter().enumerate() {
+                    rows.push(InfoCardRow::card(
+                        format!("Change #{}", idx + 1),
+                        line,
+                        if preview.dry_run { "Plan" } else { "Synced" },
+                        FluentIcon::Sync,
+                    ));
                 }
             }
             for warn in &preview.warnings {
-                rows.push((format!("warning: {warn}"), true));
+                rows.push(InfoCardRow::warning("Environment Warning", warn));
             }
         }
         None => {
-            rows.push((
-                format!(
-                    "Scope: {:?} — click Preview Plan to inspect [env] changes or Sync Env to apply.",
-                    state.env_scope
-                ),
-                false,
+            rows.push(InfoCardRow::card(
+                format!("Scope: {:?}", state.env_scope),
+                "Click Preview Plan to inspect [env] changes or Sync Env to apply.",
+                "",
+                FluentIcon::EnvVars,
             ));
         }
     }
-    draw_info_rows(&rows, body_rect, canvas);
+    draw_info_cards(&rows, body_rect, canvas);
 }
 
 fn draw_shims_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
-    let mut rows: Vec<(String, bool)> = Vec::new();
+    let mut rows: Vec<InfoCardRow> = Vec::new();
     match &state.shims_preview {
         Some(preview) => {
-            rows.push((preview.summary.clone(), false));
+            rows.push(InfoCardRow::card(
+                "App Shims Summary",
+                &preview.summary,
+                format!("{} items", preview.item_count),
+                FluentIcon::AllApps,
+            ));
             if preview.lines.is_empty() {
-                rows.push((
-                    String::from("No portable apps discovered. Declare `[shims] roots = [...]` in config.toml."),
-                    false,
+                rows.push(InfoCardRow::card(
+                    "No Portable Apps Discovered",
+                    "Declare `[shims] roots = [...]` in config.toml to enable PE-aware scanning.",
+                    "",
+                    FluentIcon::Folder,
                 ));
             } else {
-                for line in &preview.lines {
-                    rows.push((line.clone(), false));
+                for (idx, line) in preview.lines.iter().enumerate() {
+                    rows.push(InfoCardRow::card(
+                        format!("Shim #{}", idx + 1),
+                        line,
+                        if preview.dry_run { "Preview" } else { "Synced" },
+                        FluentIcon::Rocket,
+                    ));
                 }
             }
             for warn in &preview.warnings {
-                rows.push((format!("warning: {warn}"), true));
+                rows.push(InfoCardRow::warning("Shim Warning", warn));
             }
         }
         None => {
-            rows.push((
-                String::from("Click Scan Apps for PE-aware discovery scores or Preview Sync for incremental diff."),
-                false,
+            rows.push(InfoCardRow::card(
+                "PE-Aware App Shims",
+                "Click Scan Apps for PE-aware discovery scores or Preview Sync for incremental diff.",
+                "",
+                FluentIcon::AllApps,
             ));
         }
     }
-    draw_info_rows(&rows, body_rect, canvas);
+    draw_info_cards(&rows, body_rect, canvas);
 }
 
-fn draw_info_rows(rows: &[(String, bool)], body_rect: Rect, canvas: &mut UiCanvas<'_>) {
-    for (idx, (text, highlight)) in rows.iter().enumerate() {
-        let y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
-        if y + ROW_HEIGHT > body_rect.origin.y + body_rect.size.y {
+fn draw_info_cards(rows: &[InfoCardRow], body_rect: Rect, canvas: &mut UiCanvas<'_>) {
+    let mut y = body_rect.origin.y;
+    let bottom = body_rect.origin.y + body_rect.size.y;
+    let width = body_rect.size.x.max(160.0);
+
+    for (idx, row) in rows.iter().enumerate() {
+        let row_h = if row.warning {
+            if row.description.is_empty() {
+                BANNER_HEIGHT
+            } else {
+                64.0
+            }
+        } else {
+            INFO_ROW_HEIGHT
+        };
+        if y + row_h > bottom {
             break;
         }
-        let row_rect = Rect::new(
-            body_rect.origin.x,
-            y,
-            body_rect.size.x.max(160.0),
-            ROW_HEIGHT,
-        );
-        let (bg, border, fg) = if *highlight {
-            (Token::WARNING_SOFT, Token::WARNING, Token::WARNING)
+        let row_rect = Rect::new(body_rect.origin.x, y, width, row_h);
+        let node_id = NODE_INFO_ROW_BASE + idx as u64;
+
+        if row.warning {
+            let mut alert = AlertDesc::new(row_rect, Severity::Warning, &row.title);
+            if !row.description.is_empty() {
+                alert = alert.with_message(&row.description);
+            }
+            emit_widget(
+                node_id,
+                &alert,
+                row_rect,
+                ControlState::default(),
+                &(),
+                canvas,
+            );
         } else {
-            (Token::SURFACE_RAISED, Token::OUTLINE, Token::TEXT_PRIMARY)
-        };
-        canvas.outlined(row_rect, 8.0, bg, border, 1.0);
-        canvas.text_elided(
-            Rect::new(
-                row_rect.origin.x + 14.0,
-                row_rect.origin.y,
-                (row_rect.size.x - 28.0).max(120.0),
-                row_rect.size.y,
-            ),
-            text,
-            13.0,
-            fg,
-        );
+            let card = SettingsCardDesc::new(row_rect, &row.title)
+                .with_description(&row.description)
+                .with_icon(row.icon)
+                .with_action_label(&row.action_label);
+            emit_widget(
+                node_id,
+                &card,
+                row_rect,
+                ControlState::default(),
+                &SettingsCardState::default(),
+                canvas,
+            );
+        }
+
+        y += row_h + ROW_GAP;
     }
 }
 
@@ -1515,8 +1838,8 @@ fn draw_info_rows(rows: &[(String, bool)], body_rect: Rect, canvas: &mut UiCanva
 mod tests {
     use super::*;
     use crate::client::{
-        AggregatedStatus, ConfigOverview, DoctorSummary, PlanItemView, ScopeConnectionState,
-        TaskViewItem,
+        AggregatedStatus, ConfigOverview, DoctorSummary, EnvSyncPreviewView, PlanItemView,
+        ScopeConnectionState, ShimsPreviewView, TaskViewItem,
     };
     use crate::layout::DEFAULT_VIEWPORT;
     use crate::state::{UiAction, reduce};
@@ -1584,17 +1907,34 @@ mod tests {
                 ],
             },
         );
+        state.env_preview = Some(EnvSyncPreviewView {
+            scope: EnvScope::All,
+            dry_run: true,
+            summary: String::from("Env plan: 1 change(s)"),
+            change_count: 1,
+            lines: vec![String::from("[ADD][user] DEMO = /tmp/demo")],
+            warnings: Vec::new(),
+        });
+        state.shims_preview = Some(ShimsPreviewView {
+            dry_run: true,
+            summary: String::from("Shims preview: +1"),
+            item_count: 1,
+            lines: vec![String::from("[CREATE] DemoApp")],
+            warnings: Vec::new(),
+        });
         state
     }
 
     #[test]
-    fn navigation_shell_renders_all_five_pages_with_mica_layering() {
+    fn navigation_shell_renders_all_seven_pages_with_standard_widgets() {
         let mut text = TextSystem::new();
         for backdrop in [false, true] {
             for offline in [false, true] {
                 for page in [
                     NavPage::Tasks,
                     NavPage::Logs,
+                    NavPage::Env,
+                    NavPage::Shims,
                     NavPage::Config,
                     NavPage::Bootstrap,
                     NavPage::System,
@@ -1604,11 +1944,12 @@ mod tests {
                     let mut shell = build_navigation_shell(&state);
                     let mut icons = IconAtlas::new();
                     let mut canvas = UiCanvas::new(&mut text, &mut icons, 1.0);
-                    let targets = draw_with_navigation(
+                    let targets = draw_with_navigation_and_cursor(
                         &state,
                         &mut shell,
                         DEFAULT_VIEWPORT,
                         backdrop,
+                        Some(Vec2::new(360.0, 120.0)),
                         &mut canvas,
                     );
                     assert_eq!(shell.selected_id(), Some(nav_page_to_id(page)));
