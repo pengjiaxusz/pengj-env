@@ -20,7 +20,7 @@ use unbound_ui::widgets::descriptions::{
     DESCRIPTION_ROW_HEIGHT, DescriptionsDesc, DescriptionsState,
 };
 use unbound_ui::widgets::divider::DividerDesc;
-use unbound_ui::widgets::segmented::SegmentedDesc;
+use unbound_ui::widgets::segmented::{SegmentedDesc, SegmentedState};
 use unbound_ui::widgets::settings_card::{
     SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
 };
@@ -1193,7 +1193,7 @@ fn draw_segmented_group(
     desc.item_widths = Some(widths);
 
     let control = control_state_for(frame_rect, cursor_pos, false, false);
-    let segmented_state = unbound_ui::unbound_widgets::SegmentedState {
+    let segmented_state = SegmentedState {
         selected,
         hovered_slot: None,
         pressed_slot: None,
