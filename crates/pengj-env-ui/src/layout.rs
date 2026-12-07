@@ -10,16 +10,15 @@ use unbound_math::{Rect, Vec2};
 use unbound_theme::{Palette, ThemeKind, Token};
 
 use crate::scene::{
-    OFFLINE_BANNER_TEXT, build_navigation_shell, compute_content_layout,
-    compute_page_toolbar_buttons, page_content_below_toolbar, page_header_title,
+    INFO_ROW_HEIGHT, OFFLINE_BANNER_TEXT, ROW_GAP, TASK_ROW_HEIGHT, build_navigation_shell,
+    compute_content_layout, compute_page_toolbar_buttons, page_content_below_toolbar,
+    page_header_title,
 };
 use crate::state::{FeedbackBanner, NavPage, ThemeMode, UiState};
 
 /// 桌面窗口默认逻辑视口尺寸。
 pub const DEFAULT_VIEWPORT: Rect = Rect::new(0.0, 0.0, 1120.0, 720.0);
 
-const ROW_HEIGHT: f32 = 40.0;
-const ROW_GAP: f32 = 8.0;
 
 /// 应用侧语义颜色表（映射到 `unbound-theme` 调色板）。
 #[derive(Debug, Clone, Copy)]
@@ -326,7 +325,7 @@ fn build_tasks_page(
             body_rect.origin.x,
             body_rect.origin.y,
             body_rect.size.x.max(200.0),
-            ROW_HEIGHT,
+            TASK_ROW_HEIGHT,
         );
         b.open(NodeKind::Container, empty_rect, "EmptyTasksCard");
         let text_rect = inset_rect(empty_rect, 14.0, 10.0);
@@ -345,12 +344,12 @@ fn build_tasks_page(
     }
 
     for (idx, task) in visible.iter().enumerate() {
-        let row_y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
+        let row_y = body_rect.origin.y + (idx as f32) * (TASK_ROW_HEIGHT + ROW_GAP);
         let row_rect = Rect::new(
             body_rect.origin.x,
             row_y,
             body_rect.size.x.max(240.0),
-            ROW_HEIGHT,
+            TASK_ROW_HEIGHT,
         );
         if row_rect.origin.y + row_rect.size.y > body_rect.origin.y + body_rect.size.y {
             break;
@@ -385,10 +384,11 @@ fn build_tasks_page(
         b.close();
 
         if state.controls_enabled() {
+            let btn_y = row_rect.origin.y + (row_rect.size.y - 28.0) * 0.5;
             let restart_rect = Rect::new(
-                row_rect.origin.x + row_rect.size.x - 176.0,
-                row_rect.origin.y + 6.0,
-                80.0,
+                row_rect.origin.x + row_rect.size.x - 178.0,
+                btn_y,
+                82.0,
                 28.0,
             );
             b.open(
@@ -414,8 +414,8 @@ fn build_tasks_page(
 
             let stop_rect = Rect::new(
                 row_rect.origin.x + row_rect.size.x - 88.0,
-                row_rect.origin.y + 6.0,
-                76.0,
+                btn_y,
+                72.0,
                 28.0,
             );
             b.open(
@@ -495,15 +495,15 @@ fn build_info_list_page(
     prefix: &str,
 ) {
     for (idx, text) in rows.iter().enumerate() {
-        let y = body_rect.origin.y + (idx as f32) * (ROW_HEIGHT + ROW_GAP);
-        if y + ROW_HEIGHT > body_rect.origin.y + body_rect.size.y {
+        let y = body_rect.origin.y + (idx as f32) * (INFO_ROW_HEIGHT + ROW_GAP);
+        if y + INFO_ROW_HEIGHT > body_rect.origin.y + body_rect.size.y {
             break;
         }
         let row_rect = Rect::new(
             body_rect.origin.x,
             y,
             body_rect.size.x.max(160.0),
-            ROW_HEIGHT,
+            INFO_ROW_HEIGHT,
         );
         b.open(NodeKind::Container, row_rect, &format!("{prefix} {idx}"));
         let txt_rect = inset_rect(row_rect, 14.0, 10.0);
