@@ -1193,12 +1193,17 @@ fn draw_segmented_group(
     desc.item_widths = Some(widths);
 
     let control = control_state_for(frame_rect, cursor_pos, false, false);
+    let segmented_state = unbound_ui::unbound_widgets::SegmentedState {
+        selected,
+        hovered_slot: None,
+        pressed_slot: None,
+    };
     canvas.emit_widget(
         NODE_SEGMENT_BASE + u64::from(group_id),
         &desc,
         frame_rect,
         control,
-        &(),
+        &segmented_state,
     );
 }
 
