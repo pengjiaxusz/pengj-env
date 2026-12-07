@@ -14,7 +14,7 @@ use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, NavigationShell, NavigationViewEvent, StartupHandle, ThemeKind,
-    UiCanvas, UnboundApp, Vec2, WakeHandle, run_app,
+    UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
 };
 
 use crate::client::{
@@ -23,8 +23,8 @@ use crate::client::{
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
-    HitAction, HitTarget, NAV_ID_THEME, build_navigation_shell, draw_with_navigation_and_cursor,
-    hit_test, id_to_nav_page, sync_navigation_shell,
+    HitAction, NAV_ID_THEME, build_navigation_shell, draw_with_navigation_and_cursor,
+    id_to_nav_page, sync_navigation_shell,
 };
 use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ThemeMode, UiAction, UiState, reduce};
 
@@ -135,9 +135,7 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     client: Arc<C>,
     state: UiState,
     nav_shell: NavigationShell,
-    hit_targets: Vec<HitTarget>,
-    cursor_pos: Option<Vec2>,
-    hovered_action: Option<HitAction>,
+    router: WidgetRouter<HitAction>,
     refresh_interval: Duration,
     updates_rx: mpsc::Receiver<WorkerUpdate>,
     updates_tx: mpsc::Sender<WorkerUpdate>,
@@ -167,9 +165,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             client: Arc::new(client),
             state,
             nav_shell,
-            hit_targets: Vec::new(),
-            cursor_pos: None,
-            hovered_action: None,
+            router: WidgetRouter::new(),
             refresh_interval,
             updates_rx,
             updates_tx,
@@ -804,32 +800,31 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
     }
 
     fn draw(&mut self, ctx: &AppContext, canvas: &mut UiCanvas<'_>) {
-        self.hit_targets = draw_with_navigation_and_cursor(
+        let targets = draw_with_navigation_and_cursor(
             &self.state,
             &mut self.nav_shell,
             ctx.content_rect(),
             ctx.is_backdrop_active(),
-            self.cursor_pos,
+            self.router.cursor(),
             canvas,
         );
+        self.router.begin_frame();
+        for target in targets {
+            self.router.register(target.rect, target.action);
+        }
     }
 
     fn on_pointer_move(&mut self, ctx: &mut AppContext, x: f32, y: f32) {
         let pos = Vec2::new(x, y);
-        self.cursor_pos = Some(pos);
         let nav_changed = self.nav_shell.on_pointer_move(ctx.content_rect(), pos);
-        let next_hover = hit_test(&self.hit_targets, x, y);
-        let content_changed = next_hover != self.hovered_action;
-        if content_changed {
-            self.hovered_action = next_hover;
-        }
+        let content_changed = self.router.on_pointer_move(pos);
         if nav_changed || content_changed {
             ctx.invalidate();
         }
     }
 
     fn on_click(&mut self, ctx: &mut AppContext, x: f32, y: f32) {
-        if let Some(action) = hit_test(&self.hit_targets, x, y) {
+        if let Some(action) = self.router.hit_test(Vec2::new(x, y)) {
             self.handle_hit_action(action, Some(ctx));
             return;
         }
