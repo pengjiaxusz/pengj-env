@@ -13,22 +13,24 @@ use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
+use unbound_ui::widgets::alert::{AlertDesc, Severity};
+use unbound_ui::widgets::badge::{BadgeDesc, BadgeVariant};
+use unbound_ui::widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
+use unbound_ui::widgets::descriptions::{
+    DESCRIPTION_ROW_HEIGHT, DescriptionsDesc, DescriptionsState,
+};
+use unbound_ui::widgets::divider::DividerDesc;
+use unbound_ui::widgets::segmented::SegmentedDesc;
+use unbound_ui::widgets::settings_card::{
+    SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
+};
+use unbound_ui::widgets::terminal_view::{TerminalViewDesc, TerminalViewState};
+use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 use unbound_ui::{
     ControlState, FluentIcon, NavigationShell, NavigationViewIcon, NavigationViewItem,
     NavigationViewLayout, NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase,
     Rect, Token, UiCanvas, Vec2,
 };
-use unbound_widgets::alert::{AlertDesc, Severity};
-use unbound_widgets::badge::{BadgeDesc, BadgeVariant};
-use unbound_widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
-use unbound_widgets::divider::DividerDesc;
-use unbound_widgets::ergonomics::UiWidget;
-use unbound_widgets::segmented::{SegmentedDesc, emit_segmented_with_shaper};
-use unbound_widgets::settings_card::{
-    SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
-};
-use unbound_widgets::terminal_view::{TerminalViewDesc, TerminalViewState};
-use unbound_widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 
 use crate::client::BootstrapOperation;
 use crate::state::{
@@ -918,21 +920,6 @@ fn control_state_for(
     }
 }
 
-fn emit_widget<W: UiWidget>(
-    node_id: u64,
-    widget: &W,
-    rect: Rect,
-    control: ControlState,
-    widget_state: &W::State,
-    canvas: &mut UiCanvas<'_>,
-) {
-    let output = {
-        let mut text_ctx = canvas.text_ctx();
-        widget.emit_laid_out(node_id, rect, control, widget_state, &mut text_ctx)
-    };
-    canvas.widget(output);
-}
-
 /// 基于同源 [`ContentRegionLayout`] 计算右侧内容区交互热区（不含由 [`NavigationShell`] 托管的侧栏热区）。
 #[must_use]
 pub fn compute_content_hit_targets(
@@ -1056,40 +1043,31 @@ pub fn draw_with_navigation_and_cursor(
         content_layout.body_area.size.x.max(120.0),
         1.0,
     );
-    emit_widget(
-        NODE_DIVIDER,
+    canvas.emit_widget(NODE_DIVIDER,
         &DividerDesc::horizontal(divider_rect),
         divider_rect,
         ControlState::default(),
-        &(),
-        canvas,
-    );
+        &());
 
     if let Some(reload_rect) = content_layout.reload_rect {
         let reload_btn = ButtonDesc::label("Reload")
             .variant(ButtonVariant::Primary)
             .size(ButtonSize::Md)
             .shell_icon(FluentIcon::Refresh);
-        emit_widget(
-            NODE_RELOAD,
+        canvas.emit_widget(NODE_RELOAD,
             &reload_btn,
             reload_rect,
             control_state_for(reload_rect, cursor_pos, false, false),
-            &(),
-            canvas,
-        );
+            &());
     }
 
     if let Some(banner_rect) = content_layout.offline_banner_rect {
         let alert = AlertDesc::new(banner_rect, Severity::Warning, OFFLINE_BANNER_TEXT);
-        emit_widget(
-            NODE_OFFLINE_ALERT,
+        canvas.emit_widget(NODE_OFFLINE_ALERT,
             &alert,
             banner_rect,
             ControlState::default(),
-            &(),
-            canvas,
-        );
+            &());
     }
 
     if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
@@ -1099,14 +1077,11 @@ pub fn draw_with_navigation_and_cursor(
             FeedbackBanner::Error(m) => (Severity::Error, m.as_str()),
         };
         let alert = AlertDesc::new(fb_rect, severity, msg);
-        emit_widget(
-            NODE_FEEDBACK_ALERT,
+        canvas.emit_widget(NODE_FEEDBACK_ALERT,
             &alert,
             fb_rect,
             ControlState::default(),
-            &(),
-            canvas,
-        );
+            &());
     }
 
     let body_rect = content_layout.page_body_rect;
@@ -1162,9 +1137,11 @@ fn draw_toolbar_buttons(
         if btn.is_toggle {
             let toggle = ToggleButtonDesc::new(btn.rect, &btn.label, btn.active);
             let toggle_state = ToggleButtonState::new(btn.active);
-            emit_widget(node_id, &toggle, btn.rect, control, &toggle_state, canvas);
+            canvas.emit_widget(node_id, &toggle, btn.rect, control, &toggle_state);
         } else {
-            let variant = if btn.active {
+            let variant = if btn.danger {
+                ButtonVariant::Danger
+            } else if btn.active {
                 ButtonVariant::Primary
             } else {
                 ButtonVariant::Secondary
@@ -1175,7 +1152,7 @@ fn draw_toolbar_buttons(
             if let Some(icon) = btn.icon {
                 desc = desc.shell_icon(icon);
             }
-            emit_widget(node_id, &desc, btn.rect, control, &(), canvas);
+            canvas.emit_widget(node_id, &desc, btn.rect, control, &());
         }
         idx += 1;
     }
@@ -1208,14 +1185,13 @@ fn draw_segmented_group(
     desc.item_widths = Some(widths);
 
     let control = control_state_for(frame_rect, cursor_pos, false, false);
-    let scale = canvas.scale();
-    let output = emit_segmented_with_shaper(
+    canvas.emit_widget(
         NODE_SEGMENT_BASE + u64::from(group_id),
         &desc,
+        frame_rect,
         control,
-        |s, pos, sz| canvas.text_system_mut().shape_line(s, pos, sz, scale),
+        &(),
     );
-    canvas.widget(output);
 }
 
 fn draw_tasks_page(
@@ -1237,14 +1213,11 @@ fn draw_tasks_page(
             Severity::Info,
             "No managed tasks match current filters",
         );
-        emit_widget(
-            NODE_TASK_CARD_BASE,
+        canvas.emit_widget(NODE_TASK_CARD_BASE,
             &alert,
             empty_rect,
             ControlState::default(),
-            &(),
-            canvas,
-        );
+            &());
         return;
     }
 
@@ -1275,30 +1248,6 @@ fn draw_tasks_page(
             task.kind, task.scope, task.privilege, pid_str, task.restart_count, task.source_label
         );
 
-        let card = SettingsCardDesc::new(row_rect, &task.name)
-            .with_description(description)
-            .with_icon(icon)
-            .click_enabled(true)
-            .action_icon_visible(false);
-        emit_widget(
-            NODE_TASK_CARD_BASE + idx as u64,
-            &card,
-            row_rect,
-            control_state_for(row_rect, cursor_pos, is_selected, false),
-            &SettingsCardState::default(),
-            canvas,
-        );
-
-        let (badge_label, badge_variant) = match task.state {
-            TaskState::Running => ("Running", BadgeVariant::Success),
-            TaskState::AlreadyRunning => ("Active", BadgeVariant::Success),
-            TaskState::Succeeded => ("Done", BadgeVariant::Success),
-            TaskState::Backoff => ("Backoff", BadgeVariant::Warning),
-            TaskState::CircuitOpen => ("Circuit", BadgeVariant::Error),
-            TaskState::Failed => ("Failed", BadgeVariant::Error),
-            TaskState::Pending => ("Pending", BadgeVariant::Neutral),
-            TaskState::Stopped => ("Stopped", BadgeVariant::Neutral),
-        };
 
         let show_elevated = state.controls_enabled()
             && task.privilege == PrivilegeLevel::Elevated
@@ -1311,6 +1260,29 @@ fn draw_tasks_page(
             16.0
         };
         let badge_w = 80.0;
+        let card = SettingsCardDesc::new(row_rect, &task.name)
+            .with_description(description)
+            .with_icon(icon)
+            .with_trailing_width(right_reserved + badge_w + 12.0)
+            .click_enabled(true)
+            .action_icon_visible(false);
+        canvas.emit_widget(NODE_TASK_CARD_BASE + idx as u64,
+            &card,
+            row_rect,
+            control_state_for(row_rect, cursor_pos, is_selected, false),
+            &SettingsCardState::default());
+
+        let (badge_label, badge_variant) = match task.state {
+            TaskState::Running => ("Running", BadgeVariant::Success),
+            TaskState::AlreadyRunning => ("Active", BadgeVariant::Success),
+            TaskState::Succeeded => ("Done", BadgeVariant::Success),
+            TaskState::Backoff => ("Backoff", BadgeVariant::Warning),
+            TaskState::CircuitOpen => ("Circuit", BadgeVariant::Error),
+            TaskState::Failed => ("Failed", BadgeVariant::Error),
+            TaskState::Pending => ("Pending", BadgeVariant::Neutral),
+            TaskState::Stopped => ("Stopped", BadgeVariant::Neutral),
+        };
+
         let badge_h = 22.0;
         let badge_x = row_rect.origin.x + row_rect.size.x - right_reserved - badge_w;
         if badge_x > row_rect.origin.x + 180.0 {
@@ -1323,14 +1295,11 @@ fn draw_tasks_page(
             let badge = BadgeDesc::new(badge_rect, badge_label)
                 .variant(badge_variant)
                 .with_dot();
-            emit_widget(
-                NODE_TASK_BADGE_BASE + idx as u64,
+            canvas.emit_widget(NODE_TASK_BADGE_BASE + idx as u64,
                 &badge,
                 badge_rect,
                 ControlState::default(),
-                &(),
-                canvas,
-            );
+                &());
         }
 
         if state.controls_enabled() {
@@ -1349,14 +1318,11 @@ fn draw_tasks_page(
                     .variant(ButtonVariant::Secondary)
                     .size(ButtonSize::Sm)
                     .shell_icon(FluentIcon::Shield);
-                emit_widget(
-                    action_base,
+                canvas.emit_widget(action_base,
                     &elev_btn,
                     elev_rect,
                     control_state_for(elev_rect, cursor_pos, false, false),
-                    &(),
-                    canvas,
-                );
+                    &());
             }
 
             let restart_rect = Rect::new(
@@ -1368,14 +1334,11 @@ fn draw_tasks_page(
             let restart_btn = ButtonDesc::label("Restart")
                 .variant(ButtonVariant::Primary)
                 .size(ButtonSize::Sm);
-            emit_widget(
-                action_base + 1,
+            canvas.emit_widget(action_base + 1,
                 &restart_btn,
                 restart_rect,
                 control_state_for(restart_rect, cursor_pos, false, false),
-                &(),
-                canvas,
-            );
+                &());
 
             let stop_rect = Rect::new(
                 row_rect.origin.x + row_rect.size.x - 88.0,
@@ -1384,16 +1347,13 @@ fn draw_tasks_page(
                 btn_h,
             );
             let stop_btn = ButtonDesc::label("Stop")
-                .variant(ButtonVariant::Secondary)
+                .variant(ButtonVariant::Danger)
                 .size(ButtonSize::Sm);
-            emit_widget(
-                action_base + 2,
+            canvas.emit_widget(action_base + 2,
                 &stop_btn,
                 stop_rect,
                 control_state_for(stop_rect, cursor_pos, false, false),
-                &(),
-                canvas,
-            );
+                &());
         }
     }
 }
@@ -1411,14 +1371,11 @@ fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
     let header_card = SettingsCardDesc::new(header_rect, format!("Logs for {selected}"))
         .with_icon(FluentIcon::Terminal)
         .with_action_label(format!("{} / limit {}", lines.len(), state.log_limit));
-    emit_widget(
-        NODE_LOG_HEADER,
+    canvas.emit_widget(NODE_LOG_HEADER,
         &header_card,
         header_rect,
         ControlState::default(),
-        &SettingsCardState::default(),
-        canvas,
-    );
+        &SettingsCardState::default());
 
     let term_y = header_rect.origin.y + header_rect.size.y + ROW_GAP;
     let term_h = (body_rect.origin.y + body_rect.size.y - term_y).max(80.0);
@@ -1429,22 +1386,16 @@ fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
         term_h,
     );
 
-    // 传入非空占位行，规避 TerminalViewDesc 空列表时回退展示示例占位文本的缺陷。
-    let display_lines: Vec<String> = if lines.is_empty() {
-        vec![String::from("(no log lines available for selected task)")]
-    } else {
-        lines.iter().map(|line| (*line).to_owned()).collect()
-    };
-    let terminal = TerminalViewDesc::new(term_rect).with_lines(display_lines);
+    let display_lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    let terminal = TerminalViewDesc::new(term_rect)
+        .with_lines(display_lines)
+        .with_placeholder("(no log lines available for selected task)");
     let term_state = TerminalViewState::new();
-    emit_widget(
-        NODE_LOG_TERMINAL,
+    canvas.emit_widget(NODE_LOG_TERMINAL,
         &terminal,
         term_rect,
         ControlState::default(),
-        &term_state,
-        canvas,
-    );
+        &term_state);
 }
 
 struct InfoCardRow {
@@ -1638,36 +1589,43 @@ fn draw_bootstrap_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'
 
 fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
     let doc = &state.doctor;
-    let mut rows: Vec<InfoCardRow> = vec![
-        InfoCardRow::card(
-            format!("pengj-env {}", doc.version),
-            format!("Platform: {} · Backend: {}", doc.platform, doc.backend),
-            &doc.backend,
-            FluentIcon::Computer,
-        ),
-        InfoCardRow::card(
-            "Host Capabilities",
+    let desc_h = DESCRIPTION_ROW_HEIGHT * 4.0;
+    let desc_rect = Rect::new(
+        body_rect.origin.x,
+        body_rect.origin.y,
+        body_rect.size.x.max(240.0),
+        desc_h.min(body_rect.size.y),
+    );
+    let summary = DescriptionsDesc::new(desc_rect, format!("System Diagnostics (v{})", doc.version))
+        .columns(2)
+        .item("Platform", format!("{} ({})", doc.platform, doc.backend))
+        .item(
+            "Capabilities",
             format!(
-                "user_agent={} · system_service={} · elevated_broker={}",
+                "agent={} · service={} · broker={}",
                 doc.supports_user_agent, doc.supports_system_service, doc.supports_elevated_broker
             ),
-            "",
-            FluentIcon::Cpu,
-        ),
-        InfoCardRow::card(
-            "Agent IPC Endpoint",
-            &doc.agent_endpoint,
-            format!("{:?}", state.agent_connection),
-            FluentIcon::Link,
-        ),
-        InfoCardRow::card(
-            "Service IPC Endpoint",
-            &doc.service_endpoint,
-            format!("{:?}", state.service_connection),
-            FluentIcon::Shield,
-        ),
-    ];
+        )
+        .item("Agent IPC", &doc.agent_endpoint)
+        .item("Agent Status", format!("{:?}", state.agent_connection))
+        .item("Service IPC", &doc.service_endpoint)
+        .item("Service Status", format!("{:?}", state.service_connection));
+    canvas.emit_widget(
+        NODE_INFO_ROW_BASE,
+        &summary,
+        desc_rect,
+        ControlState::default(),
+        &DescriptionsState::new(),
+    );
 
+    let rest_y = desc_rect.origin.y + desc_rect.size.y + ROW_GAP;
+    let rest_h = (body_rect.origin.y + body_rect.size.y - rest_y).max(0.0);
+    if rest_h <= 0.0 {
+        return;
+    }
+    let rest_rect = Rect::new(body_rect.origin.x, rest_y, body_rect.size.x, rest_h);
+
+    let mut rows: Vec<InfoCardRow> = Vec::new();
     if let Some(update) = &state.update_status {
         if update.update_available {
             rows.push(InfoCardRow::warning(
@@ -1692,7 +1650,7 @@ fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
         ));
     }
 
-    draw_info_cards(&rows, body_rect, canvas);
+    draw_info_cards(&rows, rest_rect, canvas);
 }
 
 fn draw_env_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
@@ -1807,27 +1765,21 @@ fn draw_info_cards(rows: &[InfoCardRow], body_rect: Rect, canvas: &mut UiCanvas<
             if !row.description.is_empty() {
                 alert = alert.with_message(&row.description);
             }
-            emit_widget(
-                node_id,
+            canvas.emit_widget(node_id,
                 &alert,
                 row_rect,
                 ControlState::default(),
-                &(),
-                canvas,
-            );
+                &());
         } else {
             let card = SettingsCardDesc::new(row_rect, &row.title)
                 .with_description(&row.description)
                 .with_icon(row.icon)
                 .with_action_label(&row.action_label);
-            emit_widget(
-                node_id,
+            canvas.emit_widget(node_id,
                 &card,
                 row_rect,
                 ControlState::default(),
-                &SettingsCardState::default(),
-                canvas,
-            );
+                &SettingsCardState::default());
         }
 
         y += row_h + ROW_GAP;
