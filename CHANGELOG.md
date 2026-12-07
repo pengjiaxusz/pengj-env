@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/pengjiaxusz/pengj-env/compare/v0.8.1...v0.9.0) (2026-12-07)
+
+
+### Features
+
+* **bootstrap,service,ui:** 支持双模式开机引导（仅安装不自启）、Windows SCM 服务并更新 unbound-ui ([#67](https://github.com/pengjiaxusz/pengj-env/issues/67)) ([be32aae](https://github.com/pengjiaxusz/pengj-env/commit/be32aae45f17e31a61337e00d2b0d402fc150c47))
+
 ## [0.8.1](https://github.com/pengjiaxusz/pengj-env/compare/v0.8.0...v0.8.1) (2026-12-05)
 
 
