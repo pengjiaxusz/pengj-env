@@ -56,4 +56,10 @@ description: >-
 - **公开仓库**：通过 `gh workflow run adhoc.yml --ref <branch> -f cmd='<命令>'` 触发（可选 `-f runner=ubuntu-24.04`、`-f setup_rust=auto`、`-f extra_apt_packages='...'`、`-f upload_paths='...'`）。它调用上游 `adhoc-run-reusable.yml`，强制 `persist-credentials: false`、只读复用主干 `rust-cache`（`save-if: false`）、独立并发组 `adhoc-${{ github.run_id }}` 不打断常规 PR CI，并支持白名单路径校验后的 1 天产物回传。
 - **私有仓库**：通过同组织代理仓触发 `gh workflow run adhoc-run.yml --repo <org>/<worker> -f sha=<sha> -f ref=<branch> -f cmd='<命令>'`，并可传入 `-f env_preset=<job.id>` 直接复用目标仓库 `.pengj-templates/ci-worker.toml` 中对应 `[[job]]` 的 Runner、apt 依赖、setup 命令、环境变量与只读缓存，无需改动正式 CI 矩阵，也不回写 Commit Status。
 
+
+### D. 云端常驻 Windows 交互桌面调试（Live-Desktop 双屏会话）
+- 仅用于探索性 GUI、窗口协议、焦点、多屏/高分屏布局排障等需要“一步步操作 + 实时看图 + 热工作区增量重编”的场景（常规回归继续走批处理 CI / `qa-accept`，避免重复冷启动编译）。
+- **私有仓库**：通过同组织代理仓按需触发 `live-desktop.yml`（`workflow_dispatch` 或 `repository_dispatch` `run-live-desktop`；支持继承 `env_preset` 缓存、`enable_lavapipe=true`、`enable_vdd=true` 扩展 `1920x1080@60Hz` 副屏 `\\.\DISPLAY2`、`startup_cmd`、`idle_timeout_minutes=10`、`max_duration_minutes=45`，默认零外部依赖的 `transport=github-relay`）。
+- **公开仓库**：通过手动触发的薄调用壳引用 `pengjiaxusz/pengj-templates/.github/workflows/live-desktop-reusable.yml@main`。
+- **Agent 操控客户端**：使用 `live_desktop_client.py --repo <owner/repo> --run-id <id> <wait|status|screenshot|window|input|app|exec|git-sync|shutdown>` 步进操控；所有会话握手与截图仅走目标仓库私有草稿 Release（`ci-live-sessions`），调试完毕务必立即调用 `shutdown` 释放 Runner。
 <!-- PENGJ_TEMPLATE_END -->
