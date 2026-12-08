@@ -5,7 +5,7 @@
 ## 1. 全账号动态仓库发现（零手工清单）
 
 每当上游仓库合入默认分支（包括 `pengj-templates` 模板变更、公共基础库/子仓 API 破坏性变更、或共享 CI/工具链升级）：
-1. 通过 GitHub API 动态列举当前 Token 可访问的个人与全部组织仓库（`GET /user/repos?affiliation=owner,organization_member&per_page=100`，完整分页）。
+1. 以最低 REST 额度消耗获取可访问仓库列表：优先读取已挂载的私有中枢清单（如私有中枢的 `config/repos.yaml`）或使用单次 GraphQL 查询（独立 5,000 点/小时桶），仅在缺失时才完整分页调用 `GET /user/repos?affiliation=owner,organization_member&per_page=100`（单会话复用结果，不重复拉取）。
 2. **自动排除规则**：
    - 排除已归档仓库（`archived == true`）；
    - 排除 Fork 仓库（`fork == true`）及 `ci-worker*` CI 代理仓；
