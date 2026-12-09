@@ -10,6 +10,7 @@
 //! - 全程纯 CPU 可测，不依赖 GPU 或显示服务器。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
@@ -26,7 +27,7 @@ use unbound_ui::widgets::segmented::{SegmentedDesc, SegmentedState};
 use unbound_ui::widgets::settings_card::{
     SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
 };
-use unbound_ui::widgets::terminal_view::{TerminalViewDesc, TerminalViewState};
+use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, TerminalViewDesc};
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 use unbound_ui::{
     ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
@@ -1610,17 +1611,25 @@ fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
         term_h,
     );
 
-    let display_lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    let filter = if state.logs_errors_only {
+        ConsoleFilter {
+            min_level: LogLevel::Warn,
+            ..ConsoleFilter::show_all()
+        }
+    } else {
+        ConsoleFilter::show_all()
+    };
     let terminal = TerminalViewDesc::new(term_rect)
-        .with_lines(display_lines)
+        .with_buffer(Arc::clone(&state.log_buffer))
+        .with_filter(filter)
+        .with_search_query(state.log_query.clone())
         .with_placeholder("(no log lines available for selected task)");
-    let term_state = TerminalViewState::new();
     canvas.emit_widget(
         NODE_LOG_TERMINAL,
         &terminal,
         term_rect,
         ControlState::default(),
-        &term_state,
+        &state.log_terminal_state,
     );
 }
 

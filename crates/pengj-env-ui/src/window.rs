@@ -15,9 +15,10 @@ use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use unbound_ui::{
-    AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind, JsonSettingsStore,
-    NavigationShell, NavigationViewEvent, SettingsCanvasView, SettingsEvent, StartupHandle,
-    ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
+    AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind, DevToolsPolicy,
+    JsonSettingsStore, NavigationShell, NavigationViewEvent, SettingsCanvasView, SettingsEvent,
+    StartupHandle, ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle,
+    WidgetRouter, run_app,
 };
 
 use crate::client::{
@@ -1066,7 +1067,9 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
         backdrop,
         icon: load_app_icon(),
         ..AppConfig::default()
-    };
+    }
+    .with_default_console_capture()
+    .with_devtools_policy(DevToolsPolicy::Enabled);
     let app = PengjEnvDesktopApp::with_settings_store(
         client,
         initial_state,
