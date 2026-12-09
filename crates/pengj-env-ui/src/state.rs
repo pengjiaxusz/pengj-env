@@ -650,7 +650,7 @@ mod tests {
 
         let initial_lines = vec![
             String::from("[100][stdout] \x1b[32mservice started\x1b[0m"),
-            String::from("[101][stdout] loading 10%\rloading 100%"),
+            String::from("loading 10%\rloading 100%"),
             String::from("[102][stderr] \x1b[31mERROR timeout\x1b[0m"),
         ];
         reduce(
