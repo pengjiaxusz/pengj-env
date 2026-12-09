@@ -32,6 +32,13 @@ ERROR_PATTERNS = [
     re.compile(r"\bthread '[^']+' panicked\b"),
     re.compile(r"\bFAIL\s+\[|\bFAILED\b"),
     re.compile(r"^error:\s+"),
+    re.compile(r"^warning(?:\[[^\]]+\])?:\s+"),
+    re.compile(r"^::(?:error|warning)::"),
+]
+NOISE_PATTERNS = [
+    re.compile(r"^\s*(?:Downloading|Downloaded|Compiling|Checking|Locking|Fresh|Updating|Adding|Removing|Packaging|Archiving)\s+"),
+    re.compile(r"^\s*Blocking waiting for file lock\b"),
+    re.compile(r"^\s*(?:Get:\d+|Hit:\d+|Ign:\d+|Fetched\s+\d+|Reading package lists|Building dependency tree|Reading state information|Selecting previously unselected package|Preparing to unpack|Unpacking\s+|Setting up\s+)"),
 ]
 
 
@@ -535,17 +542,22 @@ def strip_ansi_and_ts(line: str) -> str:
     return TS_PREFIX_RE.sub("", cleaned)
 
 
+def is_noise_line(line: str) -> bool:
+    return any(pat.search(line) for pat in NOISE_PATTERNS)
+
+
 def extract_failure_summary(lines: list[str], tail: int = 120) -> list[str]:
+    filtered = [line for line in lines if not is_noise_line(line)]
     hit_indices: set[int] = set()
-    for idx, line in enumerate(lines):
+    for idx, line in enumerate(filtered):
         if any(pat.search(line) for pat in ERROR_PATTERNS):
             start = max(0, idx - 2)
-            end = min(len(lines), idx + 5)
+            end = min(len(filtered), idx + 5)
             for j in range(start, end):
                 hit_indices.add(j)
 
     if not hit_indices:
-        return lines[-tail:] if len(lines) > tail else lines
+        return filtered[-tail:] if len(filtered) > tail else filtered
 
     sorted_idx = sorted(hit_indices)
     out: list[str] = []
@@ -553,7 +565,7 @@ def extract_failure_summary(lines: list[str], tail: int = 120) -> list[str]:
     for idx in sorted_idx:
         if idx > prev + 1 and out:
             out.append("---")
-        out.append(lines[idx])
+        out.append(filtered[idx])
         prev = idx
     return out
 
