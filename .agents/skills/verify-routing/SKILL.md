@@ -69,6 +69,7 @@ description: >-
   2. **增量改错与桌面验收**：用 `sync git_ref` 切分支/SHA 或 `sync apply_patch` 原地打 unified diff（免频繁 push），用 `exec`（支持超时、中断 `exec-kill` 与输出分页 `exec-page`）跑增量编译/定向测试，用 `fs` 读写文件与回传产物，桌面模式下用跨平台一致的 `screenshot` / `burst-shot` / `window` / `input` / `app` 完成真窗口验收。
   3. **原地洁净合并主干终检**：准备合入 `main` 前，在当前活热机上执行 `sync merge_main`（强制校验 `git status --porcelain` 工作区洁净），原地跑通终检后再推送合并。
   4. **归还（`release`）而非销毁**：任务结束后执行 `release --owner <agent-id>`，控制桥自动 `git reset --hard && git clean -fd` 洗净源码与未跟踪文件但**完整保留 `target/`** 并切回 `idle`，供下一个任务首轮即命中增量编译；仅在主动缩容时调用 `shutdown`。
+  5. **薄入口秒启与防退化红线**：`live-desktop.yml` 仅作**极薄快速启动入口**（已彻底移除 `startup_cmd`，严禁将编译、依赖安装或测试放进热机启动流程）；必须先启动热机至 `Session READY`，再由 Agent 在热机内部通过控制桥 `acquire -> git-sync -> exec -> release` 执行一切编译、预热与测试。**严禁**压低 `idle_timeout_minutes`（最低 15 分钟）或在跑完后直接 `gh run cancel` 强杀工作流（`transport=auto` 已支持 `cloudflared` + ETag `github-relay` 双通道无缝回退）。
 - **生命周期与缓存保鲜**：默认 **20 分钟智能空闲自动关机**（命令执行期间暂停计时，任意控制请求重置计时，支持 `set-idle-timeout` 动态调整）；单机运行至 **330 分钟（5.5 小时）软上限**自动切入 `draining` 等当前命令完成后优雅退场（回执含 `max_duration_reached: true` 供接力）；退出阶段（`if: always()`）仅按 `Cargo.lock` 哈希回写第三方依赖缓存，严禁将工作区 `incremental` 目录写入平台缓存。
 
 <!-- PENGJ_TEMPLATE_END -->
