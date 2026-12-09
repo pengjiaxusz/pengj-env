@@ -44,7 +44,7 @@ description: >-
 
 ## 5. L3.5 云端常驻真桌面验收规程（`live-desktop`）
 
-1. **编译一次、热机常驻**：按需触发 `live-desktop.yml`（`runner=windows-2025`、`enable_lavapipe=true`、`enable_vdd=true` 扩展 `1920x1080@60Hz` 副屏 `\\.\DISPLAY2`，默认 `transport=auto`（优先 `cloudflared` 零 GitHub API，失败回退带 ETag 的 `github-relay`），可用 `startup_cmd` 完成首次构建）。
+1. **薄入口秒启、热机常驻**：按需以薄入口触发 `live-desktop.yml`（`runner=windows-2025`、`enable_lavapipe=true`、`enable_vdd=true` 扩展 `1920x1080@60Hz` 副屏 `\\.\DISPLAY2`，默认 `transport=auto`（优先 `cloudflared` 零 GitHub API，失败回退带 ETag 的 `github-relay`））；热机启动期不跑编译，待 `Session READY` 后通过控制桥 `acquire` + `exec` 在热机内部完成首次构建与后续增量重编。
 2. **使用 `live_desktop_client.py --repo <owner/repo> --run-id <RUN_ID>` 步进验收与排障**：
    - `wait` → `status`（确认双屏就绪）→ `app start` 拉起真实 GUI 程序；
    - `window list/focus/maximize/restore/move` 实测真实 Win32 窗口协议与跨屏 1080p 布局；
