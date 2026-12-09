@@ -8,6 +8,7 @@ description: >-
 ---
 
 <!-- PENGJ_TEMPLATE_START -->
+
 # Dagu — 高性能 PC 远程算力节点调度规范
 
 只要当前会话或环境已配置高性能 PC Dagu 节点（例如通过 Tailscale Funnel 暴露的 PC1，凭证位于 `~/.config/dagu_url` 与 `~/.config/dagu_token`），研发验证与最终验收**默认全走 Dagu（Windows + 同机 WSL2 Linux）**，直接替代慢速云端 CI。
@@ -138,4 +139,5 @@ steps:
 
 - **无 `rustfmt` 沙盒的远程格式化闭环**：若 `cargo fmt --all -- --check` 失败且云端沙盒未安装 `rustfmt`，直接在 PC1 Dagu 跑 `cargo fmt --all` 输出 unified patch（`git diff`）回合（或同步分支），**严禁人工对照 diff 逐行手改格式**。
 - **非交互 Windows 服务会话跑 GPU / 无头 L3 测试**：Dagu 运行在无交互桌面的 Windows 服务会话中，执行 GPU 或无头 L3 测试时必须显式设置 `$env:UNBOUND_TEST_GPU = "cpu"`（`UNBOUND_TEST_GPU=cpu`），避免 Vulkan 初始化因缺少交互桌面以 `0xffffffff` 静默中止。
+
 <!-- PENGJ_TEMPLATE_END -->

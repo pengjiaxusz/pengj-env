@@ -127,3 +127,17 @@ Wayfinder 默认是**规划**：每张工单解决一个决策；当道路彻底
 5. 补建新浮现的工单（先建工单再连阻塞边）；把因为这次答案而变得清晰可拆的迷雾毕业成工单，并从 **Not yet specified** 中清掉已毕业的区块，使其只作为新工单存在。如果答案揭示某张工单（本张或另一张）已经超出终点，**将它划出范围**，不要在路线上硬解。如果该决策使地图的其他部分失效，同步更新或删除对应工单。
 
 用户可能会并行推进互不阻塞的工单，因此要预料到同一时间可能有其他会话也在并发修改 tracker。
+
+## Autopilot 全自动接力覆写契约
+
+手动调用 `/wayfinder` 时，上文全部 HITL、制图后停下与单会话限解一单规则保持原样生效。当由 **`autopilot`（C 档）**调用时，以下 **4 处停步点自动解除**：
+1. **“只做规划，不直接施工”**——迷雾清零后立即转入实现，不停在地图边缘；
+2. **“制图后停下”**——创建 `wayfinder:map` 与首批子工单后不停步，立即进入前沿循环；
+3. **“每次会话绝不解决超过一张工单”**——由主代理（Commander）通过有界子代理接力持续推进每一波前沿并毕业迷雾，直至 `Not yet specified` 清空且所有子工单关闭；
+4. **`grilling` / `prototype` HITL 停步**——全部映射为对应子代理接力自主收敛（仅命中 `autopilot` 硬熔断红线时暂停问人）：
+   - `wayfinder:research` → 并发 **Researcher 子代理**（按模块打包为 2–3 个研究包）；
+   - `wayfinder:prototype` → **Prototyper 子代理**（按 `verify-routing` 路由执行一次性 Spike/Benchmark 并沉淀量化数据）；
+   - `wayfinder:grilling` → **对抗式双代理 Grill（`Griller Subagent ↔ Commander`）**（严禁在单上下文内自问自答）；
+   - `wayfinder:task` → **AFK Task 子代理**独立完成前置解锁工作。
+
+迷雾清零且全部决策工单关闭后，立即携带 `Decisions so far` 无缝交接至 `to-spec` → `to-tickets` → `implement-spec`。
