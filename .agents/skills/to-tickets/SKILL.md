@@ -36,6 +36,8 @@ issue tracker 与标签词汇表应当已经提供给你；如果没有，请提
 
 </vertical-slice-rules>
 
+**`autopilot` 模式下的同边界合包规则**：在 `/autopilot`（或多子代理并发编排）模式下，当**同一个 crate**、**同一把巨型文件写锁（`giant_file_locks`）**或**同一类配置文件**中存在多个小缺陷/小改动，且合计体量可轻松装入单个子代理上下文窗口时，**必须合包为 1 张工单**。严禁拆成零碎微工单，避免放大主代理唤醒、冲突变基与合 PR 的步数开销。
+
 为每张工单标出其**阻塞边（blocking edges）**：在它开工前必须先完成的其他工单。没有阻塞项的工单可以立即开工。
 
 **标题规范**：每张工单必须采用 `<type>(<scope>): [i/N] <端到端行为标题>`，其中 `<type>` 取 `feat|fix|refactor|perf|test|docs|chore` 之一，`<scope>` 以 `.pengj-templates/gate.toml`（`[commit].scopes`）白名单为准。**严禁**把 `Q1, Q2` 等内部追问编号写进标题。
