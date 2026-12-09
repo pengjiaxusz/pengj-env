@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // Deterministic GitHub Issue tracker helper for agent skills.
-// Requires Node.js 18+ and authenticated `gh` CLI (or GH_TOKEN / GITHUB_TOKEN).
+// Requires Node.js 18+ and either authenticated `gh` CLI or GH_TOKEN / GITHUB_TOKEN / ~/.config/gh_token.
+// Automatically falls back to native Node fetch (REST + GraphQL) when `gh` is unavailable.
 // Pure English output to satisfy pengj-templates bidirectional i18n audit.
 
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const MANAGED_LABELS = [
@@ -11,6 +15,7 @@ export const MANAGED_LABELS = [
   { name: "ticket:feat", color: "0e8a16", description: "Implementation ticket: new feature" },
   { name: "ticket:fix", color: "d93f0b", description: "Implementation ticket: bug fix" },
   { name: "ticket:refactor", color: "1d76db", description: "Implementation ticket: refactoring" },
+  { name: "ticket:perf", color: "0052cc", description: "Implementation ticket: performance optimization" },
   { name: "ticket:test", color: "006b75", description: "Implementation ticket: testing and verification" },
   { name: "ticket:docs", color: "0075ca", description: "Implementation ticket: documentation and ADR" },
   { name: "ticket:chore", color: "cfd3d7", description: "Implementation ticket: build, CI, or maintenance" },
@@ -30,6 +35,7 @@ export const PRIMARY_MANAGED_LABELS = new Set([
   "ticket:feat",
   "ticket:fix",
   "ticket:refactor",
+  "ticket:perf",
   "ticket:test",
   "ticket:docs",
   "ticket:chore",
@@ -57,6 +63,12 @@ export const DEPRECATED_LABELS = new Set([
 const SCOPE_PATTERN = "[a-z0-9][a-z0-9,._/-]*";
 const INTERNAL_QUESTION_RE = /\bQ\d+\b/i;
 export const ASSIGNEE_REQUIRED_STATUSES = new Set(["in progress", "in review", "done"]);
+
+const GITHUB_API_BASE = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
+
+let cachedGhAvailable = null;
+let cachedToken = null;
+let cachedViewerLogin = null;
 
 export function validateIssueRecord(issue, options = {}) {
   const violations = [];
@@ -153,6 +165,47 @@ export function validateIssueRecord(issue, options = {}) {
   };
 }
 
+function isGhAvailable() {
+  if (process.env.GH_ISSUE_OPS_TRANSPORT === "fetch") {
+    return false;
+  }
+  if (cachedGhAvailable !== null) {
+    return cachedGhAvailable;
+  }
+  try {
+    execFileSync("gh", ["--version"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    cachedGhAvailable = true;
+  } catch {
+    cachedGhAvailable = false;
+  }
+  return cachedGhAvailable;
+}
+
+export function resolveGitHubToken() {
+  if (cachedToken) {
+    return cachedToken;
+  }
+  const envToken = (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || "").trim();
+  if (envToken) {
+    cachedToken = envToken;
+    return cachedToken;
+  }
+  const tokenPath = join(homedir(), ".config", "gh_token");
+  if (existsSync(tokenPath)) {
+    const fileToken = readFileSync(tokenPath, "utf8").trim();
+    if (fileToken) {
+      cachedToken = fileToken;
+      return cachedToken;
+    }
+  }
+  throw new Error(
+    "GitHub authentication unavailable: `gh` CLI is not installed and no token was found in GH_TOKEN, GITHUB_TOKEN, or ~/.config/gh_token."
+  );
+}
+
 function runGh(args, allowFailure = false) {
   try {
     return execFileSync("gh", args, {
@@ -169,20 +222,171 @@ function runGh(args, allowFailure = false) {
   }
 }
 
-function ghJson(args) {
-  const out = runGh(args);
-  return out ? JSON.parse(out) : null;
+function parseNextLink(linkHeader) {
+  if (!linkHeader) {
+    return null;
+  }
+  for (const part of linkHeader.split(",")) {
+    const match = part.match(/<([^>]+)>;\s*rel="next"/);
+    if (match) {
+      return match[1];
+    }
+  }
+  return null;
+}
+
+async function fetchJson(url, { method = "GET", body = null } = {}) {
+  const token = resolveGitHubToken();
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "pengj-templates-gh-issue-ops",
+  };
+  const init = { method, headers };
+  if (body !== null) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const resp = await fetch(url, init);
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`GitHub API ${method} ${url} failed (HTTP ${resp.status}): ${text || resp.statusText}`);
+  }
+  if (resp.status === 204 || !text.trim()) {
+    return { data: null, nextUrl: null };
+  }
+  return {
+    data: JSON.parse(text),
+    nextUrl: parseNextLink(resp.headers.get("link")),
+  };
+}
+
+async function apiRest(method, path, body = null, { paginate = false } = {}) {
+  const normalizedPath = path.replace(/^\/+/, "");
+  if (isGhAvailable()) {
+    const args = ["api"];
+    if (paginate) {
+      args.push("--paginate");
+    }
+    if (method !== "GET") {
+      args.push("--method", method);
+    }
+    args.push(normalizedPath);
+    if (body !== null) {
+      // Pass JSON body via stdin when using gh api so nested arrays/numbers preserve types.
+      const out = execFileSync("gh", [...args, "--input", "-"], {
+        input: JSON.stringify(body),
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+      }).trim();
+      return out ? JSON.parse(out) : null;
+    }
+    const out = runGh(args);
+    return out ? JSON.parse(out) : null;
+  }
+
+  let url = `${GITHUB_API_BASE}/${normalizedPath}`;
+  if (!paginate) {
+    const { data } = await fetchJson(url, { method, body });
+    return data;
+  }
+
+  const allItems = [];
+  while (url) {
+    const { data, nextUrl } = await fetchJson(url, { method, body });
+    if (Array.isArray(data)) {
+      allItems.push(...data);
+    } else if (data !== null) {
+      allItems.push(data);
+    }
+    url = nextUrl;
+  }
+  return allItems;
+}
+
+async function apiGraphql(query, variables = {}) {
+  if (isGhAvailable()) {
+    const args = ["api", "graphql", "-f", `query=${query}`];
+    for (const [key, val] of Object.entries(variables)) {
+      if (typeof val === "number" || typeof val === "boolean") {
+        args.push("-F", `${key}=${val}`);
+      } else {
+        args.push("-f", `${key}=${val}`);
+      }
+    }
+    const out = runGh(args);
+    const parsed = out ? JSON.parse(out) : null;
+    if (parsed?.errors?.length) {
+      throw new Error(`GraphQL error: ${parsed.errors.map((e) => e.message).join("; ")}`);
+    }
+    return parsed;
+  }
+
+  const { data } = await fetchJson(`${GITHUB_API_BASE}/graphql`, {
+    method: "POST",
+    body: { query, variables },
+  });
+  if (data?.errors?.length) {
+    throw new Error(`GraphQL error: ${data.errors.map((e) => e.message).join("; ")}`);
+  }
+  return data;
+}
+
+async function resolveAssigneeLogin(assignee) {
+  if (assignee !== "@me") {
+    return assignee;
+  }
+  if (cachedViewerLogin) {
+    return cachedViewerLogin;
+  }
+  const user = await apiRest("GET", "user");
+  if (!user?.login) {
+    throw new Error("Unable to resolve authenticated GitHub user login for @me");
+  }
+  cachedViewerLogin = user.login;
+  return cachedViewerLogin;
+}
+
+async function addAssigneeToIssue(repo, issueNum, assignee) {
+  if (isGhAvailable()) {
+    runGh(["issue", "edit", String(issueNum), "--repo", repo, "--add-assignee", assignee]);
+    return;
+  }
+  const login = await resolveAssigneeLogin(assignee);
+  await apiRest("POST", `repos/${repo}/issues/${issueNum}/assignees`, {
+    assignees: [login],
+  });
+}
+
+function parseRepoFromGitRemote() {
+  try {
+    const remote = execFileSync("git", ["remote", "get-url", "origin"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const match = remote.match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/i);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
 }
 
 function resolveRepo(repoArg) {
   if (repoArg) {
     return repoArg;
   }
-  const out = runGh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]);
-  if (!out || !out.includes("/")) {
-    throw new Error("Unable to resolve owner/repo; pass --repo owner/repo explicitly.");
+  if (isGhAvailable()) {
+    const out = runGh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], true);
+    if (out && out.includes("/")) {
+      return out;
+    }
   }
-  return out;
+  const fromGit = parseRepoFromGitRemote();
+  if (fromGit) {
+    return fromGit;
+  }
+  throw new Error("Unable to resolve owner/repo; pass --repo owner/repo explicitly.");
 }
 
 function parseArgs(argv) {
@@ -214,26 +418,15 @@ function parseNumberList(raw, flagName) {
     .filter((n) => Number.isInteger(n) && n > 0);
 }
 
-function fetchNativeStatus(repo, issueNum) {
+async function fetchNativeStatus(repo, issueNum) {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){status{name}}}}`;
-  const resp = ghJson([
-    "api",
-    "graphql",
-    "-f",
-    `query=${query}`,
-    "-f",
-    `owner=${owner}`,
-    "-f",
-    `name=${name}`,
-    "-F",
-    `num=${issueNum}`,
-  ]);
+  const resp = await apiGraphql(query, { owner, name, num: issueNum });
   return resp?.data?.repository?.issue?.status?.name || null;
 }
 
-function syncLabels(repo, pruneDefaults) {
-  const existing = ghJson(["api", "--paginate", `repos/${repo}/labels?per_page=100`]) || [];
+async function syncLabels(repo, pruneDefaults) {
+  const existing = (await apiRest("GET", `repos/${repo}/labels?per_page=100`, null, { paginate: true })) || [];
   const existingMap = new Map(existing.map((l) => [l.name.toLowerCase(), l]));
   const created = [];
   const updated = [];
@@ -242,35 +435,21 @@ function syncLabels(repo, pruneDefaults) {
   for (const spec of MANAGED_LABELS) {
     const cur = existingMap.get(spec.name.toLowerCase());
     if (!cur) {
-      runGh([
-        "api",
-        "--method",
-        "POST",
-        `repos/${repo}/labels`,
-        "-f",
-        `name=${spec.name}`,
-        "-f",
-        `color=${spec.color}`,
-        "-f",
-        `description=${spec.description}`,
-      ]);
+      await apiRest("POST", `repos/${repo}/labels`, {
+        name: spec.name,
+        color: spec.color,
+        description: spec.description,
+      });
       created.push(spec.name);
     } else if (
       cur.color.toLowerCase() !== spec.color.toLowerCase() ||
       (cur.description || "") !== spec.description
     ) {
-      runGh([
-        "api",
-        "--method",
-        "PATCH",
-        `repos/${repo}/labels/${encodeURIComponent(cur.name)}`,
-        "-f",
-        `new_name=${spec.name}`,
-        "-f",
-        `color=${spec.color}`,
-        "-f",
-        `description=${spec.description}`,
-      ]);
+      await apiRest("PATCH", `repos/${repo}/labels/${encodeURIComponent(cur.name)}`, {
+        new_name: spec.name,
+        color: spec.color,
+        description: spec.description,
+      });
       updated.push(spec.name);
     }
   }
@@ -282,7 +461,7 @@ function syncLabels(repo, pruneDefaults) {
         continue;
       }
       if (DEPRECATED_LABELS.has(lower)) {
-        runGh(["api", "--method", "DELETE", `repos/${repo}/labels/${encodeURIComponent(cur.name)}`]);
+        await apiRest("DELETE", `repos/${repo}/labels/${encodeURIComponent(cur.name)}`);
         deleted.push(cur.name);
       }
     }
@@ -291,8 +470,8 @@ function syncLabels(repo, pruneDefaults) {
   console.log(JSON.stringify({ repo, created, updated, deleted }, null, 2));
 }
 
-function ensureLabelsOnIssue(repo, issueNum, labelList) {
-  const existing = ghJson(["api", "--paginate", `repos/${repo}/labels?per_page=100`]) || [];
+async function ensureLabelsExist(repo, labelList) {
+  const existing = (await apiRest("GET", `repos/${repo}/labels?per_page=100`, null, { paginate: true })) || [];
   const existingNames = new Set(existing.map((l) => l.name.toLowerCase()));
   const managedMap = new Map(MANAGED_LABELS.map((l) => [l.name.toLowerCase(), l]));
 
@@ -303,32 +482,80 @@ function ensureLabelsOnIssue(repo, issueNum, labelList) {
         color: "ededed",
         description: "",
       };
-      runGh([
-        "api",
-        "--method",
-        "POST",
-        `repos/${repo}/labels`,
-        "-f",
-        `name=${def.name}`,
-        "-f",
-        `color=${def.color}`,
-        "-f",
-        `description=${def.description}`,
-      ]);
+      await apiRest("POST", `repos/${repo}/labels`, {
+        name: def.name,
+        color: def.color,
+        description: def.description,
+      });
       existingNames.add(name.toLowerCase());
     }
   }
+}
 
-  const args = ["api", "--method", "POST", `repos/${repo}/issues/${issueNum}/labels`];
-  for (const name of labelList) {
-    args.push("-f", `labels[]=${name}`);
-  }
-  runGh(args);
+async function ensureLabelsOnIssue(repo, issueNum, labelList) {
+  await ensureLabelsExist(repo, labelList);
+  await apiRest("POST", `repos/${repo}/issues/${issueNum}/labels`, { labels: labelList });
   console.log(JSON.stringify({ repo, issue: issueNum, labels_added: labelList }, null, 2));
 }
 
-function linkSubIssue(repo, parentNum, childNum) {
-  const child = ghJson(["api", `repos/${repo}/issues/${childNum}`]);
+async function createIssue(repo, { title, body, labels = [], assignee = null, status = null }) {
+  if (!title || !title.trim()) {
+    throw new Error("Missing required flag --title");
+  }
+  if (!body || !body.trim()) {
+    throw new Error("Missing required flag --body or --body-file");
+  }
+  if (labels.length > 0) {
+    await ensureLabelsExist(repo, labels);
+  }
+  const payload = {
+    title: title.trim(),
+    body: body.trim(),
+  };
+  if (labels.length > 0) {
+    payload.labels = labels;
+  }
+  if (assignee) {
+    payload.assignees = [await resolveAssigneeLogin(assignee)];
+  }
+  const created = await apiRest("POST", `repos/${repo}/issues`, payload);
+  let finalStatus = null;
+  if (status) {
+    const updated = await setStatusInternal(repo, [created.number], status);
+    finalStatus = updated[0]?.status || null;
+  }
+  console.log(
+    JSON.stringify(
+      {
+        repo,
+        number: created.number,
+        url: created.html_url,
+        title: created.title,
+        labels: (created.labels || []).map((l) => l.name),
+        assignees: (created.assignees || []).map((a) => a.login),
+        status: finalStatus,
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function closeIssue(repo, issueNums, targetStatus = null) {
+  const closed = [];
+  for (const num of issueNums) {
+    await apiRest("PATCH", `repos/${repo}/issues/${num}`, { state: "closed" });
+    closed.push(num);
+  }
+  let statusUpdates = null;
+  if (targetStatus) {
+    statusUpdates = await setStatusInternal(repo, issueNums, targetStatus);
+  }
+  console.log(JSON.stringify({ repo, closed, status_updates: statusUpdates }, null, 2));
+}
+
+async function linkSubIssue(repo, parentNum, childNum) {
+  const child = await apiRest("GET", `repos/${repo}/issues/${childNum}`);
   if (!child || !child.id) {
     throw new Error(`Could not resolve numeric database id for issue #${childNum}`);
   }
@@ -338,17 +565,12 @@ function linkSubIssue(repo, parentNum, childNum) {
     return;
   }
 
-  runGh([
-    "api",
-    "--method",
-    "POST",
-    `repos/${repo}/issues/${parentNum}/sub_issues`,
-    "-F",
-    `sub_issue_id=${child.id}`,
-  ]);
+  await apiRest("POST", `repos/${repo}/issues/${parentNum}/sub_issues`, {
+    sub_issue_id: child.id,
+  });
 
   // Read-back verification (never silently degrade).
-  const verified = ghJson(["api", `repos/${repo}/issues/${childNum}`]);
+  const verified = await apiRest("GET", `repos/${repo}/issues/${childNum}`);
   if (!verified.parent_issue_url || !verified.parent_issue_url.endsWith(expectedParentSuffix)) {
     throw new Error(
       `Verification failed: issue #${childNum} parent_issue_url is ${verified.parent_issue_url || "null"}, expected #${parentNum}`
@@ -357,22 +579,17 @@ function linkSubIssue(repo, parentNum, childNum) {
   console.log(JSON.stringify({ repo, parent: parentNum, child: childNum, status: "linked_and_verified" }));
 }
 
-function linkBlockedBy(repo, childNum, blockerNums) {
+async function linkBlockedBy(repo, childNum, blockerNums) {
   const linked = [];
   for (const blockerNum of blockerNums) {
-    const blocker = ghJson(["api", `repos/${repo}/issues/${blockerNum}`]);
+    const blocker = await apiRest("GET", `repos/${repo}/issues/${blockerNum}`);
     if (!blocker || !blocker.id) {
       throw new Error(`Could not resolve numeric database id for blocker #${blockerNum}`);
     }
     try {
-      runGh([
-        "api",
-        "--method",
-        "POST",
-        `repos/${repo}/issues/${childNum}/dependencies/blocked_by`,
-        "-F",
-        `issue_id=${blocker.id}`,
-      ]);
+      await apiRest("POST", `repos/${repo}/issues/${childNum}/dependencies/blocked_by`, {
+        issue_id: blocker.id,
+      });
     } catch (err) {
       // Idempotent if already linked (HTTP 422 duplicate).
       if (!String(err.message).includes("already") && !String(err.message).includes("422")) {
@@ -385,18 +602,7 @@ function linkBlockedBy(repo, childNum, blockerNums) {
   // Read-back verification via GraphQL blockedBy list.
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){blockedBy(first:50){nodes{number}}}}}`;
-  const resp = ghJson([
-    "api",
-    "graphql",
-    "-f",
-    `query=${query}`,
-    "-f",
-    `owner=${owner}`,
-    "-f",
-    `name=${name}`,
-    "-F",
-    `num=${childNum}`,
-  ]);
+  const resp = await apiGraphql(query, { owner, name, num: childNum });
   const actual = new Set((resp?.data?.repository?.issue?.blockedBy?.nodes || []).map((n) => n.number));
   const missing = blockerNums.filter((b) => !actual.has(b));
   if (missing.length > 0) {
@@ -405,11 +611,11 @@ function linkBlockedBy(repo, childNum, blockerNums) {
   console.log(JSON.stringify({ repo, child: childNum, blocked_by: linked, status: "linked_and_verified" }));
 }
 
-function assignIssue(repo, issueNums, assignee = "@me") {
+async function assignIssue(repo, issueNums, assignee = "@me") {
   const results = [];
   for (const num of issueNums) {
-    runGh(["issue", "edit", String(num), "--repo", repo, "--add-assignee", assignee]);
-    const verified = ghJson(["api", `repos/${repo}/issues/${num}`]);
+    await addAssigneeToIssue(repo, num, assignee);
+    const verified = await apiRest("GET", `repos/${repo}/issues/${num}`);
     const assignees = (verified?.assignees || []).map((a) => a.login).filter(Boolean);
     if (assignees.length === 0) {
       throw new Error(`Verification failed: issue #${num} still has no assignees after adding "${assignee}"`);
@@ -419,19 +625,10 @@ function assignIssue(repo, issueNums, assignee = "@me") {
   console.log(JSON.stringify({ repo, assigned: results }, null, 2));
 }
 
-function setStatus(repo, issueNums, targetStatus) {
+async function setStatusInternal(repo, issueNums, targetStatus) {
   const [owner, name] = repo.split("/");
   const statusQuery = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){planningStatuses(first:20){nodes{id name}}}}`;
-  const statusResp = ghJson([
-    "api",
-    "graphql",
-    "-f",
-    `query=${statusQuery}`,
-    "-f",
-    `owner=${owner}`,
-    "-f",
-    `name=${name}`,
-  ]);
+  const statusResp = await apiGraphql(statusQuery, { owner, name });
   const statuses = statusResp?.data?.repository?.planningStatuses?.nodes || [];
   const matched = statuses.find((s) => s.name.toLowerCase() === targetStatus.toLowerCase());
   if (!matched) {
@@ -443,18 +640,7 @@ function setStatus(repo, issueNums, targetStatus) {
   const results = [];
   for (const num of issueNums) {
     const issueQuery = `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){id assignees(first:5){nodes{login}}}}}`;
-    const issueResp = ghJson([
-      "api",
-      "graphql",
-      "-f",
-      `query=${issueQuery}`,
-      "-f",
-      `owner=${owner}`,
-      "-f",
-      `name=${name}`,
-      "-F",
-      `num=${num}`,
-    ]);
+    const issueResp = await apiGraphql(issueQuery, { owner, name, num });
     const issueNode = issueResp?.data?.repository?.issue;
     const issueId = issueNode?.id;
     if (!issueId) {
@@ -462,33 +648,29 @@ function setStatus(repo, issueNums, targetStatus) {
     }
     const existingAssignees = (issueNode?.assignees?.nodes || []).map((a) => a.login).filter(Boolean);
     const mut = `mutation($id:ID!,$statusId:ID!){updateIssue(input:{id:$id,statusId:$statusId}){issue{number status{name}}}}`;
-    const mutResp = ghJson([
-      "api",
-      "graphql",
-      "-f",
-      `query=${mut}`,
-      "-f",
-      `id=${issueId}`,
-      "-f",
-      `statusId=${matched.id}`,
-    ]);
+    const mutResp = await apiGraphql(mut, { id: issueId, statusId: matched.id });
     const finalName = mutResp?.data?.updateIssue?.issue?.status?.name;
     if (!finalName || finalName.toLowerCase() !== matched.name.toLowerCase()) {
       throw new Error(`Verification failed: issue #${num} status is "${finalName}", expected "${matched.name}"`);
     }
     let autoAssigned = false;
     if (ASSIGNEE_REQUIRED_STATUSES.has(finalName.toLowerCase()) && existingAssignees.length === 0) {
-      runGh(["issue", "edit", String(num), "--repo", repo, "--add-assignee", "@me"]);
+      await addAssigneeToIssue(repo, num, "@me");
       autoAssigned = true;
     }
     results.push({ issue: num, status: finalName, auto_assigned: autoAssigned });
   }
+  return results;
+}
+
+async function setStatus(repo, issueNums, targetStatus) {
+  const results = await setStatusInternal(repo, issueNums, targetStatus);
   console.log(JSON.stringify({ repo, updated: results }, null, 2));
 }
 
-function verifyIssue(repo, issueNum, expectStatus) {
-  const issue = ghJson(["api", `repos/${repo}/issues/${issueNum}`]);
-  const status = issue.status?.name || fetchNativeStatus(repo, issueNum);
+async function verifyIssue(repo, issueNum, expectStatus) {
+  const issue = await apiRest("GET", `repos/${repo}/issues/${issueNum}`);
+  const status = issue.status?.name || (await fetchNativeStatus(repo, issueNum));
   const assignees = (issue.assignees || []).map((a) => a.login).filter(Boolean);
   const check = validateIssueRecord(
     {
@@ -520,9 +702,9 @@ function verifyIssue(repo, issueNum, expectStatus) {
   }
 }
 
-function verifySpec(repo, specNum) {
-  const spec = ghJson(["api", `repos/${repo}/issues/${specNum}`]);
-  const specStatus = spec.status?.name || fetchNativeStatus(repo, specNum);
+async function verifySpec(repo, specNum) {
+  const spec = await apiRest("GET", `repos/${repo}/issues/${specNum}`);
+  const specStatus = spec.status?.name || (await fetchNativeStatus(repo, specNum));
   const specAssignees = (spec.assignees || []).map((a) => a.login).filter(Boolean);
   const specCheck = validateIssueRecord({
     number: spec.number,
@@ -533,10 +715,12 @@ function verifySpec(repo, specNum) {
     status: specStatus,
   });
 
-  const subs = ghJson(["api", "--paginate", `repos/${repo}/issues/${specNum}/sub_issues?per_page=100`]) || [];
+  const subs =
+    (await apiRest("GET", `repos/${repo}/issues/${specNum}/sub_issues?per_page=100`, null, { paginate: true })) || [];
   let allOk = specCheck.ok;
-  const tickets = subs.map((t) => {
-    const tStatus = t.status?.name || fetchNativeStatus(repo, t.number);
+  const tickets = [];
+  for (const t of subs) {
+    const tStatus = t.status?.name || (await fetchNativeStatus(repo, t.number));
     const tAssignees = (t.assignees || []).map((a) => a.login).filter(Boolean);
     const tCheck = validateIssueRecord({
       number: t.number,
@@ -549,7 +733,7 @@ function verifySpec(repo, specNum) {
     if (!tCheck.ok) {
       allOk = false;
     }
-    return {
+    tickets.push({
       number: t.number,
       title: t.title,
       state: t.state,
@@ -560,8 +744,8 @@ function verifySpec(repo, specNum) {
       blocked_by_total: t.issue_dependencies_summary?.total_blocked_by || 0,
       ok: tCheck.ok,
       violations: tCheck.violations,
-    };
-  });
+    });
+  }
 
   const report = {
     repo,
@@ -585,7 +769,7 @@ function verifySpec(repo, specNum) {
   }
 }
 
-function main() {
+async function main() {
   const { cmd, flags } = parseArgs(process.argv);
   if (!cmd || cmd === "--help" || cmd === "-h" || flags.help) {
     console.log(
@@ -594,6 +778,8 @@ function main() {
         "Commands:",
         "  sync-labels      [--repo owner/repo] [--prune-defaults]",
         "  ensure-labels    --issue <N> --labels <a,b> [--repo owner/repo]",
+        "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--repo owner/repo]",
+        "  close-issue      --issue <N1,N2> [--status Done] [--repo owner/repo]",
         "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
         "  assign-issue     --issue <N1,N2> [--assignee @me] [--repo owner/repo]",
@@ -608,7 +794,7 @@ function main() {
   const repo = resolveRepo(flags.repo);
   switch (cmd) {
     case "sync-labels":
-      syncLabels(repo, Boolean(flags["prune-defaults"]));
+      await syncLabels(repo, Boolean(flags["prune-defaults"]));
       break;
     case "ensure-labels": {
       const [issueNum] = parseNumberList(flags.issue, "issue");
@@ -617,43 +803,75 @@ function main() {
         .map((s) => s.trim())
         .filter(Boolean);
       if (labels.length === 0) throw new Error("Missing required flag --labels");
-      ensureLabelsOnIssue(repo, issueNum, labels);
+      await ensureLabelsOnIssue(repo, issueNum, labels);
+      break;
+    }
+    case "create-issue": {
+      const body =
+        typeof flags["body-file"] === "string"
+          ? readFileSync(flags["body-file"], "utf8")
+          : typeof flags.body === "string"
+            ? flags.body
+            : "";
+      const labels =
+        typeof flags.labels === "string"
+          ? flags.labels
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const assignee =
+        typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : null;
+      const status = typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : null;
+      await createIssue(repo, {
+        title: typeof flags.title === "string" ? flags.title : "",
+        body,
+        labels,
+        assignee,
+        status,
+      });
+      break;
+    }
+    case "close-issue": {
+      const issues = parseNumberList(flags.issue, "issue");
+      const status = typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : null;
+      await closeIssue(repo, issues, status);
       break;
     }
     case "link-sub-issue": {
       const [parentNum] = parseNumberList(flags.parent, "parent");
       const [childNum] = parseNumberList(flags.child, "child");
-      linkSubIssue(repo, parentNum, childNum);
+      await linkSubIssue(repo, parentNum, childNum);
       break;
     }
     case "link-blocked-by": {
       const [childNum] = parseNumberList(flags.child, "child");
       const blockers = parseNumberList(flags.blocker, "blocker");
-      linkBlockedBy(repo, childNum, blockers);
+      await linkBlockedBy(repo, childNum, blockers);
       break;
     }
     case "assign-issue": {
       const issues = parseNumberList(flags.issue, "issue");
       const assignee =
         typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : "@me";
-      assignIssue(repo, issues, assignee);
+      await assignIssue(repo, issues, assignee);
       break;
     }
     case "set-status": {
       const issues = parseNumberList(flags.issue, "issue");
       if (!flags.status) throw new Error("Missing required flag --status");
-      setStatus(repo, issues, String(flags.status));
+      await setStatus(repo, issues, String(flags.status));
       break;
     }
     case "verify-issue": {
       const [issueNum] = parseNumberList(flags.issue, "issue");
       const expectStatus = typeof flags["expect-status"] === "string" ? flags["expect-status"] : undefined;
-      verifyIssue(repo, issueNum, expectStatus);
+      await verifyIssue(repo, issueNum, expectStatus);
       break;
     }
     case "verify-spec": {
       const [specNum] = parseNumberList(flags.spec, "spec");
-      verifySpec(repo, specNum);
+      await verifySpec(repo, specNum);
       break;
     }
     default:
@@ -665,10 +883,8 @@ const isDirectEntry =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isDirectEntry) {
-  try {
-    main();
-  } catch (err) {
-    console.error(err.message || err);
+  main().catch((err) => {
+    console.error(err?.message || err);
     process.exit(1);
-  }
+  });
 }
