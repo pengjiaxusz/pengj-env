@@ -1,6 +1,9 @@
 //! 桌面客户端纯函数状态机与筛选归约逻辑。
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+use unbound_ui::widgets::terminal_view::{ConsoleBuffer, LogLevel, LogStream, TerminalViewState};
 use unbound_ui::{SettingsState, ThemePreference};
 
 use pengj_env_core::RuntimeScope;
@@ -134,6 +137,8 @@ pub struct UiState {
     pub logs_errors_only: bool,
     pub log_limit: usize,
     pub logs: Vec<String>,
+    pub log_buffer: Arc<ConsoleBuffer>,
+    pub log_terminal_state: TerminalViewState,
     pub agent_connection: ScopeConnectionState,
     pub service_connection: ScopeConnectionState,
     pub offline_fallback: bool,
@@ -170,6 +175,8 @@ impl Default for UiState {
             logs_errors_only: false,
             log_limit: 100,
             logs: Vec::new(),
+            log_buffer: Arc::new(ConsoleBuffer::new()),
+            log_terminal_state: TerminalViewState::new(),
             agent_connection: ScopeConnectionState::Offline,
             service_connection: ScopeConnectionState::Offline,
             offline_fallback: true,
@@ -263,7 +270,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         }
         UiAction::SelectTask(name) => {
             if state.selected_task != name {
-                state.logs.clear();
+                state.clear_log_buffer();
             }
             state.selected_task = name;
             state.pending_confirm = None;
@@ -282,7 +289,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             let next = ((current as isize + delta).rem_euclid(len)) as usize;
             let next_name = Some(state.tasks[next].name.clone());
             if state.selected_task != next_name {
-                state.logs.clear();
+                state.clear_log_buffer();
             }
             state.selected_task = next_name;
             state.pending_confirm = None;
@@ -319,8 +326,9 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             }
         }
         UiAction::ApplyLogs { task, lines } => {
-            if state.selected_task.as_deref() == Some(task.as_str()) {
+            if state.selected_task.as_deref() == Some(task.as_str()) && state.logs != lines {
                 state.logs = lines;
+                state.rebuild_log_buffer();
             }
         }
         UiAction::SetValidationSummary(summary) => state.validation_summary = Some(summary),
@@ -339,7 +347,62 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
     }
 }
 
+/// 按日志行前缀与关键字推断控制台流向与级别，用于 `ConsoleBuffer` 着色与筛选。
+#[must_use]
+pub fn classify_log_line(raw: &str) -> (LogStream, LogLevel) {
+    let lower = raw.to_ascii_lowercase();
+    let stream = if lower.contains("[stderr]") {
+        LogStream::Stderr
+    } else if lower.contains("[system]") {
+        LogStream::System
+    } else {
+        LogStream::Stdout
+    };
+    let level = if lower.contains("err")
+        || lower.contains("fail")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+    {
+        LogLevel::Error
+    } else if lower.contains("warn") {
+        LogLevel::Warn
+    } else if lower.contains("debug") {
+        LogLevel::Debug
+    } else if lower.contains("trace") {
+        LogLevel::Trace
+    } else if stream == LogStream::Stderr {
+        LogLevel::Error
+    } else {
+        LogLevel::Info
+    };
+    (stream, level)
+}
+
 impl UiState {
+    /// 清空任务日志列表与持久化控制台缓冲区，并重置终端视图滚动状态。
+    pub fn clear_log_buffer(&mut self) {
+        self.logs.clear();
+        if !self.log_buffer.is_empty() {
+            self.log_buffer = Arc::new(ConsoleBuffer::new());
+        }
+        self.log_terminal_state = TerminalViewState::new();
+    }
+
+    /// 将当前日志行重建为持久化 `Arc<ConsoleBuffer>`（保留 ANSI 色彩与 `\r` 进度覆写）。
+    pub fn rebuild_log_buffer(&mut self) {
+        let mut buffer = ConsoleBuffer::new();
+        for line in &self.logs {
+            let (stream, level) = classify_log_line(line);
+            if line.contains('\r') {
+                buffer.push_chunk(stream, level, line);
+                buffer.push_chunk(stream, level, "\n");
+            } else {
+                buffer.push_line(stream, level, line);
+            }
+        }
+        self.log_buffer = Arc::new(buffer);
+    }
+
     /// 返回按当前作用域与状态筛选后的任务列表。
     pub fn visible_tasks(&self) -> Vec<&TaskViewItem> {
         self.tasks
@@ -573,5 +636,66 @@ mod tests {
                 .prompt_label()
                 .contains("managed shims")
         );
+    }
+
+    #[test]
+    fn apply_logs_populates_console_buffer_with_ansi_levels_and_cr_overwrite() {
+        use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, LogStream};
+
+        let mut state = UiState::default();
+        reduce(
+            &mut state,
+            UiAction::ApplyStatus(Box::new(sample_status(false))),
+        );
+
+        let initial_lines = vec![
+            String::from("[100][stdout] \x1b[32mservice started\x1b[0m"),
+            String::from("loading 10%\rloading 100%"),
+            String::from("[102][stderr] \x1b[31mERROR timeout\x1b[0m"),
+        ];
+        reduce(
+            &mut state,
+            UiAction::ApplyLogs {
+                task: String::from("example-daemon"),
+                lines: initial_lines.clone(),
+            },
+        );
+        assert_eq!(state.log_buffer.len(), 3);
+        let first_ptr = std::sync::Arc::as_ptr(&state.log_buffer);
+
+        let lines = state.log_buffer.lines();
+        assert_eq!(lines[0].stream, LogStream::Stdout);
+        assert_eq!(lines[0].level, LogLevel::Info);
+        assert!(!lines[0].spans.is_empty());
+        assert_eq!(lines[1].plain, "loading 100%");
+        assert_eq!(lines[2].stream, LogStream::Stderr);
+        assert_eq!(lines[2].level, LogLevel::Error);
+
+        let exported_err = state.log_buffer.export_plain_text(
+            ConsoleFilter {
+                min_level: LogLevel::Warn,
+                ..ConsoleFilter::show_all()
+            },
+            "",
+        );
+        assert!(exported_err.contains("ERROR timeout"));
+        assert!(!exported_err.contains("service started"));
+
+        // 相同日志行重复投递不应重建 ConsoleBuffer
+        reduce(
+            &mut state,
+            UiAction::ApplyLogs {
+                task: String::from("example-daemon"),
+                lines: initial_lines,
+            },
+        );
+        assert_eq!(std::sync::Arc::as_ptr(&state.log_buffer), first_ptr);
+
+        // 切换任务时清空缓冲区
+        reduce(
+            &mut state,
+            UiAction::SelectTask(Some(String::from("example-service"))),
+        );
+        assert!(state.log_buffer.is_empty());
     }
 }

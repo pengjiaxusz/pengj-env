@@ -2050,6 +2050,7 @@ dependencies = [
  "accesskit",
  "crossbeam-channel",
  "getrandom",
+ "log",
  "png",
  "raw-window-handle",
  "rustc-hash",
@@ -2237,6 +2238,7 @@ dependencies = [
 name = "unbound-theme"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "unbound-math",
 ]
 
@@ -2245,6 +2247,7 @@ name = "unbound-ui"
 version = "0.1.0"
 dependencies = [
  "raw-window-handle",
+ "serde_json",
  "unbound-app",
  "unbound-gpu",
  "unbound-headless",
