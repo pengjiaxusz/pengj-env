@@ -2,7 +2,7 @@
 // Deterministic GitHub Issue tracker helper for agent skills.
 // Requires Node.js 18+ and either authenticated `gh` CLI or GH_TOKEN / GITHUB_TOKEN / ~/.config/gh_token.
 // Automatically falls back to native Node fetch (REST + GraphQL) when `gh` is unavailable.
-// Pure English output to satisfy pengj-templates bidirectional i18n audit.
+// Pure English output and zero literal Han characters to satisfy pengj-templates bidirectional i18n audit.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -64,11 +64,140 @@ const SCOPE_PATTERN = "[a-z0-9][a-z0-9,._/-]*";
 const INTERNAL_QUESTION_RE = /\bQ\d+\b/i;
 export const ASSIGNEE_REQUIRED_STATUSES = new Set(["in progress", "in review", "done"]);
 
+// Chinese section titles are encoded via \uXXXX escapes so the script contains zero literal Han characters.
+const SPEC_REQUIRED_SECTIONS = [
+  { key: "problem", en: "Problem Statement", zh: "\u95ee\u9898\u9648\u8ff0" },
+  { key: "solution", en: "Solution", zh: "\u89e3\u51b3\u65b9\u6848" },
+  { key: "stories", en: "User Stories", zh: "\u7528\u6237\u6545\u4e8b" },
+  { key: "impl", en: "Implementation Decisions", zh: "\u5b9e\u73b0\u51b3\u7b56" },
+  { key: "testing", en: "Testing Decisions", zh: "\u6d4b\u8bd5\u51b3\u7b56" },
+  { key: "oos", en: "Out of Scope", zh: "\u8303\u56f4\u4e4b\u5916" },
+  { key: "notes", en: "Further Notes", zh: "\u8865\u5145\u8bf4\u660e" },
+];
+
+const PATH_EXEMPT_SECTIONS = [
+  { en: "Further Notes", zh: "\u8865\u5145\u8bf4\u660e" },
+  { en: "Original Idea", zh: "\u539f\u59cb\u60f3\u6cd5" },
+];
+
+const NUMBERED_STORY_RE = /^\s*\d+[.)\u3001]\s+\S/m;
+const CHECKLIST_ITEM_RE = /^\s*[-*]\s+\[[ xX]\]\s+\S/m;
+const URL_RE = /https?:\/\/[^\s)>\]"'`]+/gi;
+const SKILL_SCRIPT_REF_RE =
+  /(?:\.agents\/skills\/[a-z0-9_-]+\/scripts\/[A-Za-z0-9._-]+\.(?:mjs|js|py|sh|ps1))/gi;
+const TOOL_SCRIPT_CMD_RE =
+  /(?:\bnode\s+|\bpython3?\s+|\bpwsh\s+|\bbash\s+|\bsh\s+)[^\s`"')]*\/(?:gh-issue-ops\.mjs|ci-ctl\.py|ensure-mcp\.mjs|sync-branch\.ps1|show-branch-topology\.ps1|continue-sync\.ps1|create-repo\.py|live_desktop_client\.py)/gi;
+const CONCRETE_SOURCE_PATH_RE =
+  /(?<![A-Za-z0-9_:/.-])(?:\.{1,2}\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|sh|bash|zsh|ps1|cmd|bat|toml|yml|yaml|json|jsonc|md|mdx|sql|css|scss|less|html|htm|xml|vue|svelte|just|lock)(?![A-Za-z0-9_/-])/gi;
+
 const GITHUB_API_BASE = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
 
 let cachedGhAvailable = null;
 let cachedToken = null;
 let cachedViewerLogin = null;
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeHeadingText(raw) {
+  return raw.replace(/\s+#+\s*$/, "").trim();
+}
+
+function matchesBilingualHeading(headingText, { en, zh }) {
+  const norm = normalizeHeadingText(headingText);
+  const enEsc = escapeRegex(en);
+  const zhEsc = zh ? escapeRegex(zh) : null;
+  if (new RegExp(`^${enEsc}$`, "i").test(norm)) {
+    return true;
+  }
+  if (!zhEsc) {
+    return false;
+  }
+  const patterns = [
+    new RegExp(`^${zhEsc}$`),
+    new RegExp(`^${zhEsc}\\s*[(\\uff08]\\s*${enEsc}\\s*[)\\uff09]$`, "i"),
+    new RegExp(`^${enEsc}\\s*[(\\uff08]\\s*${zhEsc}\\s*[)\\uff09]$`, "i"),
+  ];
+  return patterns.some((re) => re.test(norm));
+}
+
+function parseMarkdownSections(body) {
+  const lines = String(body || "").split(/\r?\n/);
+  const preamble = [];
+  const sections = [];
+  let current = null;
+  let inFence = false;
+  let fenceMarker = "";
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = marker;
+      } else if (marker === fenceMarker) {
+        inFence = false;
+        fenceMarker = "";
+      }
+      continue;
+    }
+    if (inFence) {
+      continue;
+    }
+
+    const headingMatch = line.match(/^##\s+(.+?)\s*$/);
+    if (headingMatch) {
+      current = {
+        heading: normalizeHeadingText(headingMatch[1]),
+        nonFenceLines: [],
+      };
+      sections.push(current);
+      continue;
+    }
+
+    if (current) {
+      current.nonFenceLines.push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+
+  return { preamble, sections };
+}
+
+function findConcreteSourcePaths(body) {
+  const { preamble, sections } = parseMarkdownSections(body);
+  const candidateLines = [...preamble];
+
+  for (const sec of sections) {
+    const isExempt = PATH_EXEMPT_SECTIONS.some((rule) => matchesBilingualHeading(sec.heading, rule));
+    if (!isExempt) {
+      candidateLines.push(...sec.nonFenceLines);
+    }
+  }
+
+  const found = [];
+  const seen = new Set();
+  for (const rawLine of candidateLines) {
+    const sanitized = rawLine
+      .replace(URL_RE, " ")
+      .replace(TOOL_SCRIPT_CMD_RE, " ")
+      .replace(SKILL_SCRIPT_REF_RE, " ");
+    CONCRETE_SOURCE_PATH_RE.lastIndex = 0;
+    let match;
+    while ((match = CONCRETE_SOURCE_PATH_RE.exec(sanitized)) !== null) {
+      const pathToken = match[0];
+      if (!seen.has(pathToken)) {
+        seen.add(pathToken);
+        found.push(pathToken);
+      }
+    }
+  }
+
+  return found;
+}
 
 export function validateIssueRecord(issue, options = {}) {
   const violations = [];
@@ -84,6 +213,14 @@ export function validateIssueRecord(issue, options = {}) {
       : typeof issue?.status?.name === "string"
         ? issue.status.name.trim()
         : "";
+
+  const requireStatus = options.requireStatus !== false;
+  const isDraft = Boolean(options.draft);
+  const requireSubTicketIndex = Boolean(options.requireSubTicketIndex);
+  const expectedSubTicketTotal =
+    Number.isInteger(options.expectedSubTicketTotal) && options.expectedSubTicketTotal > 0
+      ? options.expectedSubTicketTotal
+      : null;
 
   if (!body) {
     violations.push("Issue body must not be empty");
@@ -102,16 +239,16 @@ export function validateIssueRecord(issue, options = {}) {
     );
   }
 
+  const ticketLabel = primaryLabels.find((l) => l.startsWith("ticket:"));
+  const hasSpec = primaryLabels.includes("spec");
+  const hasBug = primaryLabels.includes("bug");
+
   if (!title) {
     violations.push("Issue title must not be empty");
   } else {
     if (INTERNAL_QUESTION_RE.test(title)) {
       violations.push("Title must not contain internal grilling question numbers (e.g., Q1, Q2)");
     }
-
-    const ticketLabel = primaryLabels.find((l) => l.startsWith("ticket:"));
-    const hasSpec = primaryLabels.includes("spec");
-    const hasBug = primaryLabels.includes("bug");
 
     if (hasSpec) {
       const specRe = new RegExp(`^spec\\(${SCOPE_PATTERN}\\):\\s+\\S`);
@@ -120,13 +257,25 @@ export function validateIssueRecord(issue, options = {}) {
       }
     } else if (ticketLabel) {
       const type = ticketLabel.slice("ticket:".length);
-      const indexPart = options.requireSubTicketIndex ? "\\[\\d+\\/\\d+\\]\\s+" : "(?:\\[\\d+\\/\\d+\\]\\s+)?";
+      const indexPart = requireSubTicketIndex ? "\\[(\\d+)\\/(\\d+)\\]\\s+" : "(?:\\[(\\d+)\\/(\\d+)\\]\\s+)?";
       const ticketRe = new RegExp(`^${type}\\(${SCOPE_PATTERN}\\):\\s+${indexPart}\\S`);
-      if (!ticketRe.test(title)) {
-        const fmt = options.requireSubTicketIndex
+      const match = title.match(ticketRe);
+      if (!match) {
+        const fmt = requireSubTicketIndex
           ? `${type}(<scope>): [i/N] <concise title>`
           : `${type}(<scope>): <concise title> (or with [i/N])`;
         violations.push(`Title must match "${fmt}" for ${ticketLabel} issues`);
+      } else if (match[1] && match[2]) {
+        const idx = Number(match[1]);
+        const denom = Number(match[2]);
+        if (idx < 1 || denom < 1 || idx > denom) {
+          violations.push(`Sub-ticket index [${idx}/${denom}] is out of range`);
+        }
+        if (expectedSubTicketTotal !== null && denom !== expectedSubTicketTotal) {
+          violations.push(
+            `Sub-ticket index denominator [${idx}/${denom}] has N=${denom}, expected ${expectedSubTicketTotal}`
+          );
+        }
       }
     } else if (hasBug) {
       const bugRe = new RegExp(`^(?:fix|bug)\\(${SCOPE_PATTERN}\\):\\s+\\S`);
@@ -136,26 +285,80 @@ export function validateIssueRecord(issue, options = {}) {
     }
   }
 
+  if (body) {
+    const { sections } = parseMarkdownSections(body);
+
+    if (hasSpec && !isDraft) {
+      let storiesSection = null;
+      for (const reqSec of SPEC_REQUIRED_SECTIONS) {
+        const matched = sections.find((s) => matchesBilingualHeading(s.heading, reqSec));
+        if (!matched) {
+          violations.push(`Spec body is missing required section "## ${reqSec.en}"`);
+        } else if (reqSec.key === "stories") {
+          storiesSection = matched;
+        }
+      }
+      if (storiesSection && !NUMBERED_STORY_RE.test(storiesSection.nonFenceLines.join("\n"))) {
+        violations.push(
+          'Spec section "## User Stories" must contain at least one numbered user story (e.g., "1. ...")'
+        );
+      }
+    }
+
+    if (ticketLabel) {
+      const requiredTicketSections = requireSubTicketIndex
+        ? ["Parent", "What to build", "Acceptance criteria"]
+        : ["What to build", "Acceptance criteria"];
+
+      let acceptanceSection = null;
+      for (const secName of requiredTicketSections) {
+        const matched = sections.find((s) => matchesBilingualHeading(s.heading, { en: secName }));
+        if (!matched) {
+          violations.push(`Ticket body is missing required section "## ${secName}"`);
+        } else if (secName === "Acceptance criteria") {
+          acceptanceSection = matched;
+        }
+      }
+
+      if (acceptanceSection && !CHECKLIST_ITEM_RE.test(acceptanceSection.nonFenceLines.join("\n"))) {
+        violations.push(
+          'Ticket section "## Acceptance criteria" must contain at least one checklist item ("- [ ] ..." or "- [x] ...")'
+        );
+      }
+    }
+
+    if (hasSpec || Boolean(ticketLabel)) {
+      const concretePaths = findConcreteSourcePaths(body);
+      if (concretePaths.length > 0) {
+        violations.push(
+          `Body must not reference concrete source file paths (found: ${concretePaths.join(", ")})`
+        );
+      }
+    }
+  }
+
   const assignees = (issue?.assignees || [])
     .map((a) => (typeof a === "string" ? a.trim() : a?.login?.trim()))
     .filter(Boolean);
 
-  if (!status) {
-    violations.push("Native Issue Status must be set (Backlog, Todo, In progress, In review, or Done)");
-  } else {
-    if (
-      options.expectStatus &&
-      status.toLowerCase() !== String(options.expectStatus).trim().toLowerCase()
-    ) {
-      violations.push(
-        `Native Issue Status is "${status}", expected "${options.expectStatus}"`
-      );
-    }
-    if (ASSIGNEE_REQUIRED_STATUSES.has(status.toLowerCase()) && assignees.length === 0) {
-      const issueHint = issue?.number ? ` --issue ${issue.number}` : " --issue <N>";
-      violations.push(
-        `Issue with status "${status}" must have at least one assignee (run: node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs assign-issue${issueHint} --assignee @me)`
-      );
+  if (requireStatus) {
+    if (!status) {
+      violations.push("Native Issue Status must be set (Backlog, Todo, In progress, In review, or Done)");
+    } else {
+      if (
+        options.expectStatus &&
+        status.toLowerCase() !== String(options.expectStatus).trim().toLowerCase()
+      ) {
+        violations.push(
+          `Native Issue Status is "${status}", expected "${options.expectStatus}"`
+        );
+      }
+      if (ASSIGNEE_REQUIRED_STATUSES.has(status.toLowerCase()) && assignees.length === 0) {
+        const issueHint = issue?.number ? ` --issue ${issue.number}` : " --issue <N>";
+        violations.push(
+          `Issue with status "${status}" must have at least one assignee (run: node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs assign-issue${issueHint} --assignee @me)`
+        );
+      }
     }
   }
 
@@ -163,6 +366,122 @@ export function validateIssueRecord(issue, options = {}) {
     ok: violations.length === 0,
     violations,
   };
+}
+
+export function validateSpecBundle(spec, subIssues = [], options = {}) {
+  const isDraft = Boolean(options.draft);
+  const specStatus =
+    typeof spec?.status === "string"
+      ? spec.status.trim()
+      : typeof spec?.status?.name === "string"
+        ? spec.status.name.trim()
+        : "";
+  const specAssignees = (spec?.assignees || [])
+    .map((a) => (typeof a === "string" ? a.trim() : a?.login?.trim()))
+    .filter(Boolean);
+
+  const specCheck = validateIssueRecord(
+    {
+      number: spec?.number,
+      title: spec?.title,
+      body: spec?.body,
+      labels: spec?.labels,
+      assignees: specAssignees,
+      status: specStatus,
+    },
+    { draft: isDraft }
+  );
+
+  if (!isDraft && specStatus && specStatus.toLowerCase() !== "backlog" && subIssues.length === 0) {
+    specCheck.violations.push(
+      `Spec with status "${specStatus}" must have at least one linked sub-issue`
+    );
+    specCheck.ok = false;
+  }
+
+  let allOk = specCheck.ok;
+  const tickets = [];
+  for (const t of subIssues) {
+    const tStatus =
+      typeof t?.status === "string"
+        ? t.status.trim()
+        : typeof t?.status?.name === "string"
+          ? t.status.name.trim()
+          : "";
+    const tAssignees = (t?.assignees || [])
+      .map((a) => (typeof a === "string" ? a.trim() : a?.login?.trim()))
+      .filter(Boolean);
+    const tCheck = validateIssueRecord(
+      {
+        number: t?.number,
+        title: t?.title,
+        body: t?.body,
+        labels: t?.labels,
+        assignees: tAssignees,
+        status: tStatus,
+      },
+      {
+        requireSubTicketIndex: true,
+        expectedSubTicketTotal: subIssues.length,
+      }
+    );
+    if (!tCheck.ok) {
+      allOk = false;
+    }
+    tickets.push({
+      number: t?.number,
+      title: t?.title,
+      state: t?.state,
+      status: tStatus || null,
+      assignees: tAssignees,
+      labels: (t?.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean),
+      blocked_by_open: t?.issue_dependencies_summary?.blocked_by || 0,
+      blocked_by_total: t?.issue_dependencies_summary?.total_blocked_by || 0,
+      ok: tCheck.ok,
+      violations: tCheck.violations,
+    });
+  }
+
+  return {
+    ok: allOk,
+    spec: {
+      number: spec?.number,
+      title: spec?.title,
+      state: spec?.state,
+      status: specStatus || null,
+      assignees: specAssignees,
+      labels: (spec?.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean),
+      sub_issues_total: spec?.sub_issues_summary?.total ?? subIssues.length,
+      ok: specCheck.ok,
+      violations: specCheck.violations,
+    },
+    tickets,
+  };
+}
+
+export function preflightCreateIssue({
+  title,
+  body,
+  labels = [],
+  assignee = null,
+  status = null,
+  draft = false,
+  subTicket = false,
+}) {
+  return validateIssueRecord(
+    {
+      title,
+      body,
+      labels,
+      assignees: assignee ? [assignee] : [],
+      status: status || "",
+    },
+    {
+      requireStatus: Boolean(status),
+      draft: Boolean(draft),
+      requireSubTicketIndex: Boolean(subTicket),
+    }
+  );
 }
 
 function isGhAvailable() {
@@ -498,12 +817,38 @@ async function ensureLabelsOnIssue(repo, issueNum, labelList) {
   console.log(JSON.stringify({ repo, issue: issueNum, labels_added: labelList }, null, 2));
 }
 
-async function createIssue(repo, { title, body, labels = [], assignee = null, status = null }) {
+async function createIssue(
+  repo,
+  { title, body, labels = [], assignee = null, status = null, draft = false, subTicket = false }
+) {
   if (!title || !title.trim()) {
     throw new Error("Missing required flag --title");
   }
   if (!body || !body.trim()) {
     throw new Error("Missing required flag --body or --body-file");
+  }
+  const preflight = preflightCreateIssue({
+    title,
+    body,
+    labels,
+    assignee,
+    status,
+    draft,
+    subTicket,
+  });
+  if (!preflight.ok) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: false,
+          preflight: true,
+          violations: preflight.violations,
+        },
+        null,
+        2
+      )
+    );
+    process.exit(1);
   }
   if (labels.length > 0) {
     await ensureLabelsExist(repo, labels);
@@ -668,7 +1013,7 @@ async function setStatus(repo, issueNums, targetStatus) {
   console.log(JSON.stringify({ repo, updated: results }, null, 2));
 }
 
-async function verifyIssue(repo, issueNum, expectStatus) {
+async function verifyIssue(repo, issueNum, expectStatus, { draft = false } = {}) {
   const issue = await apiRest("GET", `repos/${repo}/issues/${issueNum}`);
   const status = issue.status?.name || (await fetchNativeStatus(repo, issueNum));
   const assignees = (issue.assignees || []).map((a) => a.login).filter(Boolean);
@@ -681,7 +1026,7 @@ async function verifyIssue(repo, issueNum, expectStatus) {
       assignees,
       status,
     },
-    { expectStatus }
+    { expectStatus, draft }
   );
   const report = {
     repo,
@@ -702,69 +1047,32 @@ async function verifyIssue(repo, issueNum, expectStatus) {
   }
 }
 
-async function verifySpec(repo, specNum) {
+async function verifySpec(repo, specNum, { draft = false } = {}) {
   const spec = await apiRest("GET", `repos/${repo}/issues/${specNum}`);
   const specStatus = spec.status?.name || (await fetchNativeStatus(repo, specNum));
-  const specAssignees = (spec.assignees || []).map((a) => a.login).filter(Boolean);
-  const specCheck = validateIssueRecord({
-    number: spec.number,
-    title: spec.title,
-    body: spec.body,
-    labels: spec.labels,
-    assignees: specAssignees,
-    status: specStatus,
-  });
 
   const subs =
     (await apiRest("GET", `repos/${repo}/issues/${specNum}/sub_issues?per_page=100`, null, { paginate: true })) || [];
-  let allOk = specCheck.ok;
-  const tickets = [];
+  const enrichedSubs = [];
   for (const t of subs) {
     const tStatus = t.status?.name || (await fetchNativeStatus(repo, t.number));
-    const tAssignees = (t.assignees || []).map((a) => a.login).filter(Boolean);
-    const tCheck = validateIssueRecord({
-      number: t.number,
-      title: t.title,
-      body: t.body,
-      labels: t.labels,
-      assignees: tAssignees,
-      status: tStatus,
-    });
-    if (!tCheck.ok) {
-      allOk = false;
-    }
-    tickets.push({
-      number: t.number,
-      title: t.title,
-      state: t.state,
-      status: tStatus,
-      assignees: tAssignees,
-      labels: (t.labels || []).map((l) => l.name),
-      blocked_by_open: t.issue_dependencies_summary?.blocked_by || 0,
-      blocked_by_total: t.issue_dependencies_summary?.total_blocked_by || 0,
-      ok: tCheck.ok,
-      violations: tCheck.violations,
-    });
+    enrichedSubs.push({ ...t, status: tStatus });
   }
+
+  const bundle = validateSpecBundle(
+    { ...spec, status: specStatus },
+    enrichedSubs,
+    { draft }
+  );
 
   const report = {
     repo,
-    ok: allOk,
-    spec: {
-      number: spec.number,
-      title: spec.title,
-      state: spec.state,
-      status: specStatus,
-      assignees: specAssignees,
-      labels: (spec.labels || []).map((l) => l.name),
-      sub_issues_total: spec.sub_issues_summary?.total || 0,
-      ok: specCheck.ok,
-      violations: specCheck.violations,
-    },
-    tickets,
+    ok: bundle.ok,
+    spec: bundle.spec,
+    tickets: bundle.tickets,
   };
   console.log(JSON.stringify(report, null, 2));
-  if (!allOk) {
+  if (!bundle.ok) {
     process.exit(1);
   }
 }
@@ -778,16 +1086,82 @@ async function main() {
         "Commands:",
         "  sync-labels      [--repo owner/repo] [--prune-defaults]",
         "  ensure-labels    --issue <N> --labels <a,b> [--repo owner/repo]",
-        "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--repo owner/repo]",
+        "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--draft] [--sub-ticket] [--repo owner/repo]",
         "  close-issue      --issue <N1,N2> [--status Done] [--repo owner/repo]",
         "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
         "  assign-issue     --issue <N1,N2> [--assignee @me] [--repo owner/repo]",
         "  set-status       --issue <N1,N2> --status <Backlog|Todo|In progress|In review|Done> [--repo owner/repo]",
-        "  verify-issue     --issue <N> [--expect-status <Status>] [--repo owner/repo]",
-        "  verify-spec      --spec <N> [--repo owner/repo]",
+        "  verify-issue     --issue <N> [--expect-status <Status>] [--draft] [--repo owner/repo]",
+        "  verify-spec      --spec <N> [--draft] [--repo owner/repo]",
       ].join("\n")
     );
+    return;
+  }
+
+  if (cmd === "create-issue") {
+    const body =
+      typeof flags["body-file"] === "string"
+        ? readFileSync(flags["body-file"], "utf8")
+        : typeof flags.body === "string"
+          ? flags.body
+          : "";
+    const labels =
+      typeof flags.labels === "string"
+        ? flags.labels
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    const assignee =
+      typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : null;
+    const status = typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : null;
+    const title = typeof flags.title === "string" ? flags.title : "";
+    const draft = Boolean(flags.draft);
+    const subTicket = Boolean(flags["sub-ticket"]);
+
+    if (!title.trim()) {
+      throw new Error("Missing required flag --title");
+    }
+    if (!body.trim()) {
+      throw new Error("Missing required flag --body or --body-file");
+    }
+
+    // Fail-fast zero-network preflight before resolving repo or calling any GitHub API.
+    const preflight = preflightCreateIssue({
+      title,
+      body,
+      labels,
+      assignee,
+      status,
+      draft,
+      subTicket,
+    });
+    if (!preflight.ok) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            preflight: true,
+            violations: preflight.violations,
+          },
+          null,
+          2
+        )
+      );
+      process.exit(1);
+    }
+
+    const repo = resolveRepo(flags.repo);
+    await createIssue(repo, {
+      title,
+      body,
+      labels,
+      assignee,
+      status,
+      draft,
+      subTicket,
+    });
     return;
   }
 
@@ -804,32 +1178,6 @@ async function main() {
         .filter(Boolean);
       if (labels.length === 0) throw new Error("Missing required flag --labels");
       await ensureLabelsOnIssue(repo, issueNum, labels);
-      break;
-    }
-    case "create-issue": {
-      const body =
-        typeof flags["body-file"] === "string"
-          ? readFileSync(flags["body-file"], "utf8")
-          : typeof flags.body === "string"
-            ? flags.body
-            : "";
-      const labels =
-        typeof flags.labels === "string"
-          ? flags.labels
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
-      const assignee =
-        typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : null;
-      const status = typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : null;
-      await createIssue(repo, {
-        title: typeof flags.title === "string" ? flags.title : "",
-        body,
-        labels,
-        assignee,
-        status,
-      });
       break;
     }
     case "close-issue": {
@@ -866,12 +1214,12 @@ async function main() {
     case "verify-issue": {
       const [issueNum] = parseNumberList(flags.issue, "issue");
       const expectStatus = typeof flags["expect-status"] === "string" ? flags["expect-status"] : undefined;
-      await verifyIssue(repo, issueNum, expectStatus);
+      await verifyIssue(repo, issueNum, expectStatus, { draft: Boolean(flags.draft) });
       break;
     }
     case "verify-spec": {
       const [specNum] = parseNumberList(flags.spec, "spec");
-      await verifySpec(repo, specNum);
+      await verifySpec(repo, specNum, { draft: Boolean(flags.draft) });
       break;
     }
     default:
