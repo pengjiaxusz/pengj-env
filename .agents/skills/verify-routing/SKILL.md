@@ -1,11 +1,14 @@
 ---
 name: verify-routing
 description: >-
+
   跨本机、低内存免编译虚拟机、高性能 PC Dagu 节点（已配置时默认首选，直替慢速云端 CI 跑 Windows + WSL2 Linux 双环境）、公开仓库 GitHub Actions CI、私有仓库同组织 ci-worker 代理仓及轻量 Ad-hoc / Prototype 临时运行的统一验证路由规范。在免编译环境（总内存 <= 4 GiB 或可用内存 < 3 GiB）下严禁本地跑 cargo check/clippy/test。
   Triggers: verify, check, test, ci, ci-worker, adhoc, prototype, 低内存, 免编译, 沙盒, 远程验证, dagu, pc1, github actions.
+
 ---
 
 <!-- PENGJ_TEMPLATE_START -->
+
 # Verify Routing — 环境分级、Dagu 优先与云端 CI 回落路由
 
 按**执行环境资源**、**是否具备高性能 PC Dagu 节点**与**仓库可见性**统一路由构建与测试验证，杜绝轻量云端沙盒 OOM/爆盘，同时用本地高配算力直替慢速云端 CI。
@@ -26,7 +29,7 @@ description: >-
 ## 2. 首选远程路由：高性能 PC Dagu（已配置时默认直替云端 CI）
 
 - **只要会话或环境已提供高性能 PC Dagu 节点**（如 PC1，凭证位于 `~/.config/dagu_url` 与 `~/.config/dagu_token`），**研发验证与最终验收默认全走 Dagu（Windows + 同机 WSL2 Linux 双环境），直接跳过慢速云端 CI**。
-- 严格遵守 `dagu` 技能规范：REST API `/api/v1`、`shell: pwsh` + `script: |` + UTF-8 头 + `working_dir` + 0 秒假绿哨兵、共享 `CARGO_TARGET_DIR` + `sccache` + `bque run --`、就地 worktree 复用（失败保留，通过再清）与固定 DAG 名复用及收尾清理。
+- 严格遵守 `dagu` 技能规范：REST API `/api/v1`、`shell: pwsh` + `script: |` + UTF-8 头 + `working_dir` + 0 秒假绿哨兵、共享 `CARGO_TARGET_DIR` + `sccache` + `bque run --`（满血并发，严禁硬编码 `-j 1/2` 或 `--test-threads=2/4`、严禁篡改共享 `target/` 的 debug/wrapper 指纹、`verify-wsl` 外层走 Windows 侧 `bque`、严禁写入明文 `GH_TOKEN`）、就地 worktree 复用（失败保留，通过再清）与固定 DAG 名复用及收尾清理。
 - **硬分支保护例外**：仅当目标仓库存在 GitHub 硬分支保护要求 `ci/*` 状态检查时，才在 **Dagu 全绿之后临合并前** 触发一次云端 CI 拿通行证。
 
 ## 3. 回落路由：按仓库可见性的云端 CI（未提供 Dagu 节点时使用）
@@ -61,11 +64,12 @@ description: >-
   - `os_mode=linux`、`enable_desktop=true`（自动就绪 `Xvfb` 1920x1080 + `openbox` + Mesa Lavapipe 软件 Vulkan + `xdotool`/`wmctrl`/`scrot`）。
   - `os_mode=windows`、`enable_desktop=true`（`windows-2025` + Lavapipe + VDD 1080p 副屏；`enable_desktop=false` 时跳过桌面驱动仅作纯编译机）。
   - 会话内强制开启 `CARGO_INCREMENTAL=1` 并在构建期停用 `RUSTC_WRAPPER=sccache`，确保连续修改真正走增量编译。
-- **Agent 标准四步闭环**（统一使用 `live_desktop_client.py --repo <owner/repo> ...`，**`--repo` 必须传目标业务仓如 `DuntingProject/dunting`，严禁传代理仓 `<org>/ci-worker`**）：
-  1. **租用（`acquire`）**：先执行 `pool-list` / `acquire --owner <agent-id> --os <linux|windows> --desktop <true|false>` 原子抢租匹配的 `idle` 热机（0 秒冷启动直连开干）。池中无匹配空闲机且组织并发 `< 8–10` 台时，**必须自动触发扩容**（公开仓触发 `live-desktop.yml`，私有仓触发同组织 `<org>/<worker>` 的 `live-desktop.yml`）并等待握手就绪，**严禁直接报错阻塞**；**单组织并发软上限建议控制在 8–10 台**（为 GitHub Free 20 并发留足余量）。
+- **Agent 标准四步闭环**（统一使用 `live_desktop_client.py --repo <owner/repo> ...`）：
+  1. **租用（`acquire`）**：先执行 `pool-list` / `acquire --owner <agent-id> --os <linux|windows> --desktop <true|false>` 原子抢租匹配的 `idle` 热机（0 秒冷启动直连开干）。池中无空闲机时再触发扩容（公开仓触发 `live-desktop.yml`，私有仓触发同组织 `<org>/<worker>` 的 `live-desktop.yml`），**单组织并发软上限建议控制在 8–10 台**（为 GitHub Free 20 并发留足余量）。
   2. **增量改错与桌面验收**：用 `sync git_ref` 切分支/SHA 或 `sync apply_patch` 原地打 unified diff（免频繁 push），用 `exec`（支持超时、中断 `exec-kill` 与输出分页 `exec-page`）跑增量编译/定向测试，用 `fs` 读写文件与回传产物，桌面模式下用跨平台一致的 `screenshot` / `burst-shot` / `window` / `input` / `app` 完成真窗口验收。
   3. **原地洁净合并主干终检**：准备合入 `main` 前，在当前活热机上执行 `sync merge_main`（强制校验 `git status --porcelain` 工作区洁净），原地跑通终检后再推送合并。
   4. **归还（`release`）而非销毁**：任务结束后执行 `release --owner <agent-id>`，控制桥自动 `git reset --hard && git clean -fd` 洗净源码与未跟踪文件但**完整保留 `target/`** 并切回 `idle`，供下一个任务首轮即命中增量编译；仅在主动缩容时调用 `shutdown`。
   5. **薄入口秒启与防退化红线**：`live-desktop.yml` 仅作**极薄快速启动入口**（已彻底移除 `startup_cmd`，严禁将编译、依赖安装或测试放进热机启动流程）；必须先启动热机至 `Session READY`，再由 Agent 在热机内部通过控制桥 `acquire -> git-sync -> exec -> release` 执行一切编译、预热与测试。**严禁**压低 `idle_timeout_minutes`（最低 15 分钟）或在跑完后直接 `gh run cancel` 强杀工作流（`transport=auto` 已支持 `cloudflared` + ETag `github-relay` 双通道无缝回退）。
 - **生命周期与缓存保鲜**：默认 **20 分钟智能空闲自动关机**（命令执行期间暂停计时，任意控制请求重置计时，支持 `set-idle-timeout` 动态调整）；单机运行至 **330 分钟（5.5 小时）软上限**自动切入 `draining` 等当前命令完成后优雅退场（回执含 `max_duration_reached: true` 供接力）；退出阶段（`if: always()`）仅按 `Cargo.lock` 哈希回写第三方依赖缓存，严禁将工作区 `incremental` 目录写入平台缓存。
+
 <!-- PENGJ_TEMPLATE_END -->

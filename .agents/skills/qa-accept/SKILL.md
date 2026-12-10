@@ -52,7 +52,7 @@ description: >-
    - 使用 `input click/double_click/right_click/wheel/keys` 驱动真实交互；
    - 使用 `screenshot --mode display2|window` 抓单帧 PNG 视觉验收，或 `burst-shot --count 5 --interval-ms 250` 连续抓帧检测闪烁、动画卡顿与大分辨率重绘收敛；
    - **热工作区增量重编**：推送修复提交后，直接执行 `git-sync --ref <branch>` + `exec "<增量构建命令>"` 原地复验，避免反复冷启动 Runner。
-3. **强制退场**：验收完毕立即调用 `shutdown` 释放 Runner 并自动销毁私有草稿 Release（`ci-live-sessions`）中的临时握手资产。
+3. **归还优先退场**：验收完毕优先调用 `release --owner <agent-id>` 归还热机复用（仅在主动缩容时调用 `shutdown` 优雅退出并自动销毁 `ci-live-sessions` 握手资产）；**严禁**直接 `gh run cancel` 强杀工作流。
 
 ## 6. 缺陷分级（S0–S3）与防假绿铁律
 
