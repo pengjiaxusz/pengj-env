@@ -1,22 +1,13 @@
-name: release-please
+name: Release
 
-# 纯手动触发发版流程：移除主分支 push 自动触发，统一委托上游 release-manual-reusable.yml。
+# 纯手动触发发版流程：按 tag_name 直接打 tag 与发布，不创建 Release PR，统一委托上游 release-manual-reusable.yml。
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: "发版模式：release-please（运行 release-please-action）或 tag（按指定 tag_name 直接构建发布）"
-        required: false
-        type: choice
-        default: release-please
-        options:
-          - release-please
-          - tag
       tag_name:
-        description: "当 mode=tag 时指定目标版本标签（如 v0.5.0）"
-        required: false
+        description: "目标发布版本标签（如 v0.9.1，缺省前导 v 时自动补全）"
+        required: true
         type: string
-        default: ""
       prerelease:
         description: "是否强制标记为预发布（tag 含 '-' 时也会自动标记）"
         required: false
@@ -25,7 +16,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -35,7 +25,6 @@ jobs:
   release:
     uses: pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main
     with:
-      mode: ${{ inputs.mode }}
       tag_name: ${{ inputs.tag_name }}
       prerelease: ${{ inputs.prerelease }}
       package_name: pengj-env-cli
@@ -47,6 +36,3 @@ jobs:
       submodules: true
       matrix_json: '{"include":[{"id":"windows-x64","runner":"windows-latest","os":"windows","arch":"x86_64","rust_target":"x86_64-pc-windows-msvc","gui_target":"x86_64-pc-windows-msvc"},{"id":"windows-arm64","runner":"windows-11-arm","os":"windows","arch":"arm64","rust_target":"aarch64-pc-windows-msvc","gui_target":"aarch64-pc-windows-msvc"},{"id":"linux-x64","runner":"ubuntu-latest","os":"linux","arch":"x86_64","rust_target":"x86_64-unknown-linux-musl","gui_target":"x86_64-unknown-linux-gnu"},{"id":"linux-arm64","runner":"ubuntu-24.04-arm","os":"linux","arch":"arm64","rust_target":"aarch64-unknown-linux-musl","gui_target":"aarch64-unknown-linux-gnu"}]}'
       upload_installers: true
-      sync_lockfile: true
-    secrets:
-      RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
