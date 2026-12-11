@@ -418,7 +418,7 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
     };
 
     let current_ver = SemVer::parse(&opts.current_version)?;
-    let target_ver = SemVer::parse(&release.version)?;
+    let target_ver = SemVer::from(release.version.clone());
     if !opts.force && target_ver <= current_ver {
         return Ok(SelfUpdateReport {
             current_version: current_ver.to_version_string(),
@@ -464,7 +464,9 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
                     &manifest,
                     Some(&opts.current_version),
                 )?;
-                let _ = cleanup_old_backups(&opts.install_dir);
+                let [primary_binary, secondary_binary] = target.binary_names();
+                let _ = cleanup_old_backups(&opts.install_dir, &primary_binary);
+                let _ = cleanup_old_backups(&opts.install_dir, &secondary_binary);
                 let mut files = delta_report.delta_applied_paths;
                 files.extend(delta_report.full_downloaded_paths);
                 files.extend(delta_report.fallback_to_full_paths);
@@ -869,7 +871,7 @@ mod tests {
         fs::write(tmp.path().join("pengj-env"), &old_cli).expect("write old cli");
         fs::write(tmp.path().join("pengj-env-gui"), b"old-gui-v0.2.0").expect("write old gui");
 
-        let cli_patch = generate_delta_with_threshold(&old_cli, &new_cli, 1.0)
+        let cli_patch = generate_delta_with_threshold(&old_cli, &new_cli, new_cli.len() as u64, 1.0)
             .expect("generate cli delta")
             .expect("delta should be produced");
 
