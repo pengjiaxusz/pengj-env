@@ -1,3 +1,4 @@
+//! lang-allow: bilingual UpdateBanner labels for Locale::ZhCn
 //! `pengj-env` 桌面客户端统一自更新集成层（接入 `unbound-updater`）。
 //!
 //! 本模块将 `unbound_ui::unbound_updater`（[`AppUpdaterRuntime`] + [`UpdateSettingsBridge`]）
