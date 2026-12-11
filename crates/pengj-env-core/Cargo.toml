@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Core cross-platform configuration engine, supervisor, IPC protocol, and elevation broker for pengj-env"
 
 [dependencies]
-pengj-updater = { git = "https://github.com/pengjiaxusz/pengj-updater.git", rev = "597c813a16a483843f040a59c7568f39fb0b8e4d" }
+pengj-updater = { git = "https://github.com/pengjiaxusz/pengj-updater.git", rev = "ee708d31d9dd352f6d2d1d62d1e784250f408cb3" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

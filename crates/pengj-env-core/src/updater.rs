@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use pengj_updater::{
     ChecksumVerifier, GitHubReleaseSource, InstallLayout, MemoryArchiveExtractor,
-    MemoryReleaseSource, PlatformTarget, ReleaseMetadata, ReleaseSource, UpdateConfig,
-    UpdaterEngine, VersionPolicy,
+    MemoryReleaseSource, PlanAction, PlatformTarget, ReleaseMetadata, ReleaseSource, UpdateConfig,
+    UpdateManifest, UpdaterEngine, VersionPolicy, apply_manifest_update, plan_update,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -45,6 +45,12 @@ pub enum UpdateError {
     Extract(String),
     #[error("extracted archive missing required binary `{0}`")]
     MissingBinary(String),
+    #[error("invalid update manifest: {0}")]
+    InvalidManifest(String),
+    #[error("delta reconstruction failed: {0}")]
+    Delta(String),
+    #[error("manifest signature verification failed: {0}")]
+    Signature(String),
     #[error("filesystem error during self update: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -78,6 +84,9 @@ impl From<pengj_updater::UpdateError> for UpdateError {
             } => Self::Io(std::io::Error::other(format!(
                 "atomic install failed (rolled_back={rolled_back}): {message}"
             ))),
+            pengj_updater::UpdateError::InvalidManifest(msg) => Self::InvalidManifest(msg),
+            pengj_updater::UpdateError::Delta(msg) => Self::Delta(msg),
+            pengj_updater::UpdateError::Signature(msg) => Self::Signature(msg),
             pengj_updater::UpdateError::Io(io_err) => Self::Io(io_err),
         }
     }
@@ -172,6 +181,20 @@ impl ReleaseTarget {
             format!("pengj-env{}", self.binary_ext),
             format!("pengj-env-gui{}", self.binary_ext),
         ]
+    }
+
+    /// 返回与 `pengj-updater pack-manifest` 对齐的增量清单目标平台标识（如 `linux-x64`、`windows-x64`）。
+    pub fn delta_target_id(&self) -> String {
+        let arch_id = match self.arch {
+            "x86_64" => "x64",
+            other => other,
+        };
+        format!("{}-{arch_id}", self.os)
+    }
+
+    /// 返回随 Release 发布的统一增量清单文件名（`update-manifest-<target>.json`）。
+    pub fn delta_manifest_name(&self) -> String {
+        format!("update-manifest-{}.json", self.delta_target_id())
     }
 }
 
@@ -328,6 +351,9 @@ fn to_engine_error(err: UpdateError) -> pengj_updater::UpdateError {
         },
         UpdateError::Extract(msg) => pengj_updater::UpdateError::Extract(msg),
         UpdateError::MissingBinary(name) => pengj_updater::UpdateError::MissingArtifact(name),
+        UpdateError::InvalidManifest(msg) => pengj_updater::UpdateError::InvalidManifest(msg),
+        UpdateError::Delta(msg) => pengj_updater::UpdateError::Delta(msg),
+        UpdateError::Signature(msg) => pengj_updater::UpdateError::Signature(msg),
         UpdateError::Io(io_err) => pengj_updater::UpdateError::Io(io_err),
     }
 }
@@ -376,13 +402,95 @@ pub struct SelfUpdateReport {
     pub dry_run: bool,
 }
 
-/// 执行带强制 SHA-256 校验、双二进制事务性原子替换、自动回滚与旧备份清理的自更新流程。
+/// 执行带强制 SHA-256 校验、优先消费统一增量清单（缺失时自动回退完整归档）、
+/// 双二进制事务性原子替换、自动回滚与旧备份清理的自更新流程。
 pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
     transport: &T,
     extractor: &E,
     target: ReleaseTarget,
     opts: &SelfUpdateOptions,
 ) -> Result<SelfUpdateReport, UpdateError> {
+    let source = TransportSourceAdapter(transport);
+    let policy = VersionPolicy::stable().with_force(opts.force);
+    let release = match opts.target_version.as_deref() {
+        Some(raw) => source.fetch_release_by_tag(&opts.repo, raw)?,
+        None => source.fetch_latest_release(&opts.repo, &policy)?,
+    };
+
+    let current_ver = SemVer::parse(&opts.current_version)?;
+    let target_ver = SemVer::parse(&release.version)?;
+    if !opts.force && target_ver <= current_ver {
+        return Ok(SelfUpdateReport {
+            current_version: current_ver.to_version_string(),
+            target_tag: release.tag,
+            target_version: target_ver.to_version_string(),
+            asset_name: target.asset_name(),
+            sha256: None,
+            install_dir: opts.install_dir.clone(),
+            replaced_files: Vec::new(),
+            skipped_up_to_date: true,
+            dry_run: opts.dry_run,
+        });
+    }
+
+    let manifest_name = target.delta_manifest_name();
+    let manifest_url = release.asset_url(&manifest_name);
+    match source.download_bytes(&manifest_url) {
+        Ok(manifest_bytes) => {
+            let manifest_text = std::str::from_utf8(&manifest_bytes).map_err(|err| {
+                UpdateError::InvalidManifest(format!("manifest is not valid UTF-8: {err}"))
+            })?;
+            let manifest = UpdateManifest::from_json(manifest_text)?;
+            let manifest_sha256 = sha256_hex(&manifest_bytes);
+
+            let replaced_files = if opts.dry_run {
+                let plan = plan_update(
+                    &opts.install_dir,
+                    &manifest,
+                    Some(&opts.current_version),
+                )?;
+                plan.actions
+                    .into_iter()
+                    .filter_map(|action| match action {
+                        PlanAction::ApplyDelta { path, .. } => Some(path),
+                        PlanAction::DownloadFull { file } => Some(file.path),
+                        PlanAction::Skip { .. } | PlanAction::Remove { .. } => None,
+                    })
+                    .collect()
+            } else {
+                let delta_report = apply_manifest_update(
+                    &source,
+                    &opts.install_dir,
+                    &manifest,
+                    Some(&opts.current_version),
+                )?;
+                let _ = cleanup_old_backups(&opts.install_dir);
+                let mut files = delta_report.delta_applied_paths;
+                files.extend(delta_report.full_downloaded_paths);
+                files.extend(delta_report.fallback_to_full_paths);
+                files
+            };
+
+            return Ok(SelfUpdateReport {
+                current_version: current_ver.to_version_string(),
+                target_tag: release.tag,
+                target_version: target_ver.to_version_string(),
+                asset_name: manifest_name,
+                sha256: Some(manifest_sha256),
+                install_dir: opts.install_dir.clone(),
+                replaced_files,
+                skipped_up_to_date: false,
+                dry_run: opts.dry_run,
+            });
+        }
+        Err(
+            pengj_updater::UpdateError::Transport(_) | pengj_updater::UpdateError::ReleaseNotFound(_),
+        ) => {
+            // 远端未发布增量清单时无缝回退至完整归档双二进制原子更新
+        }
+        Err(other) => return Err(other.into()),
+    }
+
     let [primary_binary, secondary_binary] = target.binary_names();
     let mut config = UpdateConfig::new(
         opts.repo.clone(),
@@ -396,15 +504,12 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
         },
     );
     config.target_version = opts.target_version.clone();
-    config.policy = VersionPolicy::stable().with_force(opts.force);
+    config.policy = policy;
     config.dry_run = opts.dry_run;
     config.verify_checksum = true;
     config.cleanup_old_files = true;
 
-    let engine = UpdaterEngine::new(
-        TransportSourceAdapter(transport),
-        ExtractorAdapter(extractor),
-    );
+    let engine = UpdaterEngine::new(source, ExtractorAdapter(extractor));
     let report = engine.update(&config)?;
     let replaced_files = report
         .replaced_paths
@@ -740,5 +845,164 @@ mod tests {
         .expect("up to date succeeds without download");
         assert!(report.skipped_up_to_date);
         assert!(report.replaced_files.is_empty());
+    }
+    #[test]
+    fn self_update_consumes_delta_manifest_and_replaces_dual_binaries() {
+        use pengj_updater::{
+            DELTA_ALGORITHM_V1, DeltaPatch, MANIFEST_SCHEMA_VERSION, ManifestFile,
+            generate_delta_with_threshold,
+        };
+
+        let tmp = TempDir::new().expect("temp dir");
+        let target = ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+            archive_ext: "tar.gz",
+            binary_ext: "",
+        };
+
+        let old_cli = vec![b'A'; 4096];
+        let mut new_cli = old_cli.clone();
+        new_cli[512..524].copy_from_slice(b"CLI-V0.3.0!!");
+        let new_gui = b"new-gui-v0.3.0-full-payload".to_vec();
+
+        fs::write(tmp.path().join("pengj-env"), &old_cli).expect("write old cli");
+        fs::write(tmp.path().join("pengj-env-gui"), b"old-gui-v0.2.0").expect("write old gui");
+
+        let cli_patch = generate_delta_with_threshold(&old_cli, &new_cli, 1.0)
+            .expect("generate cli delta")
+            .expect("delta should be produced");
+
+        let base = "https://github.com/pengjiaxusz/pengj-env/releases/download/v0.3.0";
+        let cli_patch_url = format!("{base}/pengj-env.pjdelta");
+        let cli_full_url = format!("{base}/pengj-env");
+        let gui_full_url = format!("{base}/pengj-env-gui");
+
+        let manifest = UpdateManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            version: String::from("0.3.0"),
+            channel: String::from("stable"),
+            platform: target.delta_target_id(),
+            published_at: String::from("2026-12-11T00:00:00Z"),
+            full_package: None,
+            components: Vec::new(),
+            files: vec![
+                ManifestFile {
+                    path: String::from("pengj-env"),
+                    sha256: sha256_hex(&new_cli),
+                    size: new_cli.len() as u64,
+                    executable: true,
+                    component: String::from("core"),
+                    archive_url: cli_full_url.clone(),
+                    archive_sha256: sha256_hex(&new_cli),
+                    archive_size: new_cli.len() as u64,
+                    compression: String::from("none"),
+                },
+                ManifestFile {
+                    path: String::from("pengj-env-gui"),
+                    sha256: sha256_hex(&new_gui),
+                    size: new_gui.len() as u64,
+                    executable: true,
+                    component: String::from("gui"),
+                    archive_url: gui_full_url.clone(),
+                    archive_sha256: sha256_hex(&new_gui),
+                    archive_size: new_gui.len() as u64,
+                    compression: String::from("none"),
+                },
+            ],
+            deltas: vec![DeltaPatch {
+                target_path: String::from("pengj-env"),
+                from_version: String::from("0.2.0"),
+                from_sha256: sha256_hex(&old_cli),
+                target_sha256: sha256_hex(&new_cli),
+                algorithm: String::from(DELTA_ALGORITHM_V1),
+                patch_url: cli_patch_url.clone(),
+                patch_sha256: sha256_hex(&cli_patch),
+                patch_size: cli_patch.len() as u64,
+            }],
+            removed_files: Vec::new(),
+            signature_ed25519_hex: None,
+        };
+
+        let mut files = HashMap::new();
+        files.insert(
+            format!("{base}/{}", target.delta_manifest_name()),
+            manifest.to_json_pretty().into_bytes(),
+        );
+        files.insert(cli_patch_url, cli_patch);
+        files.insert(gui_full_url, new_gui.clone());
+
+        let transport = FakeTransport {
+            latest_tag: String::from("v0.3.0"),
+            files,
+        };
+        let extractor = FakeExtractor { entries: vec![] };
+
+        let report = execute_self_update(
+            &transport,
+            &extractor,
+            target,
+            &SelfUpdateOptions {
+                repo: String::from(DEFAULT_GITHUB_REPO),
+                current_version: String::from("0.2.0"),
+                target_version: None,
+                force: false,
+                dry_run: false,
+                install_dir: tmp.path().to_path_buf(),
+            },
+        )
+        .expect("delta manifest self update succeeds");
+
+        assert!(!report.skipped_up_to_date);
+        assert_eq!(report.asset_name, "update-manifest-linux-x64.json");
+        assert!(report.replaced_files.contains(&String::from("pengj-env")));
+        assert!(report.replaced_files.contains(&String::from("pengj-env-gui")));
+        assert_eq!(fs::read(tmp.path().join("pengj-env")).unwrap(), new_cli);
+        assert_eq!(fs::read(tmp.path().join("pengj-env-gui")).unwrap(), new_gui);
+    }
+
+    #[test]
+    fn self_update_rejects_corrupted_delta_manifest() {
+        let tmp = TempDir::new().expect("temp dir");
+        let target = ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+            archive_ext: "tar.gz",
+            binary_ext: "",
+        };
+        let base = "https://github.com/pengjiaxusz/pengj-env/releases/download/v0.3.0";
+        let mut files = HashMap::new();
+        files.insert(
+            format!("{base}/{}", target.delta_manifest_name()),
+            b"{not-valid-manifest".to_vec(),
+        );
+
+        let transport = FakeTransport {
+            latest_tag: String::from("v0.3.0"),
+            files,
+        };
+        let extractor = FakeExtractor { entries: vec![] };
+        fs::write(tmp.path().join("pengj-env"), b"intact-old-cli").expect("write old cli");
+
+        let err = execute_self_update(
+            &transport,
+            &extractor,
+            target,
+            &SelfUpdateOptions {
+                repo: String::from(DEFAULT_GITHUB_REPO),
+                current_version: String::from("0.2.0"),
+                target_version: None,
+                force: false,
+                dry_run: false,
+                install_dir: tmp.path().to_path_buf(),
+            },
+        )
+        .expect_err("corrupted delta manifest must fail");
+
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+        assert_eq!(
+            fs::read(tmp.path().join("pengj-env")).expect("read cli"),
+            b"intact-old-cli"
+        );
     }
 }
