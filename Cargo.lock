@@ -2845,6 +2845,7 @@ name = "unbound-abi"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "postcard 1.1.3",
 ]
 
 [[package]]
@@ -2859,7 +2860,9 @@ name = "unbound-app"
 version = "0.1.0"
 dependencies = [
  "accesskit",
+ "app-guest",
  "ash",
+ "criterion",
  "crossbeam-channel",
  "getrandom",
  "log",
@@ -2887,6 +2890,7 @@ dependencies = [
  "unbound-platform",
  "unbound-text",
  "unbound-theme",
+ "unbound-vector",
  "unbound-widgets",
  "unbound-workspace",
  "unbound-world",
@@ -2958,6 +2962,7 @@ dependencies = [
 name = "unbound-headless"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "postcard 1.1.3",
  "rkyv",
  "serde",
@@ -2993,6 +2998,7 @@ dependencies = [
 name = "unbound-input"
 version = "0.1.0"
 dependencies = [
+ "postcard 1.1.3",
  "rustc-hash",
  "serde",
  "smallvec",
@@ -3076,6 +3082,7 @@ dependencies = [
  "unbound-input",
  "unbound-math",
  "unbound-platform",
+ "unbound-text",
  "unbound-theme",
  "unbound-widgets",
  "unbound-world",
@@ -3087,6 +3094,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "cosmic-text",
+ "postcard 1.1.3",
  "rustc-hash",
  "serde",
  "swash",
@@ -3101,6 +3109,7 @@ name = "unbound-theme"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "unbound-math",
 ]
 
@@ -3134,7 +3143,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "toml 1.2.3+spec-1.1.0",
+ "toml 0.8.23",
  "unbound-settings",
  "url",
  "windows",
@@ -3153,6 +3162,7 @@ name = "unbound-widgets"
 version = "0.1.0"
 dependencies = [
  "accesskit",
+ "criterion",
  "rustc-hash",
  "serde",
  "slotmap",
@@ -3167,6 +3177,7 @@ dependencies = [
  "unbound-icons",
  "unbound-input",
  "unbound-math",
+ "unbound-platform",
  "unbound-text",
  "unbound-theme",
  "unbound-vector",
@@ -3179,6 +3190,7 @@ name = "unbound-workspace"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "unbound-input",
 ]
 
