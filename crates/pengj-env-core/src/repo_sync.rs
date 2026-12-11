@@ -523,10 +523,10 @@ fn validate_ref_in_staging(
 fn ensure_git_safe_directory(config_dir: &Path, executor: &dyn CommandExecutor) {
     let normalized = config_dir.to_string_lossy().replace('\\', "/");
     let check_sys = CommandInvocation::new("git", ["config", "--system", "--get-all", "safe.directory"]);
-    if let Ok(out) = executor.run(&check_sys) {
-        if out.stdout.lines().any(|l| l.trim() == normalized) {
-            return;
-        }
+    if let Ok(out) = executor.run(&check_sys)
+        && out.stdout.lines().any(|l| l.trim() == normalized)
+    {
+        return;
     }
     let add_sys = CommandInvocation::new(
         "git",
@@ -538,10 +538,10 @@ fn ensure_git_safe_directory(config_dir: &Path, executor: &dyn CommandExecutor) 
     // 非管理员环境降级到 --global
     let check_global =
         CommandInvocation::new("git", ["config", "--global", "--get-all", "safe.directory"]);
-    if let Ok(out) = executor.run(&check_global) {
-        if out.stdout.lines().any(|l| l.trim() == normalized) {
-            return;
-        }
+    if let Ok(out) = executor.run(&check_global)
+        && out.stdout.lines().any(|l| l.trim() == normalized)
+    {
+        return;
     }
     let _ = executor.run(&CommandInvocation::new(
         "git",
@@ -578,16 +578,16 @@ fn parse_porcelain_status(output: &str) -> (u32, u32, Vec<String>) {
 
     for line in output.lines() {
         if let Some(header) = line.strip_prefix("## ") {
-            if let Some(bracket_start) = header.find('[') {
-                if let Some(bracket_end) = header[bracket_start + 1..].find(']') {
-                    let meta = &header[bracket_start + 1..bracket_start + 1 + bracket_end];
-                    for part in meta.split(',') {
-                        let p = part.trim();
-                        if let Some(val) = p.strip_prefix("ahead ") {
-                            ahead = val.trim().parse().unwrap_or(0);
-                        } else if let Some(val) = p.strip_prefix("behind ") {
-                            behind = val.trim().parse().unwrap_or(0);
-                        }
+            if let Some(bracket_start) = header.find('[')
+                && let Some(bracket_end) = header[bracket_start + 1..].find(']')
+            {
+                let meta = &header[bracket_start + 1..bracket_start + 1 + bracket_end];
+                for part in meta.split(',') {
+                    let p = part.trim();
+                    if let Some(val) = p.strip_prefix("ahead ") {
+                        ahead = val.trim().parse().unwrap_or(0);
+                    } else if let Some(val) = p.strip_prefix("behind ") {
+                        behind = val.trim().parse().unwrap_or(0);
                     }
                 }
             }
