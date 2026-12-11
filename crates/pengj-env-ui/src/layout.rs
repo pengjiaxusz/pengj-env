@@ -275,6 +275,7 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         NavPage::Config => build_info_list_page(
             &mut b,
             &[
+                format!("Config Repo: {}", state.repo_status.summary),
                 format!("Config Dir: {}", state.config_overview.config_dir),
                 format!("State Dir: {}", state.config_overview.state_dir),
                 format!("Plan Items: {}", state.plan_items.len()),

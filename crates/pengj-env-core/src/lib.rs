@@ -11,6 +11,7 @@ pub mod ipc;
 pub mod log_rotator;
 pub mod pe_inspect;
 pub mod platform;
+pub mod repo_sync;
 pub mod runtime;
 pub mod shims;
 pub mod supervisor;

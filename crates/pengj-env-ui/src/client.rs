@@ -22,6 +22,10 @@ use pengj_env_core::env_sync::{
 use pengj_env_core::ipc::{IpcRequest, IpcResponse, default_ipc_endpoint, send_ipc_request};
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
+use pengj_env_core::repo_sync::{
+    DEFAULT_PUSH_COMMIT_MESSAGE, RepoStatusReport, RepoSyncReport, pull_repo, push_repo,
+    query_repo_status,
+};
 use pengj_env_core::shims::{ShimActionKind, SystemShimBackend, apply_shim_sync, discover_apps};
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::updater::{
@@ -157,6 +161,60 @@ pub struct ShimsPreviewView {
     pub warnings: Vec<String>,
 }
 
+/// 面向配置页的 GitHub 配置仓库状态视图（对应 `pengj-env repo status`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoStatusView {
+    pub is_git_repo: bool,
+    pub remote_url: Option<String>,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub dirty_count: usize,
+    pub ahead: u32,
+    pub behind: u32,
+    pub local_toml_exists: bool,
+    pub local_toml_ignored: bool,
+    pub summary: String,
+}
+
+impl From<RepoStatusReport> for RepoStatusView {
+    fn from(r: RepoStatusReport) -> Self {
+        Self {
+            is_git_repo: r.is_git_repo,
+            remote_url: r.remote_url,
+            branch: r.branch,
+            head_commit: r.head_commit,
+            dirty_count: r.dirty_files.len(),
+            ahead: r.ahead,
+            behind: r.behind,
+            local_toml_exists: r.local_toml_exists,
+            local_toml_ignored: r.local_toml_ignored,
+            summary: r.summary,
+        }
+    }
+}
+
+/// 面向配置页的 GitHub 配置仓库拉取或推送预览/结果视图（对应 `pengj-env repo pull|push`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSyncView {
+    pub action: String,
+    pub dry_run: bool,
+    pub summary: String,
+    pub validated_tasks: usize,
+    pub changed_files: Vec<String>,
+}
+
+impl From<RepoSyncReport> for RepoSyncView {
+    fn from(r: RepoSyncReport) -> Self {
+        Self {
+            action: r.action,
+            dry_run: r.dry_run,
+            summary: r.summary,
+            validated_tasks: r.validated_tasks,
+            changed_files: r.changed_files,
+        }
+    }
+}
+
 /// 聚合 `Agent` + `Service` 与本地只读配置后的完整快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AggregatedStatus {
@@ -173,6 +231,8 @@ pub struct AggregatedStatus {
     pub plan_items: Vec<PlanItemView>,
     #[serde(default)]
     pub doctor: DoctorSummary,
+    #[serde(default)]
+    pub repo_status: RepoStatusView,
 }
 
 /// 高层测试接缝 1：桌面客户端访问后台控制面与本机 CLI 能力的统一抽象。
@@ -248,6 +308,24 @@ pub trait ControlPlaneClient: Send + Sync {
     /// 预览或执行增量启动器同步（对应 `pengj-env shims sync`）。
     fn sync_shims(&self, _dry_run: bool) -> Result<ShimsPreviewView, String> {
         Err(String::from("shims sync is not supported by this client"))
+    }
+
+    /// 探测本机配置目录绑定的 GitHub 仓库状态（对应 `pengj-env repo status`）。
+    fn query_repo_status(&self) -> RepoStatusView {
+        RepoStatusView {
+            summary: String::from("Not bound to a Git repository"),
+            ..RepoStatusView::default()
+        }
+    }
+
+    /// 预览或执行安全拉取并热重载（对应 `pengj-env repo pull`）。
+    fn pull_repo(&self, _dry_run: bool) -> Result<RepoSyncView, String> {
+        Err(String::from("repo pull is not supported by this client"))
+    }
+
+    /// 预览或执行校验后提交推送（对应 `pengj-env repo push`）。
+    fn push_repo(&self, _dry_run: bool) -> Result<RepoSyncView, String> {
+        Err(String::from("repo push is not supported by this client"))
     }
 }
 
@@ -502,6 +580,7 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             bootstrap_status,
             plan_items,
             doctor,
+            repo_status: self.query_repo_status(),
         }
     }
 
@@ -615,6 +694,8 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             mode,
             dry_run,
             root_override: None,
+            config_dir: Some(self.config_dir.clone()),
+            state_dir: Some(self.state_dir.clone()),
         };
         let executor = SystemCommandExecutor;
         let report = match op {
@@ -844,6 +925,34 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             lines,
             warnings: report.plan.warnings,
         })
+    }
+
+    fn query_repo_status(&self) -> RepoStatusView {
+        let executor = SystemCommandExecutor;
+        RepoStatusView::from(query_repo_status(&self.config_dir, &executor))
+    }
+
+    fn pull_repo(&self, dry_run: bool) -> Result<RepoSyncView, String> {
+        let executor = SystemCommandExecutor;
+        let report =
+            pull_repo(&self.config_dir, dry_run, &executor).map_err(|e| e.to_string())?;
+        if !dry_run {
+            let _ = send_ipc_request(&self.agent_endpoint, &IpcRequest::Reload);
+            let _ = send_ipc_request(&self.service_endpoint, &IpcRequest::Reload);
+        }
+        Ok(RepoSyncView::from(report))
+    }
+
+    fn push_repo(&self, dry_run: bool) -> Result<RepoSyncView, String> {
+        let executor = SystemCommandExecutor;
+        let report = push_repo(
+            &self.config_dir,
+            DEFAULT_PUSH_COMMIT_MESSAGE,
+            dry_run,
+            &executor,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(RepoSyncView::from(report))
     }
 }
 

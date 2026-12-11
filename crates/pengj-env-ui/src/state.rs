@@ -14,7 +14,7 @@ use pengj_env_core::supervisor::TaskState;
 use crate::client::{
     AggregatedStatus, BootstrapPreviewView, BootstrapStepView, ConfigOverview, DoctorSummary,
     EnvSyncPreviewView, PlanItemView, ScopeConnectionState, ShimsPreviewView, TaskViewItem,
-    UpdateCheckView,
+    RepoStatusView, RepoSyncView, UpdateCheckView,
 };
 
 /// 桌面客户端八大主导航页（完整覆盖 CLI 全部功能域与 Win11 模块化设置系统）。
@@ -72,6 +72,8 @@ pub enum ConfirmAction {
     SelfUpdate,
     SyncEnv { scope: EnvScope },
     SyncShims,
+    PullRepo,
+    PushRepo,
 }
 
 impl ConfirmAction {
@@ -120,6 +122,8 @@ impl ConfirmAction {
             Self::SelfUpdate => "Click again to confirm atomic self-update",
             Self::SyncEnv { .. } => "Click again to confirm syncing environment variables",
             Self::SyncShims => "Click again to confirm syncing managed shims",
+            Self::PullRepo => "Click again to pull remote config repo and reload",
+            Self::PushRepo => "Click again to validate, commit, and push config repo",
         }
     }
 }
@@ -157,6 +161,8 @@ pub struct UiState {
     pub env_scope: EnvScope,
     pub env_preview: Option<EnvSyncPreviewView>,
     pub shims_preview: Option<ShimsPreviewView>,
+    pub repo_status: RepoStatusView,
+    pub repo_preview: Option<RepoSyncView>,
     pub pending_confirm: Option<ConfirmAction>,
     pub feedback: Option<FeedbackBanner>,
 }
@@ -198,6 +204,8 @@ impl Default for UiState {
             env_scope: EnvScope::All,
             env_preview: None,
             shims_preview: None,
+            repo_status: RepoStatusView::default(),
+            repo_preview: None,
             pending_confirm: None,
             feedback: None,
         }
@@ -234,6 +242,8 @@ pub enum UiAction {
     SetEnvScope(EnvScope),
     SetEnvPreview(EnvSyncPreviewView),
     SetShimsPreview(ShimsPreviewView),
+    SetRepoStatus(RepoStatusView),
+    SetRepoPreview(RepoSyncView),
     SetPendingConfirm(Option<ConfirmAction>),
     SetFeedback(FeedbackBanner),
     ClearFeedback,
@@ -314,6 +324,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             state.bootstrap_status = status.bootstrap_status;
             if !status.doctor.version.is_empty() || !status.doctor.backend.is_empty() {
                 state.doctor = status.doctor;
+            state.repo_status = status.repo_status;
             }
 
             // 若当前选中任务为空或已消失，自动选中首个可见任务便于无缝查看日志
@@ -341,6 +352,8 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         }
         UiAction::SetEnvPreview(preview) => state.env_preview = Some(preview),
         UiAction::SetShimsPreview(preview) => state.shims_preview = Some(preview),
+        UiAction::SetRepoStatus(status) => state.repo_status = status,
+        UiAction::SetRepoPreview(preview) => state.repo_preview = Some(preview),
         UiAction::SetPendingConfirm(confirm) => state.pending_confirm = confirm,
         UiAction::SetFeedback(banner) => state.feedback = Some(banner),
         UiAction::ClearFeedback => state.feedback = None,
@@ -525,6 +538,7 @@ mod tests {
             bootstrap_status: None,
             plan_items: Vec::new(),
             doctor: DoctorSummary::default(),
+            repo_status: RepoStatusView::default(),
         }
     }
 

@@ -30,6 +30,10 @@ use pengj_env_core::ipc::{
 };
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
+use pengj_env_core::repo_sync::{
+    DEFAULT_PUSH_COMMIT_MESSAGE, DEFAULT_REPO_BRANCH, RepoStatusReport, RepoSyncReport, bind_repo,
+    pull_repo, push_repo, query_repo_status,
+};
 use pengj_env_core::runtime::AgentRuntime;
 use pengj_env_core::shims::{
     DiscoveryReport, ShimActionKind, ShimSyncReport, SystemShimBackend, apply_shim_sync,
@@ -161,6 +165,30 @@ enum Command {
         dry_run: bool,
         json: bool,
     },
+    RepoStatus {
+        config_dir: Option<PathBuf>,
+        json: bool,
+    },
+    RepoBind {
+        target: String,
+        branch: String,
+        config_dir: Option<PathBuf>,
+        dry_run: bool,
+        json: bool,
+    },
+    RepoPull {
+        config_dir: Option<PathBuf>,
+        dry_run: bool,
+        reload: bool,
+        ipc: Option<String>,
+        json: bool,
+    },
+    RepoPush {
+        message: String,
+        config_dir: Option<PathBuf>,
+        dry_run: bool,
+        json: bool,
+    },
     Doctor,
 }
 
@@ -246,8 +274,169 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
         "self" => parse_self_subcommand(rest),
         "env" => parse_env_subcommand(rest),
         "shims" => parse_shims_subcommand(rest),
+        "repo" => parse_repo_subcommand(rest),
         "doctor" => Ok(Command::Doctor),
         other => Err(format!("unknown subcommand: {other}")),
+    }
+}
+
+
+/// 解析 `pengj-env repo <status|bind|pull|push>` 子命令参数。
+fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
+    let Some(&sub) = args.first() else {
+        return Err(String::from(
+            "repo requires a subcommand: status, bind, pull, or push",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "status" => {
+            let (config_dir, json) = parse_config_and_json_flags(rest)?;
+            Ok(Command::RepoStatus { config_dir, json })
+        }
+        "bind" => {
+            let mut target: Option<String> = None;
+            let mut branch = String::from(DEFAULT_REPO_BRANCH);
+            let mut config_dir = None;
+            let mut dry_run = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--branch" | "-b" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--branch requires a branch name"))?;
+                        branch = (*val).to_owned();
+                        i += 2;
+                    }
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag: {other}"));
+                    }
+                    positional => {
+                        if target.is_some() {
+                            return Err(format!("unexpected argument: {positional}"));
+                        }
+                        target = Some((*positional).to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            let target = target.ok_or_else(|| {
+                String::from("repo bind requires `<owner/repo>` or a Git URL")
+            })?;
+            Ok(Command::RepoBind {
+                target,
+                branch,
+                config_dir,
+                dry_run,
+                json,
+            })
+        }
+        "pull" => {
+            let mut config_dir = None;
+            let mut dry_run = false;
+            let mut reload = true;
+            let mut ipc = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--ipc" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                        ipc = Some((*val).to_owned());
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--no-reload" => {
+                        reload = false;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag: {other}")),
+                }
+            }
+            Ok(Command::RepoPull {
+                config_dir,
+                dry_run,
+                reload,
+                ipc,
+                json,
+            })
+        }
+        "push" => {
+            let mut message = String::from(DEFAULT_PUSH_COMMIT_MESSAGE);
+            let mut config_dir = None;
+            let mut dry_run = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "-m" | "--message" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--message requires a commit message"))?;
+                        message = (*val).to_owned();
+                        i += 2;
+                    }
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag: {other}")),
+                }
+            }
+            Ok(Command::RepoPush {
+                message,
+                config_dir,
+                dry_run,
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown repo subcommand `{other}` (expected: status, bind, pull, push)"
+        )),
     }
 }
 
@@ -1321,6 +1510,8 @@ fn execute(command: Command) -> Result<String, String> {
                 mode,
                 dry_run,
                 root_override: root,
+                config_dir: None,
+                state_dir: None,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -1339,6 +1530,8 @@ fn execute(command: Command) -> Result<String, String> {
                 mode,
                 dry_run,
                 root_override: root,
+                config_dir: None,
+                state_dir: None,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -1362,6 +1555,8 @@ fn execute(command: Command) -> Result<String, String> {
                 mode,
                 dry_run,
                 root_override: root,
+                config_dir: None,
+                state_dir: None,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -1380,6 +1575,8 @@ fn execute(command: Command) -> Result<String, String> {
                 mode,
                 dry_run,
                 root_override: root,
+                config_dir: None,
+                state_dir: None,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -1575,6 +1772,57 @@ fn execute(command: Command) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
             format_shims_report(&report, json)
         }
+        Command::RepoStatus { config_dir, json } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let executor = SystemCommandExecutor;
+            let report = query_repo_status(&cfg_dir, &executor);
+            format_repo_status(&report, json)
+        }
+        Command::RepoBind {
+            target,
+            branch,
+            config_dir,
+            dry_run,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let executor = SystemCommandExecutor;
+            let report = bind_repo(&cfg_dir, &target, &branch, dry_run, &executor)
+                .map_err(|e| e.to_string())?;
+            format_repo_sync(&report, json)
+        }
+        Command::RepoPull {
+            config_dir,
+            dry_run,
+            reload,
+            ipc,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let executor = SystemCommandExecutor;
+            let report = pull_repo(&cfg_dir, dry_run, &executor).map_err(|e| e.to_string())?;
+            if reload && !dry_run {
+                let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
+                let _ = send_ipc_request(&endpoint, &IpcRequest::Reload);
+                let svc_ep = default_ipc_endpoint("service");
+                if svc_ep != endpoint {
+                    let _ = send_ipc_request(&svc_ep, &IpcRequest::Reload);
+                }
+            }
+            format_repo_sync(&report, json)
+        }
+        Command::RepoPush {
+            message,
+            config_dir,
+            dry_run,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let executor = SystemCommandExecutor;
+            let report = push_repo(&cfg_dir, &message, dry_run, &executor)
+                .map_err(|e| e.to_string())?;
+            format_repo_sync(&report, json)
+        }
         Command::Doctor => Ok(format!(
             "doctor ok: backend={} config_dir={} state_dir={}",
             backend.name(),
@@ -1582,6 +1830,34 @@ fn execute(command: Command) -> Result<String, String> {
             paths.state_dir.display()
         )),
     }
+}
+
+/// 格式化 `pengj-env repo status` 输出。
+fn format_repo_status(report: &RepoStatusReport, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let mut lines = vec![format!("repo status: {}", report.summary)];
+    lines.push(format!("  config_dir: {}", report.config_dir.display()));
+    if let Some(remote) = &report.remote_url {
+        lines.push(format!("  remote: {remote}"));
+    }
+    lines.push(format!(
+        "  local.toml: exists={} ignored={}",
+        report.local_toml_exists, report.local_toml_ignored
+    ));
+    if !report.dirty_files.is_empty() {
+        lines.push(format!("  dirty: {}", report.dirty_files.join(", ")));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// 格式化 `pengj-env repo bind/pull/push` 输出。
+fn format_repo_sync(report: &RepoSyncReport, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    Ok(report.summary.clone())
 }
 
 /// 按平台查找与 `pengj-env` 同目录的独立桌面二进制 `pengj-env-gui`，找不到时回退 PATH 名称。
@@ -2478,5 +2754,45 @@ output_dir = "{}"
         })
         .expect("env import succeeds");
         assert!(imported.contains("FOO = 'bar'"));
+    }
+
+    #[test]
+    fn parse_repo_subcommands_cover_status_bind_pull_push() {
+        assert_eq!(
+            parse_command(&["repo", "status", "--json"]).unwrap(),
+            Command::RepoStatus {
+                config_dir: None,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_command(&["repo", "bind", "pengjiaxusz/pengj-env-config", "--dry-run"]).unwrap(),
+            Command::RepoBind {
+                target: String::from("pengjiaxusz/pengj-env-config"),
+                branch: String::from("main"),
+                config_dir: None,
+                dry_run: true,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_command(&["repo", "pull", "--dry-run", "--no-reload"]).unwrap(),
+            Command::RepoPull {
+                config_dir: None,
+                dry_run: true,
+                reload: false,
+                ipc: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_command(&["repo", "push", "-m", "chore: sync"]).unwrap(),
+            Command::RepoPush {
+                message: String::from("chore: sync"),
+                config_dir: None,
+                dry_run: false,
+                json: false,
+            }
+        );
     }
 }

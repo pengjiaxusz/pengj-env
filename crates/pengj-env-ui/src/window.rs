@@ -91,6 +91,8 @@ enum WorkerUpdate {
     UpdatePreview(String),
     EnvPreview(EnvSyncPreviewView),
     ShimsPreview(ShimsPreviewView),
+    RepoStatus(RepoStatusView),
+    RepoPreview(RepoSyncView),
     Feedback(FeedbackBanner),
 }
 
@@ -148,6 +150,15 @@ enum WorkerCommand {
     ScanShims,
     SyncShims {
         dry_run: bool,
+    },
+    RefreshRepoStatus,
+    PullRepo {
+        dry_run: bool,
+        log_limit: usize,
+    },
+    PushRepo {
+        dry_run: bool,
+        log_limit: usize,
     },
 }
 
@@ -394,6 +405,18 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             ConfirmAction::SyncShims => {
                 self.dispatch_worker_command(WorkerCommand::SyncShims { dry_run: false });
             }
+            ConfirmAction::PullRepo => {
+                self.dispatch_worker_command(WorkerCommand::PullRepo {
+                    dry_run: false,
+                    log_limit: self.state.log_limit,
+                });
+            }
+            ConfirmAction::PushRepo => {
+                self.dispatch_worker_command(WorkerCommand::PushRepo {
+                    dry_run: false,
+                    log_limit: self.state.log_limit,
+                });
+            }
         }
     }
 
@@ -521,6 +544,17 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             HitAction::ValidateConfig => {
                 self.dispatch_worker_command(WorkerCommand::ValidateConfig);
             }
+            HitAction::RefreshRepoStatus => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::RefreshRepoStatus);
+            }
+            HitAction::PreviewRepoPull => {
+                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
+                self.dispatch_worker_command(WorkerCommand::PullRepo {
+                    dry_run: true,
+                    log_limit: self.state.log_limit,
+                });
+            }
             HitAction::SetBootstrapMode(mode) => {
                 reduce(&mut self.state, UiAction::SetBootstrapMode(mode));
                 if let Some(c) = ctx {
@@ -599,6 +633,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
                 WorkerUpdate::ShimsPreview(preview) => {
                     reduce(&mut self.state, UiAction::SetShimsPreview(preview));
+                }
+                WorkerUpdate::RepoStatus(status) => {
+                    reduce(&mut self.state, UiAction::SetRepoStatus(status));
+                }
+                WorkerUpdate::RepoPreview(preview) => {
+                    reduce(&mut self.state, UiAction::SetRepoPreview(preview));
                 }
                 WorkerUpdate::Feedback(banner) => {
                     reduce(&mut self.state, UiAction::SetFeedback(banner));
@@ -902,6 +942,49 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                                 let _ = updates_tx.send(WorkerUpdate::ShimsPreview(preview));
                                 let _ = updates_tx
                                     .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::RefreshRepoStatus) => {
+                        let status = client.query_repo_status();
+                        let msg = format!("Repo status: {}", status.summary);
+                        let _ = updates_tx.send(WorkerUpdate::RepoStatus(status));
+                        let _ = updates_tx.send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::PullRepo { dry_run, log_limit }) => {
+                        match client.pull_repo(dry_run) {
+                            Ok(preview) => {
+                                let msg = preview.summary.clone();
+                                let _ = updates_tx.send(WorkerUpdate::RepoPreview(preview));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                                if !dry_run {
+                                    push_refresh(None, log_limit);
+                                }
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::PushRepo { dry_run, log_limit }) => {
+                        match client.push_repo(dry_run) {
+                            Ok(preview) => {
+                                let msg = preview.summary.clone();
+                                let _ = updates_tx.send(WorkerUpdate::RepoPreview(preview));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
+                                if !dry_run {
+                                    push_refresh(None, log_limit);
+                                }
                             }
                             Err(err) => {
                                 let _ = updates_tx
