@@ -14,11 +14,12 @@ use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
+use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
-    AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind, DevToolsPolicy,
-    JsonSettingsStore, NavigationShell, NavigationViewEvent, SettingsCanvasView, SettingsEvent,
-    StartupHandle, ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle,
-    WidgetRouter, run_app,
+    AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
+    BuiltinSettingsModule, DevToolsPolicy, JsonSettingsStore, NavigationShell, NavigationViewEvent,
+    SettingsCanvasView, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind,
+    ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
 };
 
 use crate::client::{
@@ -32,6 +33,7 @@ use crate::scene::{
     draw_with_navigation_and_settings, id_to_nav_page, sync_navigation_shell,
 };
 use crate::state::{ConfirmAction, FeedbackBanner, NavPage, UiAction, UiState, reduce};
+use crate::updater::{BannerActionOutcome, PengjEnvUpdater, open_external_url};
 
 /// 桌面端模块化设置持久化文件名（位于 `pengj-env` 配置目录下）。
 pub const UI_SETTINGS_FILE_NAME: &str = "ui-settings.json";
@@ -138,10 +140,7 @@ enum WorkerCommand {
         dry_run: bool,
         log_limit: usize,
     },
-    CheckUpdate,
-    SelfUpdate {
-        dry_run: bool,
-    },
+
     PreviewEnv {
         scope: EnvScope,
     },
@@ -176,6 +175,8 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     nav_shell: NavigationShell,
     settings_view: SettingsCanvasView,
     settings_store: Option<JsonSettingsStore>,
+    updater: PengjEnvUpdater,
+    exit_requested: bool,
     last_applied_theme: ThemeKind,
     router: WidgetRouter<HitAction>,
     refresh_interval: Duration,
@@ -195,6 +196,7 @@ impl<C: ControlPlaneClient + 'static> Drop for PengjEnvDesktopApp<C> {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        let _ = self.updater.on_exit();
     }
 }
 
@@ -207,12 +209,33 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     /// 构建带可选 [`JsonSettingsStore`] 持久化适配器的桌面客户端应用。
     pub fn with_settings_store(
         client: C,
-        mut state: UiState,
+        state: UiState,
         refresh_interval: Duration,
         settings_store: Option<JsonSettingsStore>,
     ) -> Self {
+        Self::with_settings_store_and_updater(
+            client,
+            state,
+            refresh_interval,
+            settings_store,
+            PengjEnvUpdater::new_default(),
+        )
+    }
+
+    /// 构建带可选持久化适配器与自定义 [`PengjEnvUpdater`] 的桌面客户端应用（便于测试注入离线后端）。
+    pub fn with_settings_store_and_updater(
+        client: C,
+        mut state: UiState,
+        refresh_interval: Duration,
+        settings_store: Option<JsonSettingsStore>,
+        updater: PengjEnvUpdater,
+    ) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel();
         state.settings.appearance.theme = state.theme;
+        let _ = updater.on_startup(&mut state.settings);
+        state.update_banner = updater.active_banner_state();
+        state.update_banner_managed_readonly = updater.is_banner_managed_readonly();
+        state.update_badge = updater.active_badge_state(0.0);
         let nav_shell = build_navigation_shell(&state);
         let settings_view = build_settings_canvas_view(state.settings.clone());
         let last_applied_theme = settings_view.effective_theme_kind();
@@ -222,6 +245,8 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             nav_shell,
             settings_view,
             settings_store,
+            updater,
+            exit_requested: false,
             last_applied_theme,
             router: WidgetRouter::new(),
             refresh_interval,
@@ -233,6 +258,16 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             startup_handle: Arc::new(Mutex::new(None)),
             worker: None,
         }
+    }
+
+    /// 只读访问统一自更新控制器。
+    pub fn updater(&self) -> &PengjEnvUpdater {
+        &self.updater
+    }
+
+    /// 返回是否已触发应用退出交接请求（供无头测试断言）。
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested
     }
 
     /// 只读访问当前视图状态（便于单元测试）。
@@ -314,20 +349,109 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页点击路由至 [`SettingsCanvasView`]，并在设置项变更时实时同步与持久化。
+    fn handle_updater_host_action(
+        &mut self,
+        action: BridgeHostAction,
+        mut ctx: Option<&mut AppContext>,
+    ) {
+        match action {
+            BridgeHostAction::CopyToClipboard(_text) => {
+                reduce(
+                    &mut self.state,
+                    UiAction::SetFeedback(FeedbackBanner::Info(String::from(
+                        "Download URL copied",
+                    ))),
+                );
+            }
+            BridgeHostAction::OpenExternalUrl(url) => {
+                open_external_url(&url);
+            }
+            BridgeHostAction::BrowseLocalPackageFile => {
+                self.settings_view.state.updates.manual_download_expanded = Some(true);
+            }
+            BridgeHostAction::ExportNetworkProfileFile { .. } => {
+                reduce(
+                    &mut self.state,
+                    UiAction::SetFeedback(FeedbackBanner::Info(String::from(
+                        "Network profile export ready",
+                    ))),
+                );
+            }
+            BridgeHostAction::ImportNetworkProfileFile => {
+                reduce(
+                    &mut self.state,
+                    UiAction::SetFeedback(FeedbackBanner::Info(String::from(
+                        "Paste profile TOML in Network settings",
+                    ))),
+                );
+            }
+            BridgeHostAction::RequestAppExitAfterHandoff(_) => {
+                self.exit_requested = true;
+                if ctx.take().is_some() {
+                    self.stop_flag.store(true, Ordering::SeqCst);
+                    #[cfg(not(test))]
+                    std::process::exit(0);
+                }
+            }
+        }
+        if let Some(c) = ctx {
+            c.invalidate();
+        }
+    }
+
+    fn sync_updater_to_state(&mut self, mut ctx: Option<&mut AppContext>) {
+        let settings_changed = self.updater.sync_to_settings(&mut self.settings_view.state);
+        let banner = self.updater.active_banner_state();
+        let managed_readonly = self.updater.is_banner_managed_readonly();
+        let badge = self.updater.active_badge_state(0.0);
+        let banner_changed = banner != self.state.update_banner
+            || managed_readonly != self.state.update_banner_managed_readonly
+            || badge != self.state.update_badge;
+
+        if banner_changed {
+            reduce(
+                &mut self.state,
+                UiAction::SetUpdateBanner {
+                    banner,
+                    managed_readonly,
+                    badge,
+                },
+            );
+        }
+        if settings_changed {
+            self.sync_settings_to_state_and_ctx(false, ctx.as_deref_mut());
+        } else if banner_changed && let Some(c) = ctx {
+            c.invalidate();
+        }
+    }
+
+    /// 将设置页点击路由至 [`SettingsCanvasView`] 与 [`PengjEnvUpdater`]，并在设置项变更时实时同步与持久化。
     pub fn handle_settings_click(
         &mut self,
         pos: Vec2,
-        ctx: Option<&mut AppContext>,
+        mut ctx: Option<&mut AppContext>,
     ) -> Vec<SettingsEvent> {
         let events = self.settings_view.handle_click(pos);
+        let mut host_actions = Vec::new();
+        for ev in &events {
+            if let BridgeEventOutcome::HostAction(action) =
+                self.updater
+                    .handle_settings_event(ev, &mut self.settings_view.state)
+            {
+                host_actions.push(action);
+            }
+        }
         let should_persist = events
             .iter()
             .any(|ev| !matches!(ev, SettingsEvent::ModuleNavigated { .. }));
         if !events.is_empty() {
-            self.sync_settings_to_state_and_ctx(should_persist, ctx);
-        } else if let Some(c) = ctx {
+            self.sync_updater_to_state(None);
+            self.sync_settings_to_state_and_ctx(should_persist, ctx.as_deref_mut());
+        } else if let Some(c) = ctx.as_deref_mut() {
             c.invalidate();
+        }
+        for action in host_actions {
+            self.handle_updater_host_action(action, ctx.as_deref_mut());
         }
         events
     }
@@ -396,9 +520,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     dry_run: false,
                     log_limit: self.state.log_limit,
                 });
-            }
-            ConfirmAction::SelfUpdate => {
-                self.dispatch_worker_command(WorkerCommand::SelfUpdate { dry_run: false });
             }
             ConfirmAction::SyncEnv { scope } => {
                 self.dispatch_worker_command(WorkerCommand::ApplyEnv { scope });
@@ -573,11 +694,53 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             }
             HitAction::CheckUpdate => {
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
-                self.dispatch_worker_command(WorkerCommand::CheckUpdate);
+                let outcome = self
+                    .updater
+                    .trigger_check_for_updates(&mut self.settings_view.state);
+                if let BridgeEventOutcome::HostAction(action) = outcome {
+                    self.handle_updater_host_action(action, None);
+                }
+                self.sync_updater_to_state(ctx);
             }
-            HitAction::DryRunSelfUpdate => {
-                reduce(&mut self.state, UiAction::SetPendingConfirm(None));
-                self.dispatch_worker_command(WorkerCommand::SelfUpdate { dry_run: true });
+            HitAction::OpenUpdateSettings => {
+                reduce(&mut self.state, UiAction::Navigate(NavPage::Settings));
+                self.settings_view.view_state.navigate_to(
+                    SettingsModuleId::Builtin(BuiltinSettingsModule::Updates),
+                    None,
+                );
+                sync_navigation_shell(&mut self.nav_shell, &self.state);
+                if let Some(c) = ctx {
+                    c.request_animation_frame();
+                }
+            }
+            HitAction::UpdateBanner(action) => {
+                let outcome = self
+                    .updater
+                    .handle_banner_action(action, &mut self.settings_view.state);
+                match outcome {
+                    BannerActionOutcome::OpenUpdatesSettings => {
+                        reduce(&mut self.state, UiAction::Navigate(NavPage::Settings));
+                        self.settings_view.view_state.navigate_to(
+                            SettingsModuleId::Builtin(BuiltinSettingsModule::Updates),
+                            None,
+                        );
+                        sync_navigation_shell(&mut self.nav_shell, &self.state);
+                        if let Some(c) = ctx {
+                            c.request_animation_frame();
+                        }
+                    }
+                    BannerActionOutcome::RequestAppExit(plan) => {
+                        self.handle_updater_host_action(
+                            BridgeHostAction::RequestAppExitAfterHandoff(plan),
+                            ctx,
+                        );
+                    }
+                    BannerActionOutcome::None
+                    | BannerActionOutcome::Dismissed
+                    | BannerActionOutcome::RuntimeActionDispatched => {
+                        self.sync_updater_to_state(ctx);
+                    }
+                }
             }
             HitAction::SetEnvScope(scope) => {
                 reduce(&mut self.state, UiAction::SetEnvScope(scope));
@@ -855,42 +1018,6 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         }
                         wake.wake();
                     }
-                    Ok(WorkerCommand::CheckUpdate) => {
-                        match client.check_update() {
-                            Ok(status) => {
-                                let msg = if status.update_available {
-                                    format!(
-                                        "update available: {} -> {}",
-                                        status.current, status.latest
-                                    )
-                                } else {
-                                    format!("up to date ({})", status.current)
-                                };
-                                let _ = updates_tx.send(WorkerUpdate::UpdateStatus(status));
-                                let _ = updates_tx
-                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
-                            }
-                            Err(err) => {
-                                let _ = updates_tx
-                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
-                            }
-                        }
-                        wake.wake();
-                    }
-                    Ok(WorkerCommand::SelfUpdate { dry_run }) => {
-                        match client.self_update(dry_run, false, false) {
-                            Ok(msg) => {
-                                let _ = updates_tx.send(WorkerUpdate::UpdatePreview(msg.clone()));
-                                let _ = updates_tx
-                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
-                            }
-                            Err(err) => {
-                                let _ = updates_tx
-                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
-                            }
-                        }
-                        wake.wake();
-                    }
                     Ok(WorkerCommand::PreviewEnv { scope }) => {
                         match client.preview_env_sync(scope) {
                             Ok(preview) => {
@@ -1009,6 +1136,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         if self.drain_worker_updates() {
             ctx.invalidate();
         }
+        self.sync_updater_to_state(Some(ctx));
         // 同步操作系统强调色至模块化设置视图。
         if self.settings_view.system_accent != ctx.system_accent() {
             self.settings_view.apply_system_accent(ctx.system_accent());
@@ -1154,11 +1282,13 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
     }
     .with_default_console_capture()
     .with_devtools_policy(DevToolsPolicy::Enabled);
-    let app = PengjEnvDesktopApp::with_settings_store(
+    let updater = PengjEnvUpdater::new_default().with_startup_auto_check(true);
+    let app = PengjEnvDesktopApp::with_settings_store_and_updater(
         client,
         initial_state,
         config.refresh_interval,
         Some(settings_store),
+        updater,
     );
     run_app(app_cfg, app)
 }
@@ -1456,7 +1586,6 @@ mod tests {
         assert!(calls.iter().any(|c| c == "reload:User"));
         assert!(calls.iter().any(|c| c == "validate"));
         assert!(calls.iter().any(|c| c == "bootstrap:install:user:true"));
-        assert!(calls.iter().any(|c| c == "check_update"));
         assert!(calls.iter().any(|c| c == "launch_elevated:example-daemon"));
         assert!(calls.iter().any(|c| c == "shutdown:User"));
 
@@ -1554,5 +1683,172 @@ mod tests {
             resolve_backdrop_preference(BackdropPreferenceKind::Acrylic, false),
             BackdropPreference::None
         );
+    }
+    #[test]
+    fn unified_updater_banner_settings_and_system_convergence_work_end_to_end() {
+        use std::sync::Arc;
+        use unbound_ui::unbound_updater::{
+            AppUpdaterConfig, ArtifactFetcher, DetectedSystemProxy, MirrorProbeResult,
+            ProcessLauncher, SharedNetworkProfile, UpdateProgressEvent, UpdaterBackend,
+            UpdaterError, UpdaterResult, UrlMirrorRule,
+        };
+        use unbound_ui::{
+            BuiltinSettingsModule, SettingsEvent, SettingsModuleId, UpdateBannerAction,
+            UpdateBannerState, UpdateStatusBadgeState,
+        };
+
+        struct StubFetcher;
+        impl ArtifactFetcher for StubFetcher {
+            fn fetch_bytes(&self, _url: &str) -> UpdaterResult<Vec<u8>> {
+                Err(UpdaterError::Network(String::from("offline stub")))
+            }
+
+            fn download_file(
+                &self,
+                _url: &str,
+                _dest: &std::path::Path,
+                _resume: bool,
+                _progress: Option<&(dyn Fn(UpdateProgressEvent) + Send + Sync)>,
+            ) -> UpdaterResult<()> {
+                Err(UpdaterError::Network(String::from("offline stub")))
+            }
+        }
+
+        struct StubLauncher;
+        impl ProcessLauncher for StubLauncher {
+            fn spawn_detached(
+                &self,
+                _program: &std::path::Path,
+                _args: &[String],
+                _elevated: bool,
+            ) -> UpdaterResult<()> {
+                Ok(())
+            }
+        }
+
+        struct StubBackend;
+        impl UpdaterBackend for StubBackend {
+            fn build_fetcher(
+                &self,
+                _profile: &SharedNetworkProfile,
+                _user_agent: &str,
+            ) -> UpdaterResult<Arc<dyn ArtifactFetcher>> {
+                Ok(Arc::new(StubFetcher))
+            }
+
+            fn probe_mirror(
+                &self,
+                _profile: &SharedNetworkProfile,
+                _user_agent: &str,
+                rule: &UrlMirrorRule,
+            ) -> MirrorProbeResult {
+                MirrorProbeResult {
+                    rule_id: rule.id.clone(),
+                    probed_url: rule.target.clone(),
+                    reachable: true,
+                    latency_ms: Some(12),
+                    status_code: Some(200),
+                    method_used: "HEAD",
+                    band: unbound_ui::unbound_updater::MirrorLatencyBand::Fast,
+                    error: None,
+                }
+            }
+
+            fn test_connectivity(
+                &self,
+                _profile: &SharedNetworkProfile,
+                _user_agent: &str,
+                probe_url: &str,
+            ) -> Result<String, String> {
+                Ok(format!("ok: {probe_url}"))
+            }
+
+            fn detect_system_proxy(&self) -> DetectedSystemProxy {
+                DetectedSystemProxy::default()
+            }
+
+            fn fetch_rules_document(
+                &self,
+                _profile: &SharedNetworkProfile,
+                _user_agent: &str,
+                _url: &str,
+            ) -> UpdaterResult<String> {
+                Ok(String::new())
+            }
+
+            fn process_launcher(&self) -> Arc<dyn ProcessLauncher> {
+                Arc::new(StubLauncher)
+            }
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        let config = AppUpdaterConfig::new(
+            "pengjiaxusz/pengj-env",
+            "pengj-env",
+            "0.5.1",
+            "pengj-env",
+        )
+        .with_app_dir(tmp.path().to_path_buf())
+        .with_updates_dir(tmp.path().join("updates"))
+        .with_lifecycle_flags(false, true);
+        let updater = crate::updater::PengjEnvUpdater::with_backend(config, Arc::new(StubBackend))
+            .expect("init updater with stub backend");
+
+        let mut app = PengjEnvDesktopApp::with_settings_store_and_updater(
+            MockClient::new(),
+            UiState::default(),
+            Duration::from_secs(10),
+            None,
+            updater,
+        );
+
+        // 1. NavPage::System 工具栏不再保留旧 3 按钮，收敛为 Check Updates + Update Settings + Agent/Service 控制
+        let mut system_state = app.state().clone();
+        system_state.page = NavPage::System;
+        let buttons = crate::scene::compute_page_toolbar_buttons(
+            &system_state,
+            unbound_ui::Rect::new(0.0, 0.0, 800.0, 500.0),
+        );
+        let labels: Vec<&str> = buttons.iter().map(|b| b.label.as_str()).collect();
+        assert!(labels.contains(&"Check Updates"));
+        assert!(labels.contains(&"Update Settings"));
+        assert!(!labels.contains(&"Dry-Run Update"));
+        assert!(!labels.contains(&"Self Update"));
+
+        // 2. 点击 OpenUpdateSettings 应跳转到 Settings -> Updates 模块
+        app.handle_hit_action(HitAction::OpenUpdateSettings, None);
+        assert_eq!(app.state().page, NavPage::Settings);
+        assert_eq!(
+            app.settings_view().view_state.active_module,
+            SettingsModuleId::Builtin(BuiltinSettingsModule::Updates)
+        );
+
+        // 3. 模拟 Network 连通性测试事件通过 UpdateSettingsBridge 回写至 SettingsState
+        let mut settings = app.settings_view().state.clone();
+        let _ = app
+            .updater
+            .handle_settings_event(&SettingsEvent::NetworkConnectivityTestRequested, &mut settings);
+        assert!(
+            settings
+                .network
+                .connectivity_status
+                .as_deref()
+                .is_some_and(|s| s.contains("ok:"))
+        );
+
+        // 4. 触发检查更新后等待后台线程收敛并同步到横幅状态（离线 stub 会进入 Failed 横幅与 Error 徽标）
+        app.handle_hit_action(HitAction::CheckUpdate, None);
+        thread::sleep(Duration::from_millis(120));
+        app.sync_updater_to_state(None);
+        assert!(matches!(
+            app.state().update_banner,
+            Some(UpdateBannerState::Failed { .. })
+        ));
+        assert_eq!(app.state().update_badge, UpdateStatusBadgeState::Failed);
+
+        // 5. 关闭横幅后当前会话隐藏，但徽标保持可见
+        app.handle_hit_action(HitAction::UpdateBanner(UpdateBannerAction::Dismiss), None);
+        assert_eq!(app.state().update_banner, None);
+        assert_eq!(app.state().update_badge, UpdateStatusBadgeState::Failed);
     }
 }

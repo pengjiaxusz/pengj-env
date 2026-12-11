@@ -195,6 +195,24 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         b.close();
     }
 
+    if let (Some(ub_rect), Some(_banner)) =
+        (content_layout.update_banner_rect, &state.update_banner)
+    {
+        b.open(NodeKind::Container, ub_rect, "UpdateBanner");
+        let ub_text = inset_rect(ub_rect, 16.0, 8.0);
+        b.open(
+            NodeKind::Text {
+                ink: ub_text,
+                ellipsis: true,
+            },
+            ub_text,
+            "Update Banner",
+        );
+        b.set_text_colors(colors.text_primary, colors.card_bg);
+        b.close();
+        b.close();
+    }
+
     if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
     {
         let msg = match feedback {

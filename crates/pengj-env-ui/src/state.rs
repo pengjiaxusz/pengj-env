@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use unbound_ui::widgets::terminal_view::{ConsoleBuffer, LogLevel, LogStream, TerminalViewState};
-use unbound_ui::{SettingsState, ThemePreference};
+use unbound_ui::{SettingsState, ThemePreference, UpdateBannerState, UpdateStatusBadgeState};
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::{BootstrapMode, BootstrapStatusReport};
@@ -69,7 +69,6 @@ pub enum ConfirmAction {
     UninstallBootstrap { mode: BootstrapMode },
     StartBootstrap { mode: BootstrapMode },
     StopBootstrap { mode: BootstrapMode },
-    SelfUpdate,
     SyncEnv { scope: EnvScope },
     SyncShims,
     PullRepo,
@@ -119,7 +118,6 @@ impl ConfirmAction {
             Self::StopBootstrap {
                 mode: BootstrapMode::Both,
             } => "Click again to stop User + System bootstrap",
-            Self::SelfUpdate => "Click again to confirm atomic self-update",
             Self::SyncEnv { .. } => "Click again to confirm syncing environment variables",
             Self::SyncShims => "Click again to confirm syncing managed shims",
             Self::PullRepo => "Click again to pull remote config repo and reload",
@@ -158,6 +156,9 @@ pub struct UiState {
     pub validation_summary: Option<String>,
     pub update_status: Option<UpdateCheckView>,
     pub update_preview: Option<String>,
+    pub update_banner: Option<UpdateBannerState>,
+    pub update_banner_managed_readonly: bool,
+    pub update_badge: UpdateStatusBadgeState,
     pub env_scope: EnvScope,
     pub env_preview: Option<EnvSyncPreviewView>,
     pub shims_preview: Option<ShimsPreviewView>,
@@ -201,6 +202,9 @@ impl Default for UiState {
             validation_summary: None,
             update_status: None,
             update_preview: None,
+            update_banner: None,
+            update_banner_managed_readonly: false,
+            update_badge: UpdateStatusBadgeState::Hidden,
             env_scope: EnvScope::All,
             env_preview: None,
             shims_preview: None,
@@ -239,6 +243,11 @@ pub enum UiAction {
     SetBootstrapPreview(BootstrapPreviewView),
     SetUpdateStatus(UpdateCheckView),
     SetUpdatePreview(String),
+    SetUpdateBanner {
+        banner: Option<UpdateBannerState>,
+        managed_readonly: bool,
+        badge: UpdateStatusBadgeState,
+    },
     SetEnvScope(EnvScope),
     SetEnvPreview(EnvSyncPreviewView),
     SetShimsPreview(ShimsPreviewView),
@@ -346,6 +355,15 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         UiAction::SetBootstrapPreview(preview) => state.bootstrap_preview = Some(preview),
         UiAction::SetUpdateStatus(update) => state.update_status = Some(update),
         UiAction::SetUpdatePreview(preview) => state.update_preview = Some(preview),
+        UiAction::SetUpdateBanner {
+            banner,
+            managed_readonly,
+            badge,
+        } => {
+            state.update_banner = banner;
+            state.update_banner_managed_readonly = managed_readonly;
+            state.update_badge = badge;
+        }
         UiAction::SetEnvScope(scope) => {
             state.env_scope = scope;
             state.pending_confirm = None;
@@ -588,9 +606,9 @@ mod tests {
 
         reduce(
             &mut state,
-            UiAction::SetPendingConfirm(Some(ConfirmAction::SelfUpdate)),
+            UiAction::SetPendingConfirm(Some(ConfirmAction::ShutdownAgent)),
         );
-        assert_eq!(state.pending_confirm, Some(ConfirmAction::SelfUpdate));
+        assert_eq!(state.pending_confirm, Some(ConfirmAction::ShutdownAgent));
         reduce(&mut state, UiAction::Navigate(NavPage::System));
         assert_eq!(state.pending_confirm, None);
 
