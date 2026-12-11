@@ -854,6 +854,8 @@ mod tests {
             mode: BootstrapMode::Both,
             dry_run: true,
             root_override: Some(temp_dir.path().to_path_buf()),
+            config_dir: None,
+            state_dir: None,
         };
 
         let report = execute_install(PlatformKind::Linux, &opts, &executor)
@@ -887,6 +889,8 @@ mod tests {
             mode: BootstrapMode::Both,
             dry_run: false,
             root_override: Some(temp_dir.path().to_path_buf()),
+            config_dir: None,
+            state_dir: None,
         };
 
         let install_report = execute_install(PlatformKind::Linux, &opts, &install_executor)
@@ -1098,7 +1102,7 @@ mod tests {
 
     #[test]
     fn windows_system_install_includes_explicit_config_and_state_dirs() {
-        let exec = RecordingExecutor::default();
+        let exec = FakeCommandExecutor::default();
         let opts = BootstrapOptions {
             binary_path: PathBuf::from(r"C:\ProgramData\pengj-env\bin\pengj-env.exe"),
             mode: BootstrapMode::System,

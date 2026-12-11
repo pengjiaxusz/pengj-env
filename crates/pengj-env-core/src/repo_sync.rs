@@ -55,7 +55,7 @@ pub struct RepoSyncReport {
 pub fn normalize_repo_url(raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::Config(String::from(
+        return Err(CoreError::Process(String::from(
             "repository slug or URL cannot be empty",
         )));
     }
@@ -67,7 +67,7 @@ pub fn normalize_repo_url(raw: &str) -> Result<String, CoreError> {
     {
         let authority = after_scheme.split('/').next().unwrap_or_default();
         if authority.contains('@') {
-            return Err(CoreError::Config(String::from(
+            return Err(CoreError::Process(String::from(
                 "repository URL must not embed credentials; use credential helper instead",
             )));
         }
@@ -108,7 +108,7 @@ pub fn normalize_repo_url(raw: &str) -> Result<String, CoreError> {
         return Ok(format!("https://github.com/{owner}/{clean_repo}.git"));
     }
 
-    Err(CoreError::Config(format!(
+    Err(CoreError::Process(format!(
         "invalid repository specifier `{trimmed}` (expected `owner/repo` or Git URL)"
     )))
 }
@@ -280,7 +280,7 @@ pub fn pull_repo(
     executor: &dyn CommandExecutor,
 ) -> Result<RepoSyncReport, CoreError> {
     if !config_dir.join(".git").exists() {
-        return Err(CoreError::Config(format!(
+        return Err(CoreError::Process(format!(
             "`{}` is not bound to a Git repository; run `pengj-env repo bind <owner/repo>` first",
             config_dir.display()
         )));
@@ -288,7 +288,7 @@ pub fn pull_repo(
 
     ensure_git_safe_directory(config_dir, executor);
     let remote_url = run_git_trim(config_dir, &["remote", "get-url", DEFAULT_REMOTE], executor)
-        .ok_or_else(|| CoreError::Config(String::from("git remote `origin` is not configured")))?;
+        .ok_or_else(|| CoreError::Process(String::from("git remote `origin` is not configured")))?;
     let branch = run_git_trim(config_dir, &["rev-parse", "--abbrev-ref", "HEAD"], executor)
         .unwrap_or_else(|| String::from(DEFAULT_REPO_BRANCH));
     let before_commit = run_git_trim(config_dir, &["rev-parse", "--short", "HEAD"], executor);
@@ -373,7 +373,7 @@ pub fn push_repo(
     executor: &dyn CommandExecutor,
 ) -> Result<RepoSyncReport, CoreError> {
     if !config_dir.join(".git").exists() {
-        return Err(CoreError::Config(format!(
+        return Err(CoreError::Process(format!(
             "`{}` is not bound to a Git repository; run `pengj-env repo bind <owner/repo>` first",
             config_dir.display()
         )));
@@ -384,7 +384,7 @@ pub fn push_repo(
     let validated_tasks = loaded.tasks.len();
 
     let remote_url = run_git_trim(config_dir, &["remote", "get-url", DEFAULT_REMOTE], executor)
-        .ok_or_else(|| CoreError::Config(String::from("git remote `origin` is not configured")))?;
+        .ok_or_else(|| CoreError::Process(String::from("git remote `origin` is not configured")))?;
     let branch = run_git_trim(config_dir, &["rev-parse", "--abbrev-ref", "HEAD"], executor)
         .unwrap_or_else(|| String::from(DEFAULT_REPO_BRANCH));
     let before_commit = run_git_trim(config_dir, &["rev-parse", "--short", "HEAD"], executor);
@@ -397,7 +397,7 @@ pub fn push_repo(
         .iter()
         .any(|f| f.eq_ignore_ascii_case("local.toml"))
     {
-        return Err(CoreError::Config(String::from(
+        return Err(CoreError::Process(String::from(
             "refusing to push `local.toml`; ensure `local.toml` is listed in `.gitignore`",
         )));
     }
@@ -501,14 +501,14 @@ fn validate_ref_in_staging(
     // 检查展开结果中是否残留未解析的 `${...}` 变量占位符
     for task in &loaded.tasks {
         if task.command.contains("${") {
-            return Err(CoreError::Config(format!(
+            return Err(CoreError::Process(format!(
                 "task `{}` command contains unexpanded variable placeholder: {}",
                 task.name, task.command
             )));
         }
         for arg in &task.args {
             if arg.contains("${") {
-                return Err(CoreError::Config(format!(
+                return Err(CoreError::Process(format!(
                     "task `{}` arg contains unexpanded variable placeholder: {arg}",
                     task.name
                 )));
