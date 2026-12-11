@@ -478,19 +478,17 @@ fn validate_ref_in_staging(
     let dir_str = config_dir.to_string_lossy().into_owned();
     let stage_str = stage_path.to_string_lossy().into_owned();
 
-    // 通过 git clone --no-checkout + checkout 检出目标引用，不依赖 tar 或外部归档工具
-    let clone_cmd = CommandInvocation::new(
-        "git",
-        [
-            "clone",
-            "--quiet",
-            "--no-checkout",
-            dir_str.as_str(),
-            stage_str.as_str(),
-        ],
-    );
-    executor.run(&clone_cmd)?;
-    run_git(stage_path, &["checkout", "--quiet", git_ref], executor)?;
+    // 先解析目标引用的精确提交哈希，再在临时仓库按 SHA 检出，兼容尚无本地分支的初次绑定场景
+    let target_sha = run_git_trim(config_dir, &["rev-parse", git_ref], executor)
+        .ok_or_else(|| CoreError::Process(format!("failed to resolve git ref `{git_ref}`")))?;
+    let _ = stage_str;
+    run_git(stage_path, &["init", "--quiet"], executor)?;
+    run_git(
+        stage_path,
+        &["fetch", "--quiet", "--depth", "1", dir_str.as_str(), target_sha.as_str()],
+        executor,
+    )?;
+    run_git(stage_path, &["checkout", "--quiet", "FETCH_HEAD"], executor)?;
 
     let local_toml = config_dir.join("local.toml");
     if local_toml.exists() {
