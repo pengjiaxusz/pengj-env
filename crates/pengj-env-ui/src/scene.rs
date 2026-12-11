@@ -235,7 +235,7 @@ pub fn build_settings_registry() -> SettingsRegistry {
         title_zh: String::from("Environment"),
         description_en: String::from("pengj-env directories, IPC endpoints, and UI settings file"),
         description_zh: String::from("pengj-env directories, IPC endpoints, and UI settings file"),
-        icon: FluentIcon::EnvVars,
+        icon: FluentIcon::EnvVars.into(),
         items: vec![
             SettingsItemMeta {
                 item_id: String::from("pengj_env.config_dir"),
