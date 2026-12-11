@@ -2196,6 +2196,7 @@ mod tests {
                     agent_endpoint: String::from("unix:///tmp/agent.sock"),
                     service_endpoint: String::from("unix:///tmp/service.sock"),
                 },
+                repo_status: crate::client::RepoStatusView::default(),
             })),
         );
         reduce(

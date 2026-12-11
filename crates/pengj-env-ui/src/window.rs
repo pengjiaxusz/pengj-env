@@ -22,7 +22,7 @@ use unbound_ui::{
 };
 
 use crate::client::{
-    AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
+    AggregatedStatus, RepoStatusView, RepoSyncView, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
     EnvSyncPreviewView, ScopeConnectionState, ShimsPreviewView, UpdateCheckView,
 };
 use crate::layout::DEFAULT_VIEWPORT;
@@ -1137,7 +1137,7 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
     let settings_store = JsonSettingsStore::new(settings_path);
     let backdrop = resolve_backdrop_preference(
         initial_state.settings.appearance.backdrop,
-        initial_state.settings.appearance.transparency_enabled,
+        initial_state.settings.appearance.surface_style != unbound_ui::SurfaceStyle::Solid,
     );
     let app_cfg = AppConfig {
         title: config.title,
@@ -1225,6 +1225,7 @@ mod tests {
                 bootstrap_status: None,
                 plan_items: Vec::new(),
                 doctor: DoctorSummary::default(),
+                repo_status: crate::client::RepoStatusView::default(),
             }
         }
 

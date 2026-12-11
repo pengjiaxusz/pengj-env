@@ -621,6 +621,7 @@ mod tests {
                     agent_endpoint: String::from("unix:///tmp/agent.sock"),
                     ..DoctorSummary::default()
                 },
+                repo_status: crate::client::RepoStatusView::default(),
             })),
         );
         reduce(

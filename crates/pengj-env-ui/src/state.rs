@@ -538,7 +538,7 @@ mod tests {
             bootstrap_status: None,
             plan_items: Vec::new(),
             doctor: DoctorSummary::default(),
-            repo_status: RepoStatusView::default(),
+            repo_status: crate::client::RepoStatusView::default(),
         }
     }
 
