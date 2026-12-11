@@ -13,8 +13,8 @@ use pengj_env_core::supervisor::TaskState;
 
 use crate::client::{
     AggregatedStatus, BootstrapPreviewView, BootstrapStepView, ConfigOverview, DoctorSummary,
-    EnvSyncPreviewView, PlanItemView, ScopeConnectionState, ShimsPreviewView, TaskViewItem,
-    RepoStatusView, RepoSyncView, UpdateCheckView,
+    EnvSyncPreviewView, PlanItemView, RepoStatusView, RepoSyncView, ScopeConnectionState,
+    ShimsPreviewView, TaskViewItem, UpdateCheckView,
 };
 
 /// 桌面客户端八大主导航页（完整覆盖 CLI 全部功能域与 Win11 模块化设置系统）。
@@ -324,7 +324,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             state.bootstrap_status = status.bootstrap_status;
             if !status.doctor.version.is_empty() || !status.doctor.backend.is_empty() {
                 state.doctor = status.doctor;
-            state.repo_status = status.repo_status;
+                state.repo_status = status.repo_status;
             }
 
             // 若当前选中任务为空或已消失，自动选中首个可见任务便于无缝查看日志

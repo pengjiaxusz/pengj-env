@@ -22,8 +22,9 @@ use unbound_ui::{
 };
 
 use crate::client::{
-    AggregatedStatus, RepoStatusView, RepoSyncView, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
-    EnvSyncPreviewView, ScopeConnectionState, ShimsPreviewView, UpdateCheckView,
+    AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
+    EnvSyncPreviewView, RepoStatusView, RepoSyncView, ScopeConnectionState, ShimsPreviewView,
+    UpdateCheckView,
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{

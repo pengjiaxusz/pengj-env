@@ -1784,7 +1784,11 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
     ));
 
     if let Some(sync_view) = &state.repo_preview {
-        let mode = if sync_view.dry_run { "Preview" } else { "Applied" };
+        let mode = if sync_view.dry_run {
+            "Preview"
+        } else {
+            "Applied"
+        };
         rows.push(InfoCardRow::card(
             format!("Repo Sync ({})", sync_view.action),
             &sync_view.summary,

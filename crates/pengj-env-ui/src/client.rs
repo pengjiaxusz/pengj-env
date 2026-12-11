@@ -934,8 +934,7 @@ impl ControlPlaneClient for LocalControlPlaneClient {
 
     fn pull_repo(&self, dry_run: bool) -> Result<RepoSyncView, String> {
         let executor = SystemCommandExecutor;
-        let report =
-            pull_repo(&self.config_dir, dry_run, &executor).map_err(|e| e.to_string())?;
+        let report = pull_repo(&self.config_dir, dry_run, &executor).map_err(|e| e.to_string())?;
         if !dry_run {
             let _ = send_ipc_request(&self.agent_endpoint, &IpcRequest::Reload);
             let _ = send_ipc_request(&self.service_endpoint, &IpcRequest::Reload);

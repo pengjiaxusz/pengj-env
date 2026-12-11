@@ -280,7 +280,6 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
     }
 }
 
-
 /// 解析 `pengj-env repo <status|bind|pull|push>` 子命令参数。
 fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
     let Some(&sub) = args.first() else {
@@ -337,9 +336,8 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
                     }
                 }
             }
-            let target = target.ok_or_else(|| {
-                String::from("repo bind requires `<owner/repo>` or a Git URL")
-            })?;
+            let target = target
+                .ok_or_else(|| String::from("repo bind requires `<owner/repo>` or a Git URL"))?;
             Ok(Command::RepoBind {
                 target,
                 branch,
@@ -1819,8 +1817,8 @@ fn execute(command: Command) -> Result<String, String> {
         } => {
             let cfg_dir = config_dir.unwrap_or(paths.config_dir);
             let executor = SystemCommandExecutor;
-            let report = push_repo(&cfg_dir, &message, dry_run, &executor)
-                .map_err(|e| e.to_string())?;
+            let report =
+                push_repo(&cfg_dir, &message, dry_run, &executor).map_err(|e| e.to_string())?;
             format_repo_sync(&report, json)
         }
         Command::Doctor => Ok(format!(

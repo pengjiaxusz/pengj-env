@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::CoreError;
 use crate::bootstrap::{CommandExecutor, CommandInvocation};
 use crate::config::{LoadContext, load_from_dir};
-use crate::CoreError;
 
 /// 默认远端名称。
 const DEFAULT_REMOTE: &str = "origin";
@@ -143,14 +143,11 @@ pub fn query_repo_status(config_dir: &Path, executor: &dyn CommandExecutor) -> R
     let branch = run_git_trim(config_dir, &["rev-parse", "--abbrev-ref", "HEAD"], executor);
     let head_commit = run_git_trim(config_dir, &["rev-parse", "--short", "HEAD"], executor);
 
-    let (ahead, behind, dirty_files) = match run_git(
-        config_dir,
-        &["status", "--porcelain=v1", "-b"],
-        executor,
-    ) {
-        Ok(out) => parse_porcelain_status(&out),
-        Err(_) => (0, 0, Vec::new()),
-    };
+    let (ahead, behind, dirty_files) =
+        match run_git(config_dir, &["status", "--porcelain=v1", "-b"], executor) {
+            Ok(out) => parse_porcelain_status(&out),
+            Err(_) => (0, 0, Vec::new()),
+        };
 
     let local_toml_ignored = run_git(config_dir, &["check-ignore", "local.toml"], executor).is_ok();
 
@@ -211,7 +208,10 @@ pub fn bind_repo(
             validated_tasks: 0,
             changed_files: Vec::new(),
             dry_run: true,
-            summary: format!("Dry-run: would bind `{}` to `{remote_url}` ({target_branch})", config_dir.display()),
+            summary: format!(
+                "Dry-run: would bind `{}` to `{remote_url}` ({target_branch})",
+                config_dir.display()
+            ),
         });
     }
 
@@ -237,7 +237,11 @@ pub fn bind_repo(
     }
 
     let refspec = format!("{target_branch}:refs/remotes/{DEFAULT_REMOTE}/{target_branch}");
-    run_git(config_dir, &["fetch", "--prune", DEFAULT_REMOTE, &refspec], executor)?;
+    run_git(
+        config_dir,
+        &["fetch", "--prune", DEFAULT_REMOTE, &refspec],
+        executor,
+    )?;
 
     let upstream_ref = format!("{DEFAULT_REMOTE}/{target_branch}");
     let validated_tasks = validate_ref_in_staging(config_dir, &upstream_ref, executor)?;
@@ -295,7 +299,11 @@ pub fn pull_repo(
 
     run_git(config_dir, &["fetch", "--prune", DEFAULT_REMOTE], executor)?;
     let upstream_ref = format!("{DEFAULT_REMOTE}/{branch}");
-    let target_commit = run_git_trim(config_dir, &["rev-parse", "--short", &upstream_ref], executor);
+    let target_commit = run_git_trim(
+        config_dir,
+        &["rev-parse", "--short", &upstream_ref],
+        executor,
+    );
     let changed_files = run_git(
         config_dir,
         &["diff", "--name-only", "HEAD", &upstream_ref],
@@ -315,7 +323,10 @@ pub fn pull_repo(
 
     if dry_run {
         let summary = if before_commit == target_commit {
-            format!("Already up to date ({branch} @ {}, {validated_tasks} active task(s))", before_commit.as_deref().unwrap_or("unknown"))
+            format!(
+                "Already up to date ({branch} @ {}, {validated_tasks} active task(s))",
+                before_commit.as_deref().unwrap_or("unknown")
+            )
         } else {
             format!(
                 "Preview pull: {} -> {} ({} file(s), {validated_tasks} validated task(s))",
@@ -341,7 +352,10 @@ pub fn pull_repo(
     run_git(config_dir, &["merge", "--ff-only", &upstream_ref], executor)?;
     let after_commit = run_git_trim(config_dir, &["rev-parse", "--short", "HEAD"], executor);
     let summary = if before_commit == after_commit {
-        format!("Already up to date ({branch} @ {}, {validated_tasks} active task(s))", after_commit.as_deref().unwrap_or("unknown"))
+        format!(
+            "Already up to date ({branch} @ {}, {validated_tasks} active task(s))",
+            after_commit.as_deref().unwrap_or("unknown")
+        )
     } else {
         format!(
             "Pulled {} -> {} ({} file(s), {validated_tasks} validated task(s))",
@@ -380,7 +394,10 @@ pub fn push_repo(
     }
 
     ensure_git_safe_directory(config_dir, executor);
-    let loaded = load_from_dir(&LoadContext::from_host(config_dir.to_path_buf(), config_dir.to_path_buf()))?;
+    let loaded = load_from_dir(&LoadContext::from_host(
+        config_dir.to_path_buf(),
+        config_dir.to_path_buf(),
+    ))?;
     let validated_tasks = loaded.tasks.len();
 
     let remote_url = run_git_trim(config_dir, &["remote", "get-url", DEFAULT_REMOTE], executor)
@@ -404,7 +421,10 @@ pub fn push_repo(
 
     if dry_run {
         let summary = if dirty_files.is_empty() && ahead == 0 {
-            format!("Nothing to push ({branch} @ {})", before_commit.as_deref().unwrap_or("unknown"))
+            format!(
+                "Nothing to push ({branch} @ {})",
+                before_commit.as_deref().unwrap_or("unknown")
+            )
         } else {
             format!(
                 "Preview push: {} dirty file(s), ahead={ahead} ({validated_tasks} validated task(s))",
@@ -441,7 +461,10 @@ pub fn push_repo(
 
     let after_commit = run_git_trim(config_dir, &["rev-parse", "--short", "HEAD"], executor);
     let summary = if dirty_files.is_empty() && ahead == 0 {
-        format!("Nothing to push ({branch} @ {})", after_commit.as_deref().unwrap_or("unknown"))
+        format!(
+            "Nothing to push ({branch} @ {})",
+            after_commit.as_deref().unwrap_or("unknown")
+        )
     } else {
         format!(
             "Pushed {} -> {} ({} file(s), {validated_tasks} validated task(s))",
@@ -485,7 +508,14 @@ fn validate_ref_in_staging(
     run_git(stage_path, &["init", "--quiet"], executor)?;
     run_git(
         stage_path,
-        &["fetch", "--quiet", "--depth", "1", dir_str.as_str(), target_sha.as_str()],
+        &[
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            dir_str.as_str(),
+            target_sha.as_str(),
+        ],
         executor,
     )?;
     run_git(stage_path, &["checkout", "--quiet", "FETCH_HEAD"], executor)?;
@@ -495,7 +525,10 @@ fn validate_ref_in_staging(
         fs::copy(&local_toml, stage_path.join("local.toml"))?;
     }
 
-    let loaded = load_from_dir(&LoadContext::from_host(stage_path.to_path_buf(), stage_path.to_path_buf()))?;
+    let loaded = load_from_dir(&LoadContext::from_host(
+        stage_path.to_path_buf(),
+        stage_path.to_path_buf(),
+    ))?;
     // 检查展开结果中是否残留未解析的 `${...}` 变量占位符
     for task in &loaded.tasks {
         if task.command.contains("${") {
@@ -520,7 +553,8 @@ fn validate_ref_in_staging(
 /// 幂等登记 Git `safe.directory`，避免 Windows `LocalSystem` 与普通用户跨身份操作报 dubious ownership。
 fn ensure_git_safe_directory(config_dir: &Path, executor: &dyn CommandExecutor) {
     let normalized = config_dir.to_string_lossy().replace('\\', "/");
-    let check_sys = CommandInvocation::new("git", ["config", "--system", "--get-all", "safe.directory"]);
+    let check_sys =
+        CommandInvocation::new("git", ["config", "--system", "--get-all", "safe.directory"]);
     if let Ok(out) = executor.run(&check_sys)
         && out.stdout.lines().any(|l| l.trim() == normalized)
     {
@@ -547,11 +581,7 @@ fn ensure_git_safe_directory(config_dir: &Path, executor: &dyn CommandExecutor) 
     ));
 }
 
-fn run_git(
-    dir: &Path,
-    args: &[&str],
-    executor: &dyn CommandExecutor,
-) -> Result<String, CoreError> {
+fn run_git(dir: &Path, args: &[&str], executor: &dyn CommandExecutor) -> Result<String, CoreError> {
     let dir_str = dir.to_string_lossy().into_owned();
     let mut full_args = Vec::with_capacity(args.len() + 2);
     full_args.push(String::from("-C"));
@@ -632,7 +662,8 @@ mod tests {
 
     #[test]
     fn parse_porcelain_status_extracts_ahead_behind_and_dirty_files() {
-        let sample = "## main...origin/main [ahead 2, behind 1]\n M config.d/dagu.toml\n?? new.toml\n";
+        let sample =
+            "## main...origin/main [ahead 2, behind 1]\n M config.d/dagu.toml\n?? new.toml\n";
         let (ahead, behind, dirty) = parse_porcelain_status(sample);
         assert_eq!(ahead, 2);
         assert_eq!(behind, 1);
@@ -643,7 +674,10 @@ mod tests {
     fn local_bare_repo_bind_pull_reject_bad_and_push_end_to_end() {
         let exec = SystemCommandExecutor;
         // 若测试环境缺少 git，则直接跳过
-        if exec.run(&CommandInvocation::new("git", ["--version"])).is_err() {
+        if exec
+            .run(&CommandInvocation::new("git", ["--version"]))
+            .is_err()
+        {
             return;
         }
 
@@ -756,7 +790,13 @@ mod tests {
         // 配置本机 git 作者后测试 push
         exec.run(&CommandInvocation::new(
             "git",
-            ["-C", host_cfg.to_str().unwrap(), "config", "user.name", "Host"],
+            [
+                "-C",
+                host_cfg.to_str().unwrap(),
+                "config",
+                "user.name",
+                "Host",
+            ],
         ))
         .unwrap();
         exec.run(&CommandInvocation::new(
