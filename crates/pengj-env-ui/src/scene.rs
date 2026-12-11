@@ -31,15 +31,14 @@ use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, TerminalViewDe
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 use unbound_ui::widgets::{AlignX, AlignY};
 use unbound_ui::{
-    BuiltinSettingsModule, ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID,
+    ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID,
     NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
     NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase, Rect,
     SettingsCanvasView, SettingsItemMeta, SettingsModuleDescriptor, SettingsModuleId,
     SettingsRegistry, SettingsState, ThemePreference, Token, UPDATE_BANNER_DEFAULT_HEIGHT,
     UiCanvas, UpdateBannerAction, UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState,
     UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2, emit_update_banner_with_shaper,
-    emit_update_status_badge, update_banner_dismiss_node, update_banner_primary_node,
-    update_banner_secondary_node,
+    emit_update_status_badge,
 };
 
 use crate::client::BootstrapOperation;

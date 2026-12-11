@@ -90,8 +90,6 @@ enum WorkerUpdate {
     },
     ValidationSummary(String),
     BootstrapPreview(BootstrapPreviewView),
-    UpdateStatus(UpdateCheckView),
-    UpdatePreview(String),
     EnvPreview(EnvSyncPreviewView),
     ShimsPreview(ShimsPreviewView),
     RepoStatus(RepoStatusView),
@@ -785,12 +783,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
                 WorkerUpdate::BootstrapPreview(preview) => {
                     reduce(&mut self.state, UiAction::SetBootstrapPreview(preview));
-                }
-                WorkerUpdate::UpdateStatus(status) => {
-                    reduce(&mut self.state, UiAction::SetUpdateStatus(status));
-                }
-                WorkerUpdate::UpdatePreview(preview) => {
-                    reduce(&mut self.state, UiAction::SetUpdatePreview(preview));
                 }
                 WorkerUpdate::EnvPreview(preview) => {
                     reduce(&mut self.state, UiAction::SetEnvPreview(preview));
@@ -1826,6 +1818,8 @@ mod tests {
         let _ = app
             .updater
             .handle_settings_event(&SettingsEvent::NetworkTestConnectivityRequested, &mut settings);
+        thread::sleep(Duration::from_millis(80));
+        let _ = app.updater.sync_settings(&mut settings);
         assert!(
             settings
                 .network
