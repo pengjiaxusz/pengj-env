@@ -1784,9 +1784,9 @@ mod tests {
             "pengj-env",
         )
         .with_paths(
-            Some(tmp.path().to_path_buf()),
-            Some(tmp.path().join("updates")),
-            Some(tmp.path().join("network.toml")),
+            tmp.path().to_path_buf(),
+            tmp.path().join("updates"),
+            tmp.path().join("pengj-env"),
         )
         .with_lifecycle_flags(false, true);
         let updater = crate::updater::PengjEnvUpdater::with_backend(config, Arc::new(StubBackend))

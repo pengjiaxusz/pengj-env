@@ -1525,11 +1525,11 @@ fn draw_shell_update_banner(
         parts,
         |text, r, size| {
             let align_x = if r == layout.text_rect {
-                AlignX::Start
+                AlignX::Left
             } else {
                 AlignX::Center
             };
-            text_ctx.shape_line_ellipsized(text, r, size, 400, align_x, AlignY::Center)
+            text_ctx.shape_line_ellipsized(text, r, size, 400, align_x, AlignY::Middle)
         },
     );
     canvas.widget(out);
