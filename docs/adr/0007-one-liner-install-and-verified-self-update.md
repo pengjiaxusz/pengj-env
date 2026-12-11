@@ -15,3 +15,5 @@
 - `release.yml` 需在全部四架构构建完成后生成并上传 `SHA256SUMS.txt`，并上传 `tools/install.ps1` 与 `tools/install.sh`。
 - Windows 下替换运行中的可执行文件通过重命名为 `.old` 再落位新文件完成，Linux 下通过同目录临时文件原子 `rename` 替换；默认仅提示正在运行的 `Agent`/`Service` 按需重启，传入 `--restart` 时向用户态 `Agent` 发送优雅关闭/重启信号。
 - `pengj-env` 与 `pengj-env-gui` 始终保持同版本成对升级，避免控制面协议或命令行参数错配。
+- 统一增量清单与 CLI 零重依赖隔离（#109）：`pengj-env-core` / `pengj-env-cli` 保持纯 `pengj-updater` 依赖，优先消费 `update-manifest-<target>.json`（支持 `.pjdelta` 二进制差分与单文件回退），当远端未发布增量清单时无缝回退至完整归档 + `SHA256SUMS.txt` 双二进制原子替换，确保 Linux `musl` 静态编译零额外依赖。
+- 桌面端统一更新中心接入（#109）：`pengj-env-ui`（`pengj-env-gui`）接入 `unbound-updater`（`AppUpdaterRuntime` + `UpdateSettingsBridge`）、`unbound-settings` 的 `Network` 与 `Updates` 模块，以及主壳层 `UpdateBanner` / Settings 页脚 `UpdateStatusBadge`；`NavPage::System` 收敛为统一更新检查/设置跳转入口，并保留 `Agent` / `Service` 状态展示与优雅重载/重启联动。

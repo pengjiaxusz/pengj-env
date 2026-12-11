@@ -30,14 +30,19 @@ use unbound_ui::widgets::settings_card::{
 use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, TerminalViewDesc};
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 use unbound_ui::{
-    ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
-    NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
-    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsCanvasView, SettingsItemMeta,
-    SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsState, ThemePreference,
-    Token, UiCanvas, Vec2,
+    BuiltinSettingsModule, ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID,
+    NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
+    NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase, Rect,
+    SettingsCanvasView, SettingsItemMeta, SettingsModuleDescriptor, SettingsModuleId,
+    SettingsRegistry, SettingsState, ThemePreference, Token, UPDATE_BANNER_DEFAULT_HEIGHT,
+    UiCanvas, UpdateBannerAction, UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState,
+    UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2, emit_update_banner_with_shaper,
+    emit_update_status_badge, update_banner_dismiss_node, update_banner_primary_node,
+    update_banner_secondary_node,
 };
 
 use crate::client::BootstrapOperation;
+use crate::updater::localized_banner_labels;
 use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, UiState};
 
 /// 导航项 ID：Tasks。
@@ -85,6 +90,8 @@ const NODE_DIVIDER: u64 = 1_000;
 const NODE_RELOAD: u64 = 1_001;
 const NODE_OFFLINE_ALERT: u64 = 1_002;
 const NODE_FEEDBACK_ALERT: u64 = 1_003;
+const NODE_UPDATE_BANNER: u64 = 1_004;
+const NODE_UPDATE_BADGE: u64 = 1_005;
 const NODE_TOOLBAR_BASE: u64 = 2_000;
 const NODE_SEGMENT_BASE: u64 = 2_500;
 const NODE_TASK_CARD_BASE: u64 = 3_000;
@@ -118,7 +125,8 @@ pub enum HitAction {
     SetBootstrapMode(BootstrapMode),
     PreviewBootstrap { op: BootstrapOperation },
     CheckUpdate,
-    DryRunSelfUpdate,
+    OpenUpdateSettings,
+    UpdateBanner(UpdateBannerAction),
     SetEnvScope(EnvScope),
     PreviewEnv,
     ScanShims,
@@ -152,6 +160,7 @@ pub struct ContentRegionLayout {
     pub reload_rect: Option<Rect>,
     pub body_area: Rect,
     pub offline_banner_rect: Option<Rect>,
+    pub update_banner_rect: Option<Rect>,
     pub feedback_banner_rect: Option<Rect>,
     pub page_body_rect: Rect,
 }
@@ -398,6 +407,19 @@ pub fn compute_content_layout(
         None
     };
 
+    let update_banner_rect = if state.update_banner.is_some() {
+        let rect = Rect::new(
+            body_area.origin.x,
+            cursor_y,
+            content_w,
+            UPDATE_BANNER_DEFAULT_HEIGHT,
+        );
+        cursor_y += UPDATE_BANNER_DEFAULT_HEIGHT + BANNER_GAP;
+        Some(rect)
+    } else {
+        None
+    };
+
     let feedback_banner_rect = if state.feedback.is_some() {
         let rect = Rect::new(body_area.origin.x, cursor_y, content_w, FEEDBACK_HEIGHT);
         cursor_y += FEEDBACK_HEIGHT + FEEDBACK_GAP;
@@ -415,6 +437,7 @@ pub fn compute_content_layout(
         reload_rect,
         body_area,
         offline_banner_rect,
+        update_banner_rect,
         feedback_banner_rect,
         page_body_rect,
     }
@@ -984,8 +1007,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                "Check Update",
-                124.0,
+                "Check Updates",
+                130.0,
                 true,
                 false,
                 Some(FluentIcon::Refresh),
@@ -995,30 +1018,90 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                "Dry-Run Update",
-                134.0,
+                "Update Settings",
+                142.0,
                 false,
                 false,
-                Some(FluentIcon::Eye),
+                Some(FluentIcon::Settings),
                 false,
-                HitAction::DryRunSelfUpdate,
+                HitAction::OpenUpdateSettings,
             );
-            let confirm = state.pending_confirm == Some(ConfirmAction::SelfUpdate);
-            push_left(
-                &mut buttons,
-                &mut x,
-                if confirm {
-                    "Confirm Update"
-                } else {
-                    "Self Update"
-                },
-                if confirm { 134.0 } else { 116.0 },
-                confirm,
-                true,
-                Some(FluentIcon::Download),
-                false,
-                HitAction::RequestConfirm(ConfirmAction::SelfUpdate),
-            );
+
+            // 右侧保留 Agent/Service 状态控制与优雅重载/重启联动入口
+            let mut rx = right_edge;
+            if state.service_online() {
+                let confirm = state.pending_confirm == Some(ConfirmAction::ShutdownService);
+                let w = if confirm { 130.0 } else { 122.0 };
+                if rx - w >= x + 8.0 {
+                    rx -= w;
+                    buttons.push(ToolbarButton {
+                        rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
+                        label: if confirm {
+                            String::from("Confirm Svc")
+                        } else {
+                            String::from("Stop Service")
+                        },
+                        active: confirm,
+                        danger: true,
+                        icon: Some(FluentIcon::Stop),
+                        is_toggle: false,
+                        segment_group: None,
+                        action: HitAction::RequestConfirm(ConfirmAction::ShutdownService),
+                    });
+                    rx -= gap;
+                }
+            }
+            if state.agent_online() {
+                let confirm = state.pending_confirm == Some(ConfirmAction::ShutdownAgent);
+                let stop_w = if confirm { 128.0 } else { 116.0 };
+                if rx - stop_w >= x + 8.0 {
+                    rx -= stop_w;
+                    buttons.push(ToolbarButton {
+                        rect: Rect::new(rx, y, stop_w, TOOLBAR_HEIGHT),
+                        label: if confirm {
+                            String::from("Confirm Stop")
+                        } else {
+                            String::from("Stop Agent")
+                        },
+                        active: confirm,
+                        danger: true,
+                        icon: Some(FluentIcon::Stop),
+                        is_toggle: false,
+                        segment_group: None,
+                        action: HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
+                    });
+                    rx -= gap;
+                }
+                let reload_w = 132.0;
+                if rx - reload_w >= x + 8.0 {
+                    rx -= reload_w;
+                    buttons.push(ToolbarButton {
+                        rect: Rect::new(rx, y, reload_w, TOOLBAR_HEIGHT),
+                        label: String::from("Graceful Reload"),
+                        active: false,
+                        danger: false,
+                        icon: Some(FluentIcon::Sync),
+                        is_toggle: false,
+                        segment_group: None,
+                        action: HitAction::ReloadAll,
+                    });
+                }
+            } else {
+                let w = 114.0;
+                if rx - w >= x + 8.0 {
+                    rx -= w;
+                    buttons.push(ToolbarButton {
+                        rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
+                        label: String::from("Start Agent"),
+                        active: true,
+                        danger: false,
+                        icon: Some(FluentIcon::Play),
+                        is_toggle: false,
+                        segment_group: None,
+                        action: HitAction::StartAgent,
+                    });
+                }
+            }
         }
         NavPage::Settings => {}
     }
@@ -1090,6 +1173,29 @@ pub fn compute_content_hit_targets(
             rect: reload_rect,
             action: HitAction::ReloadAll,
         });
+    }
+
+    if let (Some(banner_rect), Some(banner_state)) =
+        (content_layout.update_banner_rect, &state.update_banner)
+    {
+        let desc = UpdateBannerDesc::new(banner_rect, banner_state.clone());
+        let banner_layout = desc.layout();
+        targets.push(HitTarget {
+            rect: banner_layout.primary_button_rect,
+            action: HitAction::UpdateBanner(UpdateBannerAction::Primary),
+        });
+        if let Some(sec_rect) = banner_layout.secondary_button_rect {
+            targets.push(HitTarget {
+                rect: sec_rect,
+                action: HitAction::UpdateBanner(UpdateBannerAction::Secondary),
+            });
+        }
+        if let Some(dis_rect) = banner_layout.dismiss_button_rect {
+            targets.push(HitTarget {
+                rect: dis_rect,
+                action: HitAction::UpdateBanner(UpdateBannerAction::Dismiss),
+            });
+        }
     }
 
     for btn in compute_page_toolbar_buttons(state, content_layout.page_body_rect) {
@@ -1249,6 +1355,8 @@ pub fn draw_with_navigation_and_settings(
         );
     }
 
+    draw_shell_update_badge(state, &nav_layout, cursor_pos, canvas);
+
     if let Some(banner_rect) = content_layout.offline_banner_rect {
         let alert = AlertDesc::new(banner_rect, Severity::Warning, OFFLINE_BANNER_TEXT);
         canvas.emit_widget(
@@ -1257,6 +1365,18 @@ pub fn draw_with_navigation_and_settings(
             banner_rect,
             ControlState::default(),
             &(),
+        );
+    }
+
+    if let (Some(banner_rect), Some(banner_state)) =
+        (content_layout.update_banner_rect, &state.update_banner)
+    {
+        draw_shell_update_banner(
+            state,
+            banner_rect,
+            banner_state,
+            cursor_pos,
+            canvas,
         );
     }
 
@@ -1322,6 +1442,98 @@ pub fn draw_with_navigation_and_settings(
 
     canvas.pop_clip();
     compute_content_hit_targets(state, &content_layout)
+}
+
+
+fn draw_shell_update_badge(
+    state: &UiState,
+    nav_layout: &NavigationViewLayout,
+    cursor_pos: Option<Vec2>,
+    canvas: &mut UiCanvas<'_>,
+) {
+    if matches!(state.update_badge, UpdateStatusBadgeState::Hidden) {
+        return;
+    }
+    let badge_rect = nav_layout
+        .rows
+        .iter()
+        .find(|row| row.item_id() == Some(NAVIGATION_VIEW_SETTINGS_ID))
+        .map(|row| {
+            let size = 14.0;
+            Rect::new(
+                (row.rect.origin.x + row.rect.size.x - size - 10.0).max(row.rect.origin.x + 4.0),
+                row.rect.origin.y + (row.rect.size.y - size) * 0.5,
+                size,
+                size,
+            )
+        })
+        .unwrap_or_else(|| {
+            Rect::new(
+                nav_layout.pane_rect.origin.x + 12.0,
+                (nav_layout.pane_rect.origin.y + nav_layout.pane_rect.size.y - 36.0)
+                    .max(nav_layout.pane_rect.origin.y + 8.0),
+                14.0,
+                14.0,
+            )
+        });
+    let desc = UpdateStatusBadgeDesc::new(badge_rect, state.update_badge)
+        .with_compact_dot(true)
+        .with_z(625);
+    let out = emit_update_status_badge(
+        NODE_UPDATE_BADGE,
+        &desc,
+        control_state_for(badge_rect, cursor_pos, false, false),
+        &[],
+    );
+    canvas.widget(out);
+}
+
+fn draw_shell_update_banner(
+    state: &UiState,
+    banner_rect: Rect,
+    banner_state: &UpdateBannerState,
+    cursor_pos: Option<Vec2>,
+    canvas: &mut UiCanvas<'_>,
+) {
+    let locale = Locale::from_tag(&state.settings.language.locale_tag);
+    let desc = UpdateBannerDesc::new(banner_rect, banner_state.clone())
+        .with_labels(localized_banner_labels(
+            locale,
+            state.update_banner_managed_readonly,
+        ))
+        .with_z(620);
+    let layout = desc.layout();
+    let parts = UpdateBannerPartStates {
+        container: control_state_for(banner_rect, cursor_pos, false, false),
+        primary: control_state_for(layout.primary_button_rect, cursor_pos, false, false),
+        secondary: layout
+            .secondary_button_rect
+            .map_or_else(ControlState::default, |r| {
+                control_state_for(r, cursor_pos, false, false)
+            }),
+        dismiss: layout
+            .dismiss_button_rect
+            .map_or_else(ControlState::default, |r| {
+                control_state_for(r, cursor_pos, false, false)
+            }),
+    };
+    let mut text_ctx = canvas.text_ctx();
+    let out = emit_update_banner_with_shaper(
+        NODE_UPDATE_BANNER,
+        &desc,
+        parts,
+        |text, r, size| {
+            let measured = text_ctx.measure_line(text, size, 400);
+            let y = r.origin.y + (r.size.y - size).max(0.0) * 0.5;
+            let x = if r == layout.text_rect {
+                r.origin.x
+            } else {
+                r.origin.x + (r.size.x - measured.x).max(0.0) * 0.5
+            };
+            text_ctx.shape_line_ellipsized(text, Vec2::new(x, y), size, 400, r.size.x.max(16.0))
+        },
+    );
+    canvas.widget(out);
 }
 
 fn draw_pengj_env_settings_module(
@@ -1970,7 +2182,18 @@ fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
     }
     let rest_rect = Rect::new(body_rect.origin.x, rest_y, body_rect.size.x, rest_h);
 
-    let mut rows: Vec<InfoCardRow> = Vec::new();
+    let mut rows: Vec<InfoCardRow> = vec![InfoCardRow::card(
+        "Unified Updater & Settings",
+        format!(
+            "Version: v{} · Channel: {:?} · Auto-check: {} · Apply on exit: {}",
+            doc.version,
+            state.settings.updates.channel,
+            state.settings.updates.auto_check,
+            state.settings.updates.apply_on_exit
+        ),
+        "Settings -> Updates",
+        FluentIcon::Download,
+    )];
     if let Some(update) = &state.update_status {
         if update.update_available {
             rows.push(InfoCardRow::warning(

@@ -8,6 +8,7 @@ pub mod icon;
 pub mod layout;
 pub mod scene;
 pub mod state;
+pub mod updater;
 pub mod window;
 
 use pengj_env_core::{PlatformKind, current_platform};
