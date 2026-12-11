@@ -1687,10 +1687,11 @@ mod tests {
     #[test]
     fn unified_updater_banner_settings_and_system_convergence_work_end_to_end() {
         use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
         use unbound_ui::unbound_updater::{
-            AppUpdaterConfig, ArtifactFetcher, DetectedSystemProxy, MirrorProbeResult,
-            ProcessLauncher, SharedNetworkProfile, UpdateProgressEvent, UpdaterBackend,
-            UpdaterError, UpdaterResult, UrlMirrorRule,
+            AppUpdaterConfig, ArtifactFetcher, DetectedSystemProxy, DownloadChunkCallback,
+            ExternalUpdaterLaunchPlan, HttpDownloadResponse, MirrorProbeResult, ProcessLauncher,
+            SharedNetworkProfile, UpdaterBackend, UpdaterError, UpdaterResult, UrlMirrorRule,
         };
         use unbound_ui::{
             BuiltinSettingsModule, SettingsEvent, SettingsModuleId, UpdateBannerAction,
@@ -1699,30 +1700,24 @@ mod tests {
 
         struct StubFetcher;
         impl ArtifactFetcher for StubFetcher {
-            fn fetch_bytes(&self, _url: &str) -> UpdaterResult<Vec<u8>> {
-                Err(UpdaterError::Network(String::from("offline stub")))
-            }
-
-            fn download_file(
+            fn fetch_bytes(
                 &self,
                 _url: &str,
-                _dest: &std::path::Path,
-                _resume: bool,
-                _progress: Option<&(dyn Fn(UpdateProgressEvent) + Send + Sync)>,
-            ) -> UpdaterResult<()> {
-                Err(UpdaterError::Network(String::from("offline stub")))
+                _cancel_flag: Option<Arc<AtomicBool>>,
+                _on_chunk: Option<DownloadChunkCallback<'_>>,
+            ) -> UpdaterResult<HttpDownloadResponse> {
+                Err(UpdaterError::Network {
+                    message: String::from("offline stub"),
+                    status_code: None,
+                    is_network_related: true,
+                })
             }
         }
 
         struct StubLauncher;
         impl ProcessLauncher for StubLauncher {
-            fn spawn_detached(
-                &self,
-                _program: &std::path::Path,
-                _args: &[String],
-                _elevated: bool,
-            ) -> UpdaterResult<()> {
-                Ok(())
+            fn launch(&self, _plan: &ExternalUpdaterLaunchPlan) -> UpdaterResult<Option<u32>> {
+                Ok(None)
             }
         }
 
@@ -1788,8 +1783,11 @@ mod tests {
             "0.5.1",
             "pengj-env",
         )
-        .with_app_dir(tmp.path().to_path_buf())
-        .with_updates_dir(tmp.path().join("updates"))
+        .with_paths(
+            Some(tmp.path().to_path_buf()),
+            Some(tmp.path().join("updates")),
+            Some(tmp.path().join("network.toml")),
+        )
         .with_lifecycle_flags(false, true);
         let updater = crate::updater::PengjEnvUpdater::with_backend(config, Arc::new(StubBackend))
             .expect("init updater with stub backend");
@@ -1827,7 +1825,7 @@ mod tests {
         let mut settings = app.settings_view().state.clone();
         let _ = app
             .updater
-            .handle_settings_event(&SettingsEvent::NetworkConnectivityTestRequested, &mut settings);
+            .handle_settings_event(&SettingsEvent::NetworkTestConnectivityRequested, &mut settings);
         assert!(
             settings
                 .network
