@@ -29,6 +29,7 @@ use unbound_ui::widgets::settings_card::{
 };
 use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, TerminalViewDesc};
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
+use unbound_ui::widgets::{AlignX, AlignY};
 use unbound_ui::{
     BuiltinSettingsModule, ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID,
     NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
@@ -1523,14 +1524,12 @@ fn draw_shell_update_banner(
         &desc,
         parts,
         |text, r, size| {
-            let measured = text_ctx.measure_line(text, size, 400);
-            let y = r.origin.y + (r.size.y - size).max(0.0) * 0.5;
-            let x = if r == layout.text_rect {
-                r.origin.x
+            let align_x = if r == layout.text_rect {
+                AlignX::Start
             } else {
-                r.origin.x + (r.size.x - measured.x).max(0.0) * 0.5
+                AlignX::Center
             };
-            text_ctx.shape_line_ellipsized(text, Vec2::new(x, y), size, 400, r.size.x.max(16.0))
+            text_ctx.shape_line_ellipsized(text, r, size, 400, align_x, AlignY::Center)
         },
     );
     canvas.widget(out);
