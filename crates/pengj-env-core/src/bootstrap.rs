@@ -165,6 +165,10 @@ pub struct BootstrapOptions {
     pub dry_run: bool,
     /// 可选根目录覆盖，主要用于 Linux 单元文件落盘与测试隔离。
     pub root_override: Option<PathBuf>,
+    /// 可选系统服务配置目录（传入后显式写入 Windows `binPath` 与 Linux `ExecStart` 的 `--config`）。
+    pub config_dir: Option<PathBuf>,
+    /// 可选系统服务状态目录（传入后显式写入 `--state-dir`）。
+    pub state_dir: Option<PathBuf>,
 }
 
 /// 开机引导安装、卸载或启停完成后返回的确定性执行报告。
@@ -355,6 +359,8 @@ pub fn query_bootstrap_status(
         mode: BootstrapMode::Both,
         dry_run: true,
         root_override: root_override.map(Path::to_path_buf),
+        config_dir: None,
+        state_dir: None,
     };
     match platform {
         PlatformKind::Windows => BootstrapStatusReport {
@@ -656,7 +662,13 @@ fn execute_windows_install(
     }
 
     if opts.mode.includes_system() {
-        let service_bin_path = format!("\"{bin}\" service");
+        let mut service_bin_path = format!("\"{bin}\" service");
+        if let Some(cfg) = &opts.config_dir {
+            service_bin_path.push_str(&format!(" --config \"{}\"", cfg.display()));
+        }
+        if let Some(st) = &opts.state_dir {
+            service_bin_path.push_str(&format!(" --state-dir \"{}\"", st.display()));
+        }
         commands.push(CommandInvocation::new(
             "sc.exe",
             [
@@ -842,6 +854,8 @@ mod tests {
             mode: BootstrapMode::Both,
             dry_run: true,
             root_override: Some(temp_dir.path().to_path_buf()),
+            config_dir: None,
+            state_dir: None,
         };
 
         let report = execute_install(PlatformKind::Linux, &opts, &executor)
@@ -875,6 +889,8 @@ mod tests {
             mode: BootstrapMode::Both,
             dry_run: false,
             root_override: Some(temp_dir.path().to_path_buf()),
+            config_dir: None,
+            state_dir: None,
         };
 
         let install_report = execute_install(PlatformKind::Linux, &opts, &install_executor)
@@ -915,6 +931,8 @@ mod tests {
             mode: BootstrapMode::Both,
             dry_run: false,
             root_override: None,
+            config_dir: None,
+            state_dir: None,
         };
 
         let install_report = execute_install(PlatformKind::Windows, &opts, &install_executor)
@@ -987,6 +1005,8 @@ mod tests {
             mode: BootstrapMode::System,
             dry_run: false,
             root_override: None,
+            config_dir: None,
+            state_dir: None,
         };
 
         let report = execute_install(PlatformKind::Windows, &opts, &executor)
@@ -1003,6 +1023,8 @@ mod tests {
             mode: BootstrapMode::Both,
             dry_run: false,
             root_override: None,
+            config_dir: None,
+            state_dir: None,
         };
         let start_rep = execute_start(PlatformKind::Windows, &opts, &win_exec).expect("win start");
         assert_eq!(
@@ -1028,6 +1050,8 @@ mod tests {
             mode: BootstrapMode::System,
             dry_run: false,
             root_override: None,
+            config_dir: None,
+            state_dir: None,
         };
         let l_start =
             execute_start(PlatformKind::Linux, &linux_opts, &linux_exec).expect("linux start");
@@ -1074,5 +1098,26 @@ mod tests {
         assert!(!linux_status.user.running);
         assert!(linux_status.system.installed);
         assert!(linux_status.system.running);
+    }
+
+    #[test]
+    fn windows_system_install_includes_explicit_config_and_state_dirs() {
+        let exec = FakeCommandExecutor::default();
+        let opts = BootstrapOptions {
+            binary_path: PathBuf::from(r"C:\ProgramData\pengj-env\bin\pengj-env.exe"),
+            mode: BootstrapMode::System,
+            dry_run: true,
+            root_override: None,
+            config_dir: Some(PathBuf::from(r"C:\ProgramData\pengj-env")),
+            state_dir: Some(PathBuf::from(r"C:\ProgramData\pengj-env\state")),
+        };
+        let report = execute_install(PlatformKind::Windows, &opts, &exec).unwrap();
+        let bin_arg = report.commands[0]
+            .args
+            .iter()
+            .find(|a| a.contains("service"))
+            .unwrap();
+        assert!(bin_arg.contains("--config"));
+        assert!(bin_arg.contains("--state-dir"));
     }
 }

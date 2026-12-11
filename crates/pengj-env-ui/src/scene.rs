@@ -113,6 +113,8 @@ pub enum HitAction {
     ToggleLogsErrorsOnly,
     RefreshLogs,
     ValidateConfig,
+    RefreshRepoStatus,
+    PreviewRepoPull,
     SetBootstrapMode(BootstrapMode),
     PreviewBootstrap { op: BootstrapOperation },
     CheckUpdate,
@@ -773,13 +775,76 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 "Validate Config",
-                140.0,
+                134.0,
                 true,
                 false,
                 Some(FluentIcon::Check),
                 false,
                 HitAction::ValidateConfig,
             );
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Repo Status",
+                112.0,
+                false,
+                false,
+                Some(FluentIcon::Refresh),
+                false,
+                HitAction::RefreshRepoStatus,
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
+                "Preview Pull",
+                118.0,
+                false,
+                false,
+                Some(FluentIcon::Eye),
+                false,
+                HitAction::PreviewRepoPull,
+            );
+
+            let push_confirm = state.pending_confirm == Some(ConfirmAction::PushRepo);
+            let pull_confirm = state.pending_confirm == Some(ConfirmAction::PullRepo);
+            let mut rx = right_edge;
+            let push_w = if push_confirm { 126.0 } else { 104.0 };
+            if rx - push_w >= x + 8.0 {
+                rx -= push_w;
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(rx, y, push_w, TOOLBAR_HEIGHT),
+                    label: if push_confirm {
+                        String::from("Confirm Push")
+                    } else {
+                        String::from("Push Repo")
+                    },
+                    active: push_confirm,
+                    danger: push_confirm,
+                    icon: Some(FluentIcon::Upload),
+                    is_toggle: false,
+                    segment_group: None,
+                    action: HitAction::RequestConfirm(ConfirmAction::PushRepo),
+                });
+                rx -= gap;
+            }
+            let pull_w = if pull_confirm { 124.0 } else { 102.0 };
+            if rx - pull_w >= x + 8.0 {
+                rx -= pull_w;
+                buttons.push(ToolbarButton {
+                    rect: Rect::new(rx, y, pull_w, TOOLBAR_HEIGHT),
+                    label: if pull_confirm {
+                        String::from("Confirm Pull")
+                    } else {
+                        String::from("Pull Repo")
+                    },
+                    active: true,
+                    danger: pull_confirm,
+                    icon: Some(FluentIcon::Download),
+                    is_toggle: false,
+                    segment_group: None,
+                    action: HitAction::RequestConfirm(ConfirmAction::PullRepo),
+                });
+            }
         }
         NavPage::Bootstrap => {
             push_segment(
@@ -1690,6 +1755,48 @@ fn draw_config_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
         ));
     }
 
+    let repo = &state.repo_status;
+    let repo_desc = if repo.is_git_repo {
+        let remote = repo.remote_url.as_deref().unwrap_or("<no remote>");
+        let local_tag = if repo.local_toml_exists {
+            if repo.local_toml_ignored {
+                "local.toml ignored"
+            } else {
+                "WARNING: local.toml not ignored"
+            }
+        } else {
+            "no local.toml"
+        };
+        format!("{remote} · {} · {local_tag}", repo.summary)
+    } else {
+        String::from("Not bound — run `pengj-env repo bind <owner/repo>` to connect GitHub")
+    };
+    let repo_badge = if repo.is_git_repo {
+        repo.branch.clone().unwrap_or_else(|| String::from("git"))
+    } else {
+        String::from("Unbound")
+    };
+    rows.push(InfoCardRow::card(
+        "GitHub Config Repository",
+        repo_desc,
+        repo_badge,
+        FluentIcon::Cloud,
+    ));
+
+    if let Some(sync_view) = &state.repo_preview {
+        let mode = if sync_view.dry_run {
+            "Preview"
+        } else {
+            "Applied"
+        };
+        rows.push(InfoCardRow::card(
+            format!("Repo Sync ({})", sync_view.action),
+            &sync_view.summary,
+            mode,
+            FluentIcon::Sync,
+        ));
+    }
+
     rows.push(InfoCardRow::card(
         "Config Directory",
         &state.config_overview.config_dir,
@@ -2093,6 +2200,7 @@ mod tests {
                     agent_endpoint: String::from("unix:///tmp/agent.sock"),
                     service_endpoint: String::from("unix:///tmp/service.sock"),
                 },
+                repo_status: crate::client::RepoStatusView::default(),
             })),
         );
         reduce(
