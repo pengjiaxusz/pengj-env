@@ -444,11 +444,7 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
             let manifest_sha256 = sha256_hex(&manifest_bytes);
 
             let replaced_files = if opts.dry_run {
-                let plan = plan_update(
-                    &opts.install_dir,
-                    &manifest,
-                    Some(&opts.current_version),
-                )?;
+                let plan = plan_update(&opts.install_dir, &manifest, Some(&opts.current_version))?;
                 plan.actions
                     .into_iter()
                     .filter_map(|action| match action {
@@ -486,7 +482,8 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
             });
         }
         Err(
-            pengj_updater::UpdateError::Transport(_) | pengj_updater::UpdateError::ReleaseNotFound(_),
+            pengj_updater::UpdateError::Transport(_)
+            | pengj_updater::UpdateError::ReleaseNotFound(_),
         ) => {
             // 远端未发布增量清单时无缝回退至完整归档双二进制原子更新
         }
@@ -871,9 +868,10 @@ mod tests {
         fs::write(tmp.path().join("pengj-env"), &old_cli).expect("write old cli");
         fs::write(tmp.path().join("pengj-env-gui"), b"old-gui-v0.2.0").expect("write old gui");
 
-        let cli_patch = generate_delta_with_threshold(&old_cli, &new_cli, new_cli.len() as u64, 1.0)
-            .expect("generate cli delta")
-            .expect("delta should be produced");
+        let cli_patch =
+            generate_delta_with_threshold(&old_cli, &new_cli, new_cli.len() as u64, 1.0)
+                .expect("generate cli delta")
+                .expect("delta should be produced");
 
         let base = "https://github.com/pengjiaxusz/pengj-env/releases/download/v0.3.0";
         let cli_patch_url = format!("{base}/pengj-env.pjdelta");
@@ -958,7 +956,11 @@ mod tests {
         assert!(!report.skipped_up_to_date);
         assert_eq!(report.asset_name, "update-manifest-linux-x64.json");
         assert!(report.replaced_files.contains(&String::from("pengj-env")));
-        assert!(report.replaced_files.contains(&String::from("pengj-env-gui")));
+        assert!(
+            report
+                .replaced_files
+                .contains(&String::from("pengj-env-gui"))
+        );
         assert_eq!(fs::read(tmp.path().join("pengj-env")).unwrap(), new_cli);
         assert_eq!(fs::read(tmp.path().join("pengj-env-gui")).unwrap(), new_gui);
     }

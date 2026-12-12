@@ -18,14 +18,13 @@ use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
     BuiltinSettingsModule, DevToolsPolicy, JsonSettingsStore, NavigationShell, NavigationViewEvent,
-    SettingsCanvasView, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind,
-    ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
+    SettingsCanvasView, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind, ThemePreference,
+    UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
 };
 
 use crate::client::{
     AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
     EnvSyncPreviewView, RepoStatusView, RepoSyncView, ScopeConnectionState, ShimsPreviewView,
-    UpdateCheckView,
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
@@ -432,9 +431,9 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         let events = self.settings_view.handle_click(pos);
         let mut host_actions = Vec::new();
         for ev in &events {
-            if let BridgeEventOutcome::HostAction(action) =
-                self.updater
-                    .handle_settings_event(ev, &mut self.settings_view.state)
+            if let BridgeEventOutcome::HostAction(action) = self
+                .updater
+                .handle_settings_event(ev, &mut self.settings_view.state)
             {
                 host_actions.push(action);
             }
@@ -1769,18 +1768,14 @@ mod tests {
         }
 
         let tmp = TempDir::new().expect("temp dir");
-        let config = AppUpdaterConfig::new(
-            "pengjiaxusz/pengj-env",
-            "pengj-env",
-            "0.5.1",
-            "pengj-env",
-        )
-        .with_paths(
-            tmp.path().to_path_buf(),
-            tmp.path().join("updates"),
-            tmp.path().join("pengj-env"),
-        )
-        .with_lifecycle_flags(false, true);
+        let config =
+            AppUpdaterConfig::new("pengjiaxusz/pengj-env", "pengj-env", "0.5.1", "pengj-env")
+                .with_paths(
+                    tmp.path().to_path_buf(),
+                    tmp.path().join("updates"),
+                    tmp.path().join("pengj-env"),
+                )
+                .with_lifecycle_flags(false, true);
         let updater = crate::updater::PengjEnvUpdater::with_backend(config, Arc::new(StubBackend))
             .expect("init updater with stub backend");
 
@@ -1815,11 +1810,12 @@ mod tests {
 
         // 3. 模拟 Network 连通性测试事件通过 UpdateSettingsBridge 回写至 SettingsState
         let mut settings = app.settings_view().state.clone();
-        let _ = app
-            .updater
-            .handle_settings_event(&SettingsEvent::NetworkTestConnectivityRequested, &mut settings);
+        let _ = app.updater.handle_settings_event(
+            &SettingsEvent::NetworkTestConnectivityRequested,
+            &mut settings,
+        );
         thread::sleep(Duration::from_millis(80));
-        let _ = app.updater.sync_settings(&mut settings);
+        let _ = app.updater.sync_to_settings(&mut settings);
         assert!(
             settings
                 .network
