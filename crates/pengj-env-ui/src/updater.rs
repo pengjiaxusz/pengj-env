@@ -199,7 +199,10 @@ impl PengjEnvUpdater {
     }
 
     /// 触发一次显式更新检查（清除当前会话的横幅收起状态并同步最新状态）。
-    pub fn trigger_check_for_updates(&mut self, settings: &mut SettingsState) -> BridgeEventOutcome {
+    pub fn trigger_check_for_updates(
+        &mut self,
+        settings: &mut SettingsState,
+    ) -> BridgeEventOutcome {
         self.handle_settings_event(&SettingsEvent::UpdateCheckRequested, settings)
     }
 

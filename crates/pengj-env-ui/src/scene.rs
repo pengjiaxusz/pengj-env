@@ -31,19 +31,18 @@ use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, TerminalViewDe
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 use unbound_ui::widgets::{AlignX, AlignY};
 use unbound_ui::{
-    ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID,
-    NavigationShell, NavigationViewIcon, NavigationViewItem, NavigationViewLayout,
-    NavigationViewMenuItem, NavigationViewPaneDisplayMode, PointerPhase, Rect,
-    SettingsCanvasView, SettingsItemMeta, SettingsModuleDescriptor, SettingsModuleId,
-    SettingsRegistry, SettingsState, ThemePreference, Token, UPDATE_BANNER_DEFAULT_HEIGHT,
-    UiCanvas, UpdateBannerAction, UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState,
-    UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2, emit_update_banner_with_shaper,
-    emit_update_status_badge,
+    ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
+    NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
+    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsCanvasView, SettingsItemMeta,
+    SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsState, ThemePreference,
+    Token, UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas, UpdateBannerAction, UpdateBannerDesc,
+    UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2,
+    emit_update_banner_with_shaper, emit_update_status_badge,
 };
 
 use crate::client::BootstrapOperation;
-use crate::updater::localized_banner_labels;
 use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, UiState};
+use crate::updater::localized_banner_labels;
 
 /// 导航项 ID：Tasks。
 pub const NAV_ID_TASKS: u64 = 1;
@@ -1371,13 +1370,7 @@ pub fn draw_with_navigation_and_settings(
     if let (Some(banner_rect), Some(banner_state)) =
         (content_layout.update_banner_rect, &state.update_banner)
     {
-        draw_shell_update_banner(
-            state,
-            banner_rect,
-            banner_state,
-            cursor_pos,
-            canvas,
-        );
+        draw_shell_update_banner(state, banner_rect, banner_state, cursor_pos, canvas);
     }
 
     if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
@@ -1443,7 +1436,6 @@ pub fn draw_with_navigation_and_settings(
     canvas.pop_clip();
     compute_content_hit_targets(state, &content_layout)
 }
-
 
 fn draw_shell_update_badge(
     state: &UiState,
@@ -1518,19 +1510,14 @@ fn draw_shell_update_banner(
             }),
     };
     let mut text_ctx = canvas.text_ctx();
-    let out = emit_update_banner_with_shaper(
-        NODE_UPDATE_BANNER,
-        &desc,
-        parts,
-        |text, r, size| {
-            let align_x = if r == layout.text_rect {
-                AlignX::Left
-            } else {
-                AlignX::Center
-            };
-            text_ctx.shape_line_ellipsized(text, r, size, 400, align_x, AlignY::Middle)
-        },
-    );
+    let out = emit_update_banner_with_shaper(NODE_UPDATE_BANNER, &desc, parts, |text, r, size| {
+        let align_x = if r == layout.text_rect {
+            AlignX::Left
+        } else {
+            AlignX::Center
+        };
+        text_ctx.shape_line_ellipsized(text, r, size, 400, align_x, AlignY::Middle)
+    });
     canvas.widget(out);
 }
 
