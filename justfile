@@ -22,6 +22,8 @@ import '.pengj-templates/just/worktree.just'
 
 import '.pengj-templates/just/rust-ci.just'
 
+import '.pengj-templates/just/release.just'
+
 import '.pengj-templates/just/rust-workspace.just'
 
 
