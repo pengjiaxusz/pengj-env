@@ -1,6 +1,6 @@
 name: Release
 
-# 纯手动触发发版流程：按 tag_name 直接打 tag 与发布，不创建 Release PR，统一委托上游 release-manual-reusable.yml。
+# 纯手动触发发版流程：按 tag_name 直接打 tag 与发布（支持 draft 与 dry_run），统一委托上游 release-manual-reusable.yml。
 on:
   workflow_dispatch:
     inputs:
@@ -8,8 +8,23 @@ on:
         description: "目标发布版本标签（如 v0.9.1，缺省前导 v 时自动补全）"
         required: true
         type: string
+      target_ref:
+        description: "创建新 tag 或试运行时指向的目标分支或提交（留空则使用当前触发分支/提交）"
+        required: false
+        type: string
+        default: ""
       prerelease:
         description: "是否强制标记为预发布（tag 含 '-' 时也会自动标记）"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "是否将 GitHub Release 创建为草稿（draft）模式（dry_run=true 时自动忽略）"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "试运行模式：跳过创建远端 Tag 与 GitHub Release，完整执行构建、打包、增量校验与 SHA256SUMS.txt 汇总并上传归档"
         required: false
         type: boolean
         default: false
@@ -26,7 +41,10 @@ jobs:
     uses: pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main
     with:
       tag_name: ${{ inputs.tag_name }}
+      target_ref: ${{ inputs.target_ref }}
       prerelease: ${{ inputs.prerelease }}
+      draft: ${{ inputs.draft }}
+      dry_run: ${{ inputs.dry_run }}
       package_name: pengj-env-cli
       binary_name: pengj-env
       archive_prefix: pengj-env
@@ -36,3 +54,8 @@ jobs:
       submodules: true
       matrix_json: '{"include":[{"id":"windows-x64","runner":"windows-latest","os":"windows","arch":"x86_64","rust_target":"x86_64-pc-windows-msvc","gui_target":"x86_64-pc-windows-msvc"},{"id":"windows-arm64","runner":"windows-11-arm","os":"windows","arch":"arm64","rust_target":"aarch64-pc-windows-msvc","gui_target":"aarch64-pc-windows-msvc"},{"id":"linux-x64","runner":"ubuntu-latest","os":"linux","arch":"x86_64","rust_target":"x86_64-unknown-linux-musl","gui_target":"x86_64-unknown-linux-gnu"},{"id":"linux-arm64","runner":"ubuntu-24.04-arm","os":"linux","arch":"arm64","rust_target":"aarch64-unknown-linux-musl","gui_target":"aarch64-unknown-linux-gnu"}]}'
       upload_installers: true
+      delta_enabled: true
+      delta_window: 3
+      delta_patch_threshold: "0.70"
+      delta_compression: "lz"
+      delta_manifest_prefix: "update-manifest"

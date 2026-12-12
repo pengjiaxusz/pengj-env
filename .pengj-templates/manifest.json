@@ -200,6 +200,7 @@
     ".gitignore": "9baff1485772ec8ad02c975d0ac90fd191983c33244b9c1fbe052de0e7279b9a",
     ".pengj-templates/gate.toml": "61b09888b497f835eba2952e04892bc8668758dda5a075263233e6e7cae8ef36",
     ".pengj-templates/just/gate.just": "7106205b7bc88ab81d4befa27ae9bc4a7bdebe1c2918af18b93e2d12a9ce2bfb",
+    ".pengj-templates/just/release.just": "fed3ec635ad5c3bc9df7ec5f7c1e42bed90622d78b9c31d91e921c919c76e2b5",
     ".pengj-templates/just/rust-ci.just": "4fbc718ff05a9f5bffea4fbb70aa4b1c5975562b149d4e291272164b372ebfc1",
     ".pengj-templates/just/rust-workspace.just": "da946947687a13da67de76ea2414884a895ad72d6ecadb8b5315b04fe07fcfe5",
     ".pengj-templates/just/subrepo.just": "73084fbde5c27605622aa7c99341a1badcf116263d3e217f9296e7abcf03bfa9",
@@ -216,7 +217,7 @@
     "AGENTS.md": "f5d550562d201775dd583a5a9cac4cf95b2b6c480328cd973075654ef1fa9f48",
     "CONTRIBUTING.md": "6fd0822ce13702d3778fb6b3feba1aa352999fc3f4f80bd4751b9e7513dcf15d",
     "Cargo.toml": "a8cb1a695fb72c331d552c215b92343acc750354c394e400efa2f2ddff952697",
-    "justfile": "6ddc1ea60c84c55325398f99728bc16c9390a9c2cf18c94acb9e2bb3f2448485",
+    "justfile": "b0dee6ecf58daa853367532fa9935acf0935e133cc3cfd7ad80c657ec2b66c6c",
     "rust-toolchain.toml": "7271c211635386654befb235ed54aef12efe46376c4fe41c497c8d23bc1572ec"
   }
 }
