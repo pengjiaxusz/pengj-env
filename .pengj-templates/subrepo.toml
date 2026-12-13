@@ -20,6 +20,8 @@
 #   upstream = "origin/main"            # 上游跟踪分支（submodule 模式必填）
 #   local_dir = "../example-subrepo"    # 本地同级目录（local 模式必填）
 #   has_workspace = false               # 该子仓库是否自带工作区定义，默认 false
+#   expose_skills = ["example-skill"]   # 可选：需要通过 `doctor --fix` 投影到根仓
+#                                      #   .agents/skills/ 的子仓技能名列表
 #
 # 依赖模式是封闭枚举：写出上面三个以外的值就是硬错误，绝不静默接受笔误。
 # 必填字段缺失同理——登记表宁可解析失败，也不肯「检查得比它声称的少」。

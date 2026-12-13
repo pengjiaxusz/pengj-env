@@ -50,7 +50,7 @@ description: >-
 - 适用于所有提交入口（含宿主提供的 `/commit` 命令与手写 `git commit`）：此类命令生成的英文标题必须先改写为中文再提交。
 
 
-- 允许的提交 `<scope>` 白名单以 `.pengj-templates/gate.toml`（`[commit].scopes`）为准。
+- 提交 `<scope>` 默认写简洁小写模块名（`.pengj-templates/gate.toml` 中 `commit.scopes = ["*"]` 仅做格式校验）；仅当项目显式配置了静态白名单时按白名单填写。
 
 提交规范、语义拆分与 Amend 约束详见：[references/commit.md](references/commit.md)。
 
