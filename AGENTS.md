@@ -23,3 +23,9 @@ Issue 与 Spec 存放在本仓库的 GitHub Issues（`pengjiaxusz/pengj-env`）�
 ### Domain docs
 
 单上下文（single-context）：仓库根目录 `GLOSSARY.md` + `docs/adr/`（已维护 `GLOSSARY.md` 与 `ADR-0001`~`ADR-0008`）。详见 `docs/agents/domain.md`。
+
+### 界面密度档位与设计决策指针（Balanced 工作台）
+
+- **默认密度档位**：`pengj-env-gui` 以 **Balanced** 为主干（Tasks / Env Sync / App Shims / Config / Bootstrap 视图，`4 / 8px` 步距、`28–32px` 控件、壳层 `Mica` + 主内容区纯色）；Logs 与差异检视可局部降档 **Compact**，系统/设置卡片按需切换 **Spacious**（遵循 `win11-settings-design`）。
+- **组装与控件选型真源**：`unbound-ui-design-guide` 技能（真源位于 `submodules/unbound-ui/.agents/skills/unbound-ui-design-guide/`，经 `.pengj-templates/subrepo.toml` 的 `expose_skills` 投影至根仓 `.agents/skills/`；单次任务按场景仅读 1–2 个分片）。
+- **设置页与图标真源**：设置页像素级契约遵循 `win11-settings-design` 技能；图标 T0–T4 五层克制分层遵循 `submodules/unbound-ui/docs/icon-style-guide.md`。
