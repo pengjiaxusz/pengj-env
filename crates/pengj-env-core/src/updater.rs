@@ -1055,6 +1055,7 @@ mod tests {
 
     #[test]
     fn self_update_with_verifier_enforces_manifest_signature() {
+        use pengj_updater::{MANIFEST_SCHEMA_VERSION, ManifestFile};
         let tmp = TempDir::new().expect("temp dir");
         let target = ReleaseTarget {
             os: "linux",
