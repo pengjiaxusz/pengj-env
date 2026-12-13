@@ -3041,6 +3041,7 @@ dependencies = [
  "unbound-input",
  "unbound-math",
  "unbound-platform",
+ "unbound-text",
  "unbound-theme",
  "unbound-widgets",
  "unbound-world",
