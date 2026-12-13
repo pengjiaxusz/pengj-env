@@ -41,3 +41,4 @@ path = "submodules/unbound-ui"
 mode = "submodule"
 upstream = "origin/main"
 has_workspace = true
+expose_skills = ["unbound-ui-design-guide", "win11-settings-design"]
