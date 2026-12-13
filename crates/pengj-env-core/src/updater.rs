@@ -410,6 +410,20 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
     target: ReleaseTarget,
     opts: &SelfUpdateOptions,
 ) -> Result<SelfUpdateReport, UpdateError> {
+    execute_self_update_with_verifier(transport, extractor, target, opts, None)
+}
+
+/// 执行带可选 Ed25519 清单验签器、强制 SHA-256 校验与事务性原子替换的自更新流程。
+///
+/// 未传入验签器时保持无签名平滑降级；传入验签器时强制校验 `signature_ed25519_hex`，
+/// 篡改或缺失签名将返回 [`UpdateError::Signature`]。
+pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtractor>(
+    transport: &T,
+    extractor: &E,
+    target: ReleaseTarget,
+    opts: &SelfUpdateOptions,
+    verifier: Option<&dyn pengj_updater::ManifestSignatureVerifier>,
+) -> Result<SelfUpdateReport, UpdateError> {
     let source = TransportSourceAdapter(transport);
     let policy = VersionPolicy::stable().with_force(opts.force);
     let release = match opts.target_version.as_deref() {
@@ -441,6 +455,15 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
                 UpdateError::InvalidManifest(format!("manifest is not valid UTF-8: {err}"))
             })?;
             let manifest = UpdateManifest::from_json(manifest_text)?;
+            if let Some(sig_verifier) = verifier {
+                let sig_hex = manifest.signature_ed25519_hex.as_deref().ok_or_else(|| {
+                    UpdateError::Signature(String::from(
+                        "update manifest is missing required signature_ed25519_hex",
+                    ))
+                })?;
+                let canonical = manifest.canonical_signing_bytes();
+                sig_verifier.verify(&canonical, sig_hex)?;
+            }
             let manifest_sha256 = sha256_hex(&manifest_bytes);
 
             let replaced_files = if opts.dry_run {
