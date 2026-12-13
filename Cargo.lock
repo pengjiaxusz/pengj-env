@@ -3087,6 +3087,7 @@ dependencies = [
  "unbound-text",
  "unbound-theme",
  "unbound-updater",
+ "unbound-welcome",
  "unbound-widgets",
  "unbound-world",
 ]
@@ -3113,6 +3114,25 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "unbound-math",
+]
+
+[[package]]
+name = "unbound-welcome"
+version = "0.1.0"
+dependencies = [
+ "accesskit",
+ "serde",
+ "serde_json",
+ "unbound-a11y",
+ "unbound-abi",
+ "unbound-app",
+ "unbound-icons",
+ "unbound-input",
+ "unbound-math",
+ "unbound-text",
+ "unbound-theme",
+ "unbound-widgets",
+ "unbound-world",
 ]
 
 [[package]]
