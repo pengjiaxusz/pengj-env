@@ -479,3 +479,66 @@ fn format_compact_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+
+#[cfg(test)]
+mod ed25519_manifest_tests {
+    use super::*;
+    use pengj_updater::{UpdateError, UpdateManifest};
+    use unbound_ui::unbound_updater::{Ed25519ManifestVerifier, RFC8032_ALL_ZERO_SEED_PUBLIC_KEY};
+
+    fn bytes_to_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    #[test]
+    fn pengj_env_ed25519_four_scenarios_e2e() {
+        // 1. Default config degrades smoothly when UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX is unset
+        let default_cfg = PengjEnvUpdater::default_config();
+        if option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX").is_none() {
+            assert!(default_cfg.signature_verifier.is_none());
+        }
+        assert!(Ed25519ManifestVerifier::from_public_key_hex(None).is_none());
+        assert!(Ed25519ManifestVerifier::from_public_key_hex(Some("  ")).is_none());
+
+        // 2. RFC 8032 all-zero test seed public key is rejected
+        let zero_pub_hex = bytes_to_hex(&RFC8032_ALL_ZERO_SEED_PUBLIC_KEY);
+        assert!(Ed25519ManifestVerifier::from_public_key_hex(Some(&zero_pub_hex)).is_none());
+        let zero_cfg = default_cfg
+            .clone()
+            .with_ed25519_public_key_hex(Some(&zero_pub_hex));
+        assert!(zero_cfg.signature_verifier.is_none());
+
+        // 3. Valid key pair signs canonical manifest bytes and verifies
+        const TEST_PUB_HEX: &str =
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+        const TEST_SIG_HEX: &str = "d7f766b174dc4c43a1912360f0f6ec21d3baf97099f1c3613394b53fde093ff87372a3ed048fc2e36ff4855afad198a3be3245795e859c7bbe210cd442c08306";
+        let valid_cfg = default_cfg.with_ed25519_public_key_hex(Some(TEST_PUB_HEX));
+        let verifier = valid_cfg
+            .signature_verifier
+            .as_ref()
+            .expect("valid Ed25519 public key must register built-in verifier");
+
+        let manifest_json = format!(
+            r#"{{"schema_version":1,"version":"9.9.9","channel":"stable","platform":"windows-x64","published_at":"2026-12-13T00:00:00Z","files":[],"deltas":[],"full_package":{{"url":"https://example.invalid/pengj-env-9.9.9-windows-x64.zip","sha256":"{}","size":1024}}}}"#,
+            "a".repeat(64)
+        );
+        let mut manifest = UpdateManifest::from_json(&manifest_json).expect("parse test manifest");
+        let canonical = manifest.canonical_signing_bytes();
+        manifest.signature_ed25519_hex = Some(TEST_SIG_HEX.to_owned());
+        assert!(verifier.verify(&canonical, TEST_SIG_HEX).is_ok());
+
+        // 4. Tampered manifest is rejected with UpdateError::Signature
+        let mut tampered = manifest.clone();
+        tampered.version = "9.9.10-tampered".to_owned();
+        let tampered_canonical = tampered.canonical_signing_bytes();
+        assert!(matches!(
+            verifier.verify(&tampered_canonical, TEST_SIG_HEX),
+            Err(UpdateError::Signature(_))
+        ));
+    }
+}

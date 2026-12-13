@@ -1154,6 +1154,7 @@ fn control_state_for(
     ControlState {
         phase,
         focused: false,
+        focus_visible: false,
         disabled,
         selected,
     }
@@ -1363,7 +1364,7 @@ pub fn draw_with_navigation_and_settings(
             &alert,
             banner_rect,
             ControlState::default(),
-            &(),
+            &Default::default(),
         );
     }
 
@@ -1385,7 +1386,7 @@ pub fn draw_with_navigation_and_settings(
             &alert,
             fb_rect,
             ControlState::default(),
-            &(),
+            &Default::default(),
         );
     }
 
@@ -1692,7 +1693,7 @@ fn draw_tasks_page(
             &alert,
             empty_rect,
             ControlState::default(),
-            &(),
+            &Default::default(),
         );
         return;
     }
@@ -2318,7 +2319,13 @@ fn draw_info_cards(rows: &[InfoCardRow], body_rect: Rect, canvas: &mut UiCanvas<
             if !row.description.is_empty() {
                 alert = alert.with_message(&row.description);
             }
-            canvas.emit_widget(node_id, &alert, row_rect, ControlState::default(), &());
+            canvas.emit_widget(
+                node_id,
+                &alert,
+                row_rect,
+                ControlState::default(),
+                &Default::default(),
+            );
         } else {
             let card = SettingsCardDesc::new(row_rect, &row.title)
                 .with_description(&row.description)

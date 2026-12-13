@@ -410,6 +410,20 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
     target: ReleaseTarget,
     opts: &SelfUpdateOptions,
 ) -> Result<SelfUpdateReport, UpdateError> {
+    execute_self_update_with_verifier(transport, extractor, target, opts, None)
+}
+
+/// 执行带可选 Ed25519 清单验签器、强制 SHA-256 校验与事务性原子替换的自更新流程。
+///
+/// 未传入验签器时保持无签名平滑降级；传入验签器时强制校验 `signature_ed25519_hex`，
+/// 篡改或缺失签名将返回 [`UpdateError::Signature`]。
+pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtractor>(
+    transport: &T,
+    extractor: &E,
+    target: ReleaseTarget,
+    opts: &SelfUpdateOptions,
+    verifier: Option<&dyn pengj_updater::ManifestSignatureVerifier>,
+) -> Result<SelfUpdateReport, UpdateError> {
     let source = TransportSourceAdapter(transport);
     let policy = VersionPolicy::stable().with_force(opts.force);
     let release = match opts.target_version.as_deref() {
@@ -441,6 +455,15 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
                 UpdateError::InvalidManifest(format!("manifest is not valid UTF-8: {err}"))
             })?;
             let manifest = UpdateManifest::from_json(manifest_text)?;
+            if let Some(sig_verifier) = verifier {
+                let sig_hex = manifest.signature_ed25519_hex.as_deref().ok_or_else(|| {
+                    UpdateError::Signature(String::from(
+                        "update manifest is missing required signature_ed25519_hex",
+                    ))
+                })?;
+                let canonical = manifest.canonical_signing_bytes();
+                sig_verifier.verify(&canonical, sig_hex)?;
+            }
             let manifest_sha256 = sha256_hex(&manifest_bytes);
 
             let replaced_files = if opts.dry_run {
@@ -1008,5 +1031,139 @@ mod tests {
             fs::read(tmp.path().join("pengj-env")).expect("read cli"),
             b"intact-old-cli"
         );
+    }
+
+    struct StaticVerifier {
+        expected_sig: String,
+    }
+
+    impl pengj_updater::ManifestSignatureVerifier for StaticVerifier {
+        fn verify(
+            &self,
+            _canonical_payload: &[u8],
+            signature_hex: &str,
+        ) -> Result<(), pengj_updater::UpdateError> {
+            if signature_hex == self.expected_sig {
+                Ok(())
+            } else {
+                Err(pengj_updater::UpdateError::Signature(String::from(
+                    "signature mismatch",
+                )))
+            }
+        }
+    }
+
+    #[test]
+    fn self_update_with_verifier_enforces_manifest_signature() {
+        use pengj_updater::{MANIFEST_SCHEMA_VERSION, ManifestFile};
+        let tmp = TempDir::new().expect("temp dir");
+        let target = ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+            archive_ext: "tar.gz",
+            binary_ext: "",
+        };
+        let base = "https://github.com/pengjiaxusz/pengj-env/releases/download/v0.3.0";
+        let cli_bytes = b"signed-cli-v0.3.0".to_vec();
+        let cli_url = format!("{base}/pengj-env");
+        let base_manifest = UpdateManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            version: String::from("0.3.0"),
+            channel: String::from("stable"),
+            platform: String::from("linux-x64"),
+            published_at: String::from("2026-12-13T00:00:00Z"),
+            full_package: None,
+            components: Vec::new(),
+            files: vec![ManifestFile {
+                path: String::from("pengj-env"),
+                sha256: sha256_hex(&cli_bytes),
+                size: cli_bytes.len() as u64,
+                executable: true,
+                component: String::from("cli"),
+                archive_url: cli_url.clone(),
+                archive_sha256: sha256_hex(&cli_bytes),
+                archive_size: cli_bytes.len() as u64,
+                compression: String::from("none"),
+            }],
+            deltas: Vec::new(),
+            removed_files: Vec::new(),
+            signature_ed25519_hex: None,
+        };
+        let opts = SelfUpdateOptions {
+            repo: String::from(DEFAULT_GITHUB_REPO),
+            current_version: String::from("0.2.0"),
+            target_version: None,
+            force: false,
+            dry_run: true,
+            install_dir: tmp.path().to_path_buf(),
+        };
+        let extractor = FakeExtractor { entries: vec![] };
+        let verifier = StaticVerifier {
+            expected_sig: "ab".repeat(64),
+        };
+
+        // 1. Missing signature_ed25519_hex is rejected when verifier is configured
+        let mut unsigned_files = HashMap::new();
+        unsigned_files.insert(
+            format!("{base}/{}", target.delta_manifest_name()),
+            base_manifest.to_json_pretty().into_bytes(),
+        );
+        let unsigned_transport = FakeTransport {
+            latest_tag: String::from("v0.3.0"),
+            files: unsigned_files,
+        };
+        let err = execute_self_update_with_verifier(
+            &unsigned_transport,
+            &extractor,
+            target,
+            &opts,
+            Some(&verifier),
+        )
+        .expect_err("unsigned manifest must be rejected when verifier is configured");
+        assert!(matches!(err, UpdateError::Signature(_)));
+
+        // 2. Invalid signature is rejected
+        let mut bad_manifest = base_manifest.clone();
+        bad_manifest.signature_ed25519_hex = Some("cd".repeat(64));
+        let mut bad_files = HashMap::new();
+        bad_files.insert(
+            format!("{base}/{}", target.delta_manifest_name()),
+            bad_manifest.to_json_pretty().into_bytes(),
+        );
+        let bad_transport = FakeTransport {
+            latest_tag: String::from("v0.3.0"),
+            files: bad_files,
+        };
+        let err = execute_self_update_with_verifier(
+            &bad_transport,
+            &extractor,
+            target,
+            &opts,
+            Some(&verifier),
+        )
+        .expect_err("invalid signature must be rejected");
+        assert!(matches!(err, UpdateError::Signature(_)));
+
+        // 3. Valid signature passes verification
+        let mut good_manifest = base_manifest;
+        good_manifest.signature_ed25519_hex = Some("ab".repeat(64));
+        let mut good_files = HashMap::new();
+        good_files.insert(
+            format!("{base}/{}", target.delta_manifest_name()),
+            good_manifest.to_json_pretty().into_bytes(),
+        );
+        let good_transport = FakeTransport {
+            latest_tag: String::from("v0.3.0"),
+            files: good_files,
+        };
+        let report = execute_self_update_with_verifier(
+            &good_transport,
+            &extractor,
+            target,
+            &opts,
+            Some(&verifier),
+        )
+        .expect("valid signature must pass");
+        assert_eq!(report.target_version, "0.3.0");
     }
 }

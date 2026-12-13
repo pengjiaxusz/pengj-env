@@ -23,4 +23,5 @@ unbound-theme = { path = "../../submodules/unbound-ui/crates/unbound-theme" }
 winresource = "0.1"
 
 [dev-dependencies]
+pengj-updater = { git = "https://github.com/pengjiaxusz/pengj-updater.git", rev = "ee708d31d9dd352f6d2d1d62d1e784250f408cb3" }
 tempfile.workspace = true
