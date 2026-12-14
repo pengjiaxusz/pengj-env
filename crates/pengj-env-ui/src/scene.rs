@@ -621,12 +621,17 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
             .selects_on_invoked(false),
     )];
 
+    let motion_policy = state
+        .settings
+        .motion
+        .resolve_policy(unbound_platform::prefers_reduced_motion());
     NavigationShell::new(menu_items)
         .with_pane_display_mode(NavigationViewPaneDisplayMode::Auto)
         .with_settings_visible(true)
         .with_footer_items(footer_items)
         .with_header(page_header_title(state.page))
         .with_selected(nav_page_to_id(state.page))
+        .with_motion_policy(motion_policy)
 }
 
 /// 将最新 [`UiState`] 同步至 [`NavigationShell`]（选中项、页头标题、主题标签与图标）。
@@ -653,6 +658,13 @@ pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
         if theme_item.icon.as_ref() != Some(&icon) {
             theme_item.icon = Some(icon);
         }
+    }
+    let motion_policy = state
+        .settings
+        .motion
+        .resolve_policy(unbound_platform::prefers_reduced_motion());
+    if shell.motion_policy() != motion_policy {
+        shell.set_motion_policy(motion_policy);
     }
 }
 

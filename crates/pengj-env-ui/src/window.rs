@@ -23,7 +23,7 @@ use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
     BuiltinSettingsModule, DevToolsPolicy, FacadeAppAdapter, JsonSettingsStore, Locale,
-    NavigationShell, NavigationViewEvent, Rect, SettingsActionDecoder, SettingsEvent,
+    MotionPolicy, NavigationShell, NavigationViewEvent, Rect, SettingsActionDecoder, SettingsEvent,
     SettingsModuleId, StartupHandle, ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2,
     WakeHandle, WidgetRouter, apply_event, apply_settings_to_context,
 };
@@ -289,6 +289,19 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         &mut self.settings_view
     }
 
+    /// 将运行时已解析的 [`MotionPolicy`] 同步至侧栏 [`NavigationShell`]。
+    pub fn sync_motion_policy(&mut self, policy: MotionPolicy) {
+        if self.nav_shell.motion_policy() != policy {
+            self.nav_shell.set_motion_policy(policy);
+        }
+    }
+
+    /// 只读访问当前 [`NavigationShell`] 生效的 [`MotionPolicy`]（便于测试断言）。
+    #[must_use]
+    pub const fn nav_shell_motion_policy(&self) -> MotionPolicy {
+        self.nav_shell.motion_policy()
+    }
+
     fn persist_settings(&self) {
         if let Some(store) = &self.settings_store {
             let _ = store.save(&self.settings_view.state);
@@ -492,6 +505,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             self.settings_view.system_dark,
             self.settings_view.system_accent,
         );
+        self.sync_motion_policy(ctx.motion_policy());
         if let Some(action) = host_action {
             self.handle_updater_host_action(action, None);
         }
@@ -1430,6 +1444,8 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
             app.settings_view().system_dark,
             app.settings_view().system_accent,
         );
+        let motion_policy = ctx.motion_policy();
+        self.facade.app_mut().sync_motion_policy(motion_policy);
     }
 
     fn reduce(
@@ -2048,5 +2064,85 @@ mod tests {
         app.handle_hit_action(HitAction::UpdateBanner(UpdateBannerAction::Dismiss), None);
         assert_eq!(app.state().update_banner, None);
         assert_eq!(app.state().update_badge, UpdateStatusBadgeState::Failed);
+    }
+
+    #[test]
+    fn motion_settings_json_store_roundtrip_syncs_to_runtime_and_nav_shell() {
+        use super::PengjEnvApplication;
+        use unbound_app::KeyboardA11yHarness;
+        use unbound_ui::{AppConfig, MotionCategory, ReducedMotionMode, SettingsState};
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let settings_path = tmp.path().join(UI_SETTINGS_FILE_NAME);
+        let store = JsonSettingsStore::new(&settings_path);
+
+        // 1. 持久化四分类动效配置并通过 JsonSettingsStore 回读
+        let mut persisted = SettingsState::default();
+        persisted.motion.enabled = true;
+        persisted.motion.animation_speed = 1.5;
+        persisted.motion.reduced_motion = ReducedMotionMode::AlwaysOff;
+        persisted.motion.categories.movement.speed_scale = Some(2.0);
+        persisted.motion.categories.scrolling.enabled = false;
+        persisted.motion.categories.decorative.enabled = false;
+        store.save(&persisted).expect("save motion settings");
+
+        let loaded = store.load_or_default();
+        assert_eq!(loaded.motion, persisted.motion);
+
+        // 2. 启动 PengjEnvApplication 并验证 init 经 apply_motion_settings 同步至 Runtime 与 NavigationShell
+        let state = UiState {
+            settings: loaded,
+            ..UiState::default()
+        };
+        let app = PengjEnvDesktopApp::with_settings_store(
+            MockClient::new(),
+            state,
+            Duration::from_secs(10),
+            Some(store),
+        );
+        let expected = persisted.motion.resolve_policy(false);
+        assert_eq!(app.nav_shell_motion_policy(), expected);
+
+        let harness = KeyboardA11yHarness::new(
+            PengjEnvApplication::new(AppConfig::default(), app),
+            1280,
+            720,
+        );
+        let policy = harness.runtime().context().motion_policy();
+        assert_eq!(policy, expected);
+        assert!(policy.category(MotionCategory::Movement).enabled);
+        assert!((policy.category(MotionCategory::Movement).speed_scale - 2.0).abs() < 1e-4);
+        assert!(!policy.category(MotionCategory::Scrolling).enabled);
+        assert!(!policy.category(MotionCategory::Decorative).enabled);
+
+        // 3. 兼容旧版顶层 smooth_scrolling=false 的 JSON 反序列化并经 init 闭环同步
+        let legacy_path = tmp.path().join("legacy-ui-settings.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"motion":{"animation_speed":1.25,"reduced_motion":"AlwaysOff","smooth_scrolling":false}}"#,
+        )
+        .expect("write legacy settings json");
+        let legacy_loaded = JsonSettingsStore::new(&legacy_path).load_or_default();
+        assert!(legacy_loaded.motion.enabled);
+        assert!(!legacy_loaded.motion.categories.scrolling.enabled);
+        assert_eq!(
+            legacy_loaded.motion.reduced_motion,
+            ReducedMotionMode::AlwaysOff
+        );
+        let legacy_app = PengjEnvDesktopApp::new(
+            MockClient::new(),
+            UiState {
+                settings: legacy_loaded,
+                ..UiState::default()
+            },
+            Duration::from_secs(10),
+        );
+        let legacy_harness = KeyboardA11yHarness::new(
+            PengjEnvApplication::new(AppConfig::default(), legacy_app),
+            1280,
+            720,
+        );
+        let legacy_policy = legacy_harness.runtime().context().motion_policy();
+        assert!(!legacy_policy.category(MotionCategory::Scrolling).enabled);
     }
 }
