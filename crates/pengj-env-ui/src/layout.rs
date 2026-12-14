@@ -323,22 +323,11 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
             colors,
             "SystemRow",
         ),
-        NavPage::Settings => build_info_list_page(
-            &mut b,
-            &[
-                format!("Theme Preference: {:?}", state.settings.appearance.theme),
-                format!("Backdrop: {:?}", state.settings.appearance.backdrop),
-                format!(
-                    "Display Scale: {:.0}%",
-                    state.settings.display.clamped_ui_scale() * 100.0
-                ),
-                format!("Language: {}", state.settings.language.locale_tag),
-                format!("Reduced Motion: {:?}", state.settings.motion.reduced_motion),
-            ],
-            body_rect,
-            colors,
-            "SettingsRow",
-        ),
+        NavPage::Settings => {
+            // 设置页由声明式 `ViewBuilder::settings_system` 全出血承载，不再维护影子设置页副本。
+            b.open(NodeKind::Container, body_rect, "UnifiedSettingsHost");
+            b.close();
+        }
     }
 
     b.close(); // 关闭 PageBody
