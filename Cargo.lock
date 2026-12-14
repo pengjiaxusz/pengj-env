@@ -3071,6 +3071,7 @@ name = "unbound-theme"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "unbound-anim",
  "unbound-math",
 ]
 
