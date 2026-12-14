@@ -19,7 +19,7 @@ use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
 use unbound_abi::{Dim, Edges, Position, RawNodeDesc};
 use unbound_app::{ViewBuilder, mix_key};
 use unbound_math::Color;
-use unbound_theme::{CornerRole, ThemeKind, typography};
+use unbound_theme::{ThemeKind, typography};
 use unbound_ui::widgets::alert::{AlertDesc, Severity};
 use unbound_ui::widgets::badge::{BadgeDesc, BadgeVariant};
 use unbound_ui::widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
@@ -38,12 +38,12 @@ use unbound_ui::widgets::{AlignX, AlignY};
 use unbound_ui::{
     ControlState, FluentIcon, Locale, LocalizedText, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
     NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
-    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsItemMeta, SettingsModuleDescriptor,
-    SettingsModuleId, SettingsRegistry, SettingsRenderHooks, SettingsState, SettingsViewBuilderExt,
-    SettingsViewConfig, SettingsViewState, ThemePreference, Token, UPDATE_BANNER_DEFAULT_HEIGHT,
-    UiCanvas, UpdateBannerAction, UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState,
-    UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2, emit_update_banner_with_shaper,
-    emit_update_status_badge,
+    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsIconSlot, SettingsItemMeta,
+    SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsRenderHooks,
+    SettingsState, SettingsViewBuilderExt, SettingsViewConfig, SettingsViewState, ThemePreference,
+    Token, UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas, UpdateBannerAction, UpdateBannerDesc,
+    UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2,
+    emit_update_banner_with_shaper, emit_update_status_badge,
 };
 
 use crate::client::BootstrapOperation;
@@ -274,6 +274,8 @@ pub fn build_settings_registry() -> SettingsRegistry {
             String::from("pengj-env"),
             String::from("directory"),
             String::from("toml"),
+            String::from("配置"), // lang-ok: localized zh-CN search keyword
+            String::from("目录"), // lang-ok: localized zh-CN search keyword
         ]),
         SettingsItemMeta::new(
             "pengj_env.state_dir",
@@ -288,6 +290,8 @@ pub fn build_settings_registry() -> SettingsRegistry {
             String::from("state"),
             String::from("logs"),
             String::from("runtime"),
+            String::from("状态"), // lang-ok: localized zh-CN search keyword
+            String::from("日志"), // lang-ok: localized zh-CN search keyword
         ]),
         SettingsItemMeta::new(
             "pengj_env.ipc",
@@ -302,6 +306,8 @@ pub fn build_settings_registry() -> SettingsRegistry {
             String::from("ipc"),
             String::from("agent"),
             String::from("service"),
+            String::from("连接"), // lang-ok: localized zh-CN search keyword
+            String::from("服务"), // lang-ok: localized zh-CN search keyword
         ]),
     ];
     registry.register_module(desc);
@@ -402,6 +408,7 @@ impl PengjEnvSettingsView {
         let mut hooks = PengjEnvSettingsHooks {
             ui_state,
             settings_path,
+            locale: active_locale,
         };
 
         let mut host_desc = RawNodeDesc::container()
@@ -429,34 +436,11 @@ impl PengjEnvSettingsView {
     }
 }
 
-/// `pengj-env` 自定义设置模块的声明式渲染钩子实现。
+/// `pengj-env` 自定义设置模块的声明式渲染钩子实现（零特化复用 `settings_section` 与 `card`）。
 struct PengjEnvSettingsHooks<'a> {
     ui_state: &'a UiState,
     settings_path: Option<&'a Path>,
-}
-
-impl PengjEnvSettingsHooks<'_> {
-    fn render_info_card(view: &mut ViewBuilder<'_>, index: u64, title: &str, detail: String) {
-        let base_key = mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, index);
-        let mut card = RawNodeDesc::container()
-            .column()
-            .width(Dim::percent(100.0))
-            .padding(Edges::ltrb(16.0, 14.0, 16.0, 14.0))
-            .gap(4.0)
-            .radius(CornerRole::Card.base_radius())
-            .fill_token(u32::from(Token::CARD_BG.raw()))
-            .border(u32::from(Token::CARD_BORDER.raw()), 1.0);
-        card.flex_shrink = 0.0;
-        view.container(base_key, card, |inner| {
-            inner.text_primary(
-                mix_key(base_key, 1),
-                title,
-                typography::font_size::BODY_STRONG,
-                typography::weight::SEMIBOLD,
-            );
-            inner.text_muted(mix_key(base_key, 2), detail, typography::font_size::CAPTION);
-        });
-    }
+    locale: Locale,
 }
 
 impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
@@ -469,40 +453,132 @@ impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
         if custom_id != SETTINGS_MODULE_PENGJ_ENV {
             return;
         }
+        let is_zh = matches!(self.locale, Locale::ZhCn | Locale::ZhTw);
         let settings_file = self.settings_path.map_or_else(
-            || String::from("<default config dir>/ui-settings.json"),
+            || {
+                if is_zh {
+                    String::from("<默认配置目录>/ui-settings.json") // lang-ok: localized zh-CN settings copy
+                } else {
+                    String::from("<default config dir>/ui-settings.json")
+                }
+            },
             |p| p.display().to_string(),
         );
-        let config_dir = if self.ui_state.config_overview.config_dir.is_empty() {
-            String::from("<not loaded>")
+        let not_loaded = if is_zh {
+            "<未加载>" // lang-ok: localized zh-CN settings copy
         } else {
-            self.ui_state.config_overview.config_dir.clone()
+            "<not loaded>"
+        };
+        let config_dir = if self.ui_state.config_overview.config_dir.is_empty() {
+            not_loaded
+        } else {
+            self.ui_state.config_overview.config_dir.as_str()
         };
         let state_dir = if self.ui_state.config_overview.state_dir.is_empty() {
-            String::from("<not loaded>")
+            not_loaded
         } else {
-            self.ui_state.config_overview.state_dir.clone()
+            self.ui_state.config_overview.state_dir.as_str()
         };
         let profiles = if self.ui_state.config_overview.active_profiles.is_empty() {
-            String::from("<default>")
+            if is_zh {
+                String::from("<默认>") // lang-ok: localized zh-CN settings copy
+            } else {
+                String::from("<default>")
+            }
         } else {
             self.ui_state.config_overview.active_profiles.join(", ")
         };
-        let status_detail = format!(
-            "Agent: {:?} · Service: {:?} · Profiles: {profiles} · Mode: {}",
-            self.ui_state.agent_connection,
-            self.ui_state.service_connection,
-            if self.ui_state.offline_fallback {
-                "Offline"
-            } else {
-                "Online"
-            }
-        );
+        let status_detail = if is_zh {
+            format!(
+                "Agent: {:?} · Service: {:?} · 配置档位: {profiles}", // lang-ok: localized zh-CN settings copy
+                self.ui_state.agent_connection, self.ui_state.service_connection
+            )
+        } else {
+            format!(
+                "Agent: {:?} · Service: {:?} · Profiles: {profiles}",
+                self.ui_state.agent_connection, self.ui_state.service_connection
+            )
+        };
+        let section_title = if is_zh {
+            "环境与控制面概览" // lang-ok: localized zh-CN settings copy
+        } else {
+            "Environment & Control Plane"
+        };
 
-        Self::render_info_card(view, 1, "UI Settings File (Auto-save)", settings_file);
-        Self::render_info_card(view, 2, "Configuration Directory (Read-only)", config_dir);
-        Self::render_info_card(view, 3, "State & Logs Directory", state_dir);
-        Self::render_info_card(view, 4, "Control Plane Status", status_detail);
+        view.settings_section(SETTINGS_CUSTOM_CARD_KEY_BASE, section_title, |sec| {
+            sec.card(
+                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 1),
+                SettingsIconSlot::fluent(FluentIcon::FileText),
+                if is_zh {
+                    "UI 设置文件" // lang-ok: localized zh-CN settings copy
+                } else {
+                    "UI Settings File"
+                },
+                settings_file,
+                |ui, k| {
+                    ui.text_muted(
+                        k.wrapping_add(1),
+                        if is_zh {
+                            "自动保存" // lang-ok: localized zh-CN settings copy
+                        } else {
+                            "Auto-save"
+                        },
+                        typography::font_size::CAPTION,
+                    );
+                },
+            );
+            sec.card(
+                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 2),
+                SettingsIconSlot::fluent(FluentIcon::Folder),
+                if is_zh {
+                    "配置目录" // lang-ok: localized zh-CN settings copy
+                } else {
+                    "Configuration Directory"
+                },
+                config_dir,
+                |ui, k| {
+                    ui.text_muted(
+                        k.wrapping_add(1),
+                        if is_zh {
+                            "只读" // lang-ok: localized zh-CN settings copy
+                        } else {
+                            "Read-only"
+                        },
+                        typography::font_size::CAPTION,
+                    );
+                },
+            );
+            sec.card(
+                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 3),
+                SettingsIconSlot::fluent(FluentIcon::Drive),
+                if is_zh {
+                    "状态与日志目录" // lang-ok: localized zh-CN settings copy
+                } else {
+                    "State & Logs Directory"
+                },
+                state_dir,
+                |_, _| {},
+            );
+            sec.card(
+                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 4),
+                SettingsIconSlot::fluent(FluentIcon::EnvVars),
+                if is_zh {
+                    "控制面状态" // lang-ok: localized zh-CN settings copy
+                } else {
+                    "Control Plane Status"
+                },
+                status_detail,
+                |ui, k| {
+                    let status = match (is_zh, self.ui_state.offline_fallback) {
+                        (true, true) => "离线",  // lang-ok: localized zh-CN settings copy
+                        (true, false) => "在线", // lang-ok: localized zh-CN settings copy
+                        (false, true) => "Offline",
+                        (false, false) => "Online",
+                    };
+                    ui.text_muted(k.wrapping_add(1), status, typography::font_size::CAPTION);
+                },
+            );
+        });
     }
 }
 
@@ -586,6 +662,18 @@ pub fn compute_content_layout(
     state: &UiState,
     nav_layout: &NavigationViewLayout,
 ) -> ContentRegionLayout {
+    if state.page == NavPage::Settings {
+        return ContentRegionLayout {
+            header_rect: None,
+            reload_rect: None,
+            body_area: nav_layout.content_rect,
+            offline_banner_rect: None,
+            update_banner_rect: None,
+            feedback_banner_rect: None,
+            page_body_rect: nav_layout.content_rect,
+        };
+    }
+
     let body_area = nav_layout.content_body_rect();
     let header_rect = nav_layout.header_rect;
 
@@ -1535,6 +1623,10 @@ pub fn draw_with_navigation_and_settings(
 
     sync_navigation_shell(shell, state);
     let nav_layout = shell.draw(content, canvas);
+    if state.page == NavPage::Settings {
+        draw_shell_update_badge(state, &nav_layout, cursor_pos, canvas);
+        return Vec::new();
+    }
     let content_layout = compute_content_layout(state, &nav_layout);
 
     // 页头下方使用标准 DividerDesc（1px 分隔线）
@@ -2613,6 +2705,19 @@ mod tests {
                         assert!(
                             content_layout.header_rect.is_none(),
                             "Settings page hides outer header to avoid duplicate Settings title"
+                        );
+                        assert!(
+                            content_layout.reload_rect.is_none(),
+                            "Settings page hides outer Reload button for full-bleed host contract"
+                        );
+                        assert_eq!(
+                            content_layout.page_body_rect,
+                            shell.layout().content_rect,
+                            "Settings page occupies full-bleed content_rect"
+                        );
+                        assert!(
+                            shell.layout().pane_rect.size.x < 100.0,
+                            "Outer NavigationShell collapses to compact icon rail on Settings page"
                         );
                     } else {
                         let header = content_layout.header_rect.expect("header rect");
