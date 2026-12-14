@@ -14,12 +14,18 @@ use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
+use unbound_app::{
+    AppContext as RuntimeAppContext, AppEvent, Application, DirtyFlags, EventOutcome, LayoutQuery,
+    ScaleOsdFrame, ViewBuilder,
+};
+use unbound_platform::window::WindowConfig;
 use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
-    BuiltinSettingsModule, DevToolsPolicy, JsonSettingsStore, NavigationShell, NavigationViewEvent,
-    SettingsCanvasView, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind, ThemePreference,
-    UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter, run_app,
+    BuiltinSettingsModule, DevToolsPolicy, FacadeAppAdapter, JsonSettingsStore, Locale,
+    NavigationShell, NavigationViewEvent, Rect, SettingsActionDecoder, SettingsEvent,
+    SettingsModuleId, StartupHandle, ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2,
+    WakeHandle, WidgetRouter, apply_event, apply_settings_to_context,
 };
 
 use crate::client::{
@@ -28,8 +34,9 @@ use crate::client::{
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
-    HitAction, NAV_ID_THEME, build_navigation_shell, build_settings_canvas_view,
-    draw_with_navigation_and_settings, id_to_nav_page, sync_navigation_shell,
+    HitAction, NAV_ID_THEME, PengjEnvSettingsView, build_navigation_shell,
+    build_settings_canvas_view, compute_content_layout, draw_with_navigation_and_settings,
+    id_to_nav_page, sync_navigation_shell,
 };
 use crate::state::{ConfirmAction, FeedbackBanner, NavPage, UiAction, UiState, reduce};
 use crate::updater::{BannerActionOutcome, PengjEnvUpdater, open_external_url};
@@ -170,7 +177,7 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     client: Arc<C>,
     state: UiState,
     nav_shell: NavigationShell,
-    settings_view: SettingsCanvasView,
+    settings_view: PengjEnvSettingsView,
     settings_store: Option<JsonSettingsStore>,
     updater: PengjEnvUpdater,
     exit_requested: bool,
@@ -273,12 +280,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     }
 
     /// 只读访问模块化设置画布视图（便于单元测试与状态检视）。
-    pub fn settings_view(&self) -> &SettingsCanvasView {
+    pub fn settings_view(&self) -> &PengjEnvSettingsView {
         &self.settings_view
     }
 
     /// 可变访问模块化设置画布视图。
-    pub fn settings_view_mut(&mut self) -> &mut SettingsCanvasView {
+    pub fn settings_view_mut(&mut self) -> &mut PengjEnvSettingsView {
         &mut self.settings_view
     }
 
@@ -316,7 +323,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页字符输入（全局搜索框 / Hex 颜色输入框）路由至 [`SettingsCanvasView`]。
+    /// 将设置页字符输入（全局搜索框 / Hex 颜色输入框）路由至 [`PengjEnvSettingsView`]。
     pub fn handle_settings_text_input(&mut self, ch: char, ctx: Option<&mut AppContext>) {
         if self.state.page == NavPage::Settings {
             self.settings_view.handle_text_input(ch);
@@ -326,7 +333,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页退格键路由至 [`SettingsCanvasView`]。
+    /// 将设置页退格键路由至 [`PengjEnvSettingsView`]。
     pub fn handle_settings_backspace(&mut self, ctx: Option<&mut AppContext>) {
         if self.state.page == NavPage::Settings {
             self.settings_view.handle_backspace();
@@ -336,7 +343,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页垂直滚轮增量路由至 [`SettingsCanvasView`]。
+    /// 将设置页垂直滚轮增量路由至 [`PengjEnvSettingsView`]。
     pub fn handle_settings_scroll(&mut self, delta_y: f32, ctx: Option<&mut AppContext>) {
         if self.state.page == NavPage::Settings {
             self.settings_view.handle_scroll(delta_y);
@@ -422,35 +429,141 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页点击路由至 [`SettingsCanvasView`] 与 [`PengjEnvUpdater`]，并在设置项变更时实时同步与持久化。
+    /// 将设置页点击路由至 [`PengjEnvSettingsView`] 与 [`PengjEnvUpdater`]（兼容旧无头测试入口）。
     pub fn handle_settings_click(
         &mut self,
-        pos: Vec2,
-        mut ctx: Option<&mut AppContext>,
+        _pos: Vec2,
+        ctx: Option<&mut AppContext>,
     ) -> Vec<SettingsEvent> {
-        let events = self.settings_view.handle_click(pos);
-        let mut host_actions = Vec::new();
-        for ev in &events {
-            if let BridgeEventOutcome::HostAction(action) = self
-                .updater
-                .handle_settings_event(ev, &mut self.settings_view.state)
-            {
-                host_actions.push(action);
-            }
-        }
-        let should_persist = events
-            .iter()
-            .any(|ev| !matches!(ev, SettingsEvent::ModuleNavigated { .. }));
-        if !events.is_empty() {
-            self.sync_updater_to_state(None);
-            self.sync_settings_to_state_and_ctx(should_persist, ctx.as_deref_mut());
-        } else if let Some(c) = ctx.as_deref_mut() {
+        if let Some(c) = ctx {
             c.invalidate();
         }
-        for action in host_actions {
-            self.handle_updater_host_action(action, ctx.as_deref_mut());
+        Vec::new()
+    }
+
+    /// 将声明式设置中心节点点击/拖拽事件解码并归约至 [`PengjEnvSettingsView`] 与 [`PengjEnvUpdater`]。
+    pub fn handle_settings_node_click(&mut self, node: u64, ctx: &mut RuntimeAppContext) -> bool {
+        SettingsActionDecoder::sync_text_inputs(
+            ctx,
+            &mut self.settings_view.view_state,
+            &self.settings_view.registry,
+        );
+        let locale = Locale::from_tag(&self.settings_view.state.language.locale_tag);
+        let decoded = if locale == Locale::EnUs {
+            SettingsActionDecoder::decode(
+                node,
+                &self.settings_view.state,
+                &mut self.settings_view.view_state,
+                &self.settings_view.registry,
+            )
+        } else {
+            SettingsActionDecoder::decode_with_locale(
+                node,
+                &self.settings_view.state,
+                &mut self.settings_view.view_state,
+                &self.settings_view.registry,
+                locale,
+            )
+        };
+        let Some(event) = decoded else {
+            return false;
+        };
+
+        let mut host_action = None;
+        match self
+            .updater
+            .handle_settings_event(&event, &mut self.settings_view.state)
+        {
+            BridgeEventOutcome::Handled => {}
+            BridgeEventOutcome::HostAction(action) => {
+                host_action = Some(action);
+            }
+            BridgeEventOutcome::Ignored => {
+                apply_event(&mut self.settings_view.state, &event);
+            }
         }
-        events
+
+        let should_persist = !matches!(event, SettingsEvent::ModuleNavigated { .. });
+        self.sync_updater_to_state(None);
+        self.sync_settings_to_state_and_ctx(should_persist, None);
+        apply_settings_to_context(
+            &self.settings_view.state,
+            ctx,
+            self.settings_view.system_dark,
+            self.settings_view.system_accent,
+        );
+        if let Some(action) = host_action {
+            self.handle_updater_host_action(action, None);
+        }
+        true
+    }
+
+    /// 同步声明式设置视图内的文本输入框（搜索框、Hex、代理与离线包路径）最新缓冲值。
+    pub fn sync_settings_text_inputs(&mut self, ctx: &RuntimeAppContext) -> bool {
+        let prev_query = self.settings_view.view_state.search_query.clone();
+        let prev_hex = self.settings_view.view_state.hex_input.clone();
+        let prev_proxy_host = self.settings_view.view_state.proxy_host_input.clone();
+        let prev_proxy_port = self.settings_view.view_state.proxy_port_input.clone();
+        let prev_proxy_bypass = self.settings_view.view_state.proxy_bypass_input.clone();
+        let prev_local_path = self
+            .settings_view
+            .view_state
+            .local_package_path_input
+            .clone();
+        let prev_local_sha = self
+            .settings_view
+            .view_state
+            .local_package_sha256_input
+            .clone();
+
+        SettingsActionDecoder::sync_text_inputs(
+            ctx,
+            &mut self.settings_view.view_state,
+            &self.settings_view.registry,
+        );
+
+        if self.settings_view.view_state.local_package_path_input != prev_local_path {
+            self.settings_view.state.updates.local_package_path = self
+                .settings_view
+                .view_state
+                .local_package_path_input
+                .clone();
+        }
+        if self.settings_view.view_state.local_package_sha256_input != prev_local_sha {
+            self.settings_view.state.updates.local_package_sha256 = self
+                .settings_view
+                .view_state
+                .local_package_sha256_input
+                .clone();
+        }
+
+        self.settings_view.view_state.search_query != prev_query
+            || self.settings_view.view_state.hex_input != prev_hex
+            || self.settings_view.view_state.proxy_host_input != prev_proxy_host
+            || self.settings_view.view_state.proxy_port_input != prev_proxy_port
+            || self.settings_view.view_state.proxy_bypass_input != prev_proxy_bypass
+            || self.settings_view.view_state.local_package_path_input != prev_local_path
+            || self.settings_view.view_state.local_package_sha256_input != prev_local_sha
+    }
+
+    /// 在声明式 [`ViewBuilder`] 中挂载统一设置中心（占据外层紧凑导航轨右侧全出血区域）。
+    pub fn render_declarative_settings(&mut self, view: &mut ViewBuilder<'_>, content_rect: Rect) {
+        if self.state.page != NavPage::Settings {
+            return;
+        }
+        sync_navigation_shell(&mut self.nav_shell, &self.state);
+        let _ = self.nav_shell.sync_bounds(content_rect);
+        let content_layout = compute_content_layout(&self.state, self.nav_shell.layout());
+        let settings_path = self
+            .settings_store
+            .as_ref()
+            .map(|store| store.path().to_path_buf());
+        self.settings_view.render_declarative(
+            view,
+            content_layout.page_body_rect,
+            &self.state,
+            settings_path.as_deref(),
+        );
     }
 
     fn dispatch_worker_command(&self, cmd: WorkerCommand) {
@@ -1166,12 +1279,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         let pos = Vec2::new(x, y);
         let nav_changed = self.nav_shell.on_pointer_move(ctx.content_rect(), pos);
         let content_changed = self.router.on_pointer_move(pos);
-        let settings_changed = if self.state.page == NavPage::Settings {
-            self.settings_view.on_pointer_move(pos)
-        } else {
-            false
-        };
-        if nav_changed || content_changed || settings_changed {
+        if nav_changed || content_changed {
             ctx.invalidate();
         }
     }
@@ -1274,6 +1382,9 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
     .with_default_console_capture()
     .with_devtools_policy(DevToolsPolicy::Enabled);
     let updater = PengjEnvUpdater::new_default().with_startup_auto_check(true);
+    let title = app_cfg.title.clone();
+    let width = app_cfg.width;
+    let height = app_cfg.height;
     let app = PengjEnvDesktopApp::with_settings_store_and_updater(
         client,
         initial_state,
@@ -1281,7 +1392,106 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
         Some(settings_store),
         updater,
     );
-    run_app(app_cfg, app)
+    let win_cfg = WindowConfig {
+        title,
+        width,
+        height,
+        ..WindowConfig::default()
+    };
+    unbound_app::run_windowed(PengjEnvApplication::new(app_cfg, app), win_cfg)
+        .map_err(|err| err.to_string())
+}
+
+/// 将 [`PengjEnvDesktopApp`] 通过 [`FacadeAppAdapter`] 挂载至声明式 [`Application`] 运行时，
+/// 在设置页直接叠加 `ViewBuilder::settings_system` 统一声明式设置中心。
+pub struct PengjEnvApplication<C: ControlPlaneClient + 'static> {
+    facade: FacadeAppAdapter<PengjEnvDesktopApp<C>>,
+}
+
+impl<C: ControlPlaneClient + 'static> PengjEnvApplication<C> {
+    /// 构建声明式桌面应用外壳。
+    #[must_use]
+    pub fn new(config: AppConfig, app: PengjEnvDesktopApp<C>) -> Self {
+        Self {
+            facade: FacadeAppAdapter::new(config, app),
+        }
+    }
+}
+
+impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
+    type State = ();
+
+    fn init(&mut self, ctx: &mut RuntimeAppContext) -> Self::State {
+        self.facade.init(ctx);
+        let app = self.facade.app();
+        apply_settings_to_context(
+            &app.settings_view().state,
+            ctx,
+            app.settings_view().system_dark,
+            app.settings_view().system_accent,
+        );
+    }
+
+    fn reduce(
+        &mut self,
+        state: &mut Self::State,
+        event: AppEvent,
+        ctx: &mut RuntimeAppContext,
+    ) -> EventOutcome {
+        let on_settings = self.facade.app().state().page == NavPage::Settings;
+        if on_settings {
+            match &event {
+                AppEvent::Click { node, .. } => {
+                    if self.facade.app_mut().handle_settings_node_click(*node, ctx) {
+                        return EventOutcome::stopping(DirtyFlags::ALL);
+                    }
+                }
+                AppEvent::DragStart { node, .. } | AppEvent::Drag { node, .. } => {
+                    if SettingsActionDecoder::is_draggable_control_key(*node)
+                        && self.facade.app_mut().handle_settings_node_click(*node, ctx)
+                    {
+                        return EventOutcome::stopping(DirtyFlags::ALL);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let outcome = self.facade.reduce(state, event, ctx);
+        if self.facade.app().state().page == NavPage::Settings
+            && self.facade.app_mut().sync_settings_text_inputs(ctx)
+        {
+            return EventOutcome::new(outcome.dirty | DirtyFlags::ALL);
+        }
+        outcome
+    }
+
+    fn view(&mut self, state: &Self::State, view: &mut ViewBuilder<'_>) {
+        self.facade.view(state, view);
+        if self.facade.app().state().page == NavPage::Settings {
+            let content_rect = self.facade.ui_context().content_rect();
+            self.facade
+                .app_mut()
+                .render_declarative_settings(view, content_rect);
+        }
+    }
+
+    fn draw_scale_osd(
+        &mut self,
+        state: &Self::State,
+        frame: &ScaleOsdFrame,
+        view: &mut ViewBuilder<'_>,
+    ) -> bool {
+        self.facade.draw_scale_osd(state, frame, view)
+    }
+
+    fn on_after_layout(
+        &mut self,
+        state: &mut Self::State,
+        layout: &LayoutQuery<'_>,
+        ctx: &mut RuntimeAppContext,
+    ) -> DirtyFlags {
+        self.facade.on_after_layout(state, layout, ctx)
+    }
 }
 
 #[cfg(test)]

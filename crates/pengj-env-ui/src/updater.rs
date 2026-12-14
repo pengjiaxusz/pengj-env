@@ -391,14 +391,14 @@ pub fn badge_snapshot_to_widget_state(
 #[must_use]
 pub fn localized_banner_labels(locale: Locale, managed_readonly: bool) -> UpdateBannerLabels {
     match locale {
-        Locale::EnUs => {
+        Locale::EnUs | Locale::JaJp | Locale::KoKr => {
             let mut labels = UpdateBannerLabels::default();
             if managed_readonly {
                 labels.action_update = String::from("View details");
             }
             labels
         }
-        Locale::ZhCn => UpdateBannerLabels {
+        Locale::ZhCn | Locale::ZhTw => UpdateBannerLabels {
             available_prefix: String::from("发现新版本"),
             downloading_prefix: String::from("正在下载更新"),
             ready_prefix: String::from("更新已就绪"),

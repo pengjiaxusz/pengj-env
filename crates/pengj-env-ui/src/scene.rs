@@ -16,6 +16,10 @@ use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
+use unbound_abi::{Dim, Edges, Position, RawNodeDesc};
+use unbound_app::{ViewBuilder, mix_key};
+use unbound_math::Color;
+use unbound_theme::{CornerRole, ThemeKind, typography};
 use unbound_ui::widgets::alert::{AlertDesc, Severity};
 use unbound_ui::widgets::badge::{BadgeDesc, BadgeVariant};
 use unbound_ui::widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
@@ -27,17 +31,19 @@ use unbound_ui::widgets::segmented::{SegmentedDesc, SegmentedState};
 use unbound_ui::widgets::settings_card::{
     SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
 };
+use unbound_ui::widgets::spinner::SpinnerState;
 use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, TerminalViewDesc};
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
 use unbound_ui::widgets::{AlignX, AlignY};
 use unbound_ui::{
-    ControlState, FluentIcon, Locale, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
+    ControlState, FluentIcon, Locale, LocalizedText, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
     NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
-    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsCanvasView, SettingsItemMeta,
-    SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsState, ThemePreference,
-    Token, UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas, UpdateBannerAction, UpdateBannerDesc,
-    UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2,
-    emit_update_banner_with_shaper, emit_update_status_badge,
+    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsItemMeta, SettingsModuleDescriptor,
+    SettingsModuleId, SettingsRegistry, SettingsRenderHooks, SettingsState, SettingsViewBuilderExt,
+    SettingsViewConfig, SettingsViewState, ThemePreference, Token, UPDATE_BANNER_DEFAULT_HEIGHT,
+    UiCanvas, UpdateBannerAction, UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState,
+    UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2, emit_update_banner_with_shaper,
+    emit_update_status_badge,
 };
 
 use crate::client::BootstrapOperation;
@@ -232,79 +238,278 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
     }
 }
 
-/// 构建 `pengj-env` 模块化设置注册表（包含全部 5 大内置模块 + `pengj-env` 环境概览自定义模块）。
+/// 声明式设置中心外层宿主容器节点键。
+const SETTINGS_VIEW_HOST_KEY: u64 = 0x5E77_9E01;
+/// 声明式设置中心根节点键（传入 `ViewBuilder::settings_system`）。
+const SETTINGS_VIEW_ROOT_KEY: u64 = 0x5E77_9E02;
+/// `pengj-env` 自定义设置模块信息卡片键前缀。
+const SETTINGS_CUSTOM_CARD_KEY_BASE: u64 = 0x5E77_9E10;
+
+/// 构建 `pengj-env` 模块化设置注册表（包含全部内置模块 + `pengj-env` 环境概览自定义模块）。
 #[must_use]
 pub fn build_settings_registry() -> SettingsRegistry {
     let mut registry = SettingsRegistry::with_default_modules();
     let module_id = SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
-    registry.register_module(SettingsModuleDescriptor {
-        id: module_id.clone(),
-        title_en: String::from("Environment"),
-        title_zh: String::from("Environment"),
-        description_en: String::from("pengj-env directories, IPC endpoints, and UI settings file"),
-        description_zh: String::from("pengj-env directories, IPC endpoints, and UI settings file"),
-        icon: FluentIcon::EnvVars.into(),
-        items: vec![
-            SettingsItemMeta {
-                item_id: String::from("pengj_env.config_dir"),
-                module_id: module_id.clone(),
-                subpage_id: None,
-                title_en: String::from("Configuration Directory"),
-                title_zh: String::from("Configuration Directory"),
-                description_en: String::from(
-                    "Directory containing config.toml and ui-settings.json",
-                ),
-                description_zh: String::from(
-                    "Directory containing config.toml and ui-settings.json",
-                ),
-                keywords: vec![
-                    String::from("config"),
-                    String::from("pengj-env"),
-                    String::from("directory"),
-                    String::from("toml"),
-                ],
-            },
-            SettingsItemMeta {
-                item_id: String::from("pengj_env.state_dir"),
-                module_id: module_id.clone(),
-                subpage_id: None,
-                title_en: String::from("State & Logs Directory"),
-                title_zh: String::from("State & Logs Directory"),
-                description_en: String::from("Directory storing runtime state and task logs"),
-                description_zh: String::from("Directory storing runtime state and task logs"),
-                keywords: vec![
-                    String::from("state"),
-                    String::from("logs"),
-                    String::from("runtime"),
-                ],
-            },
-            SettingsItemMeta {
-                item_id: String::from("pengj_env.ipc"),
-                module_id,
-                subpage_id: None,
-                title_en: String::from("Control Plane IPC"),
-                title_zh: String::from("Control Plane IPC"),
-                description_en: String::from(
-                    "Agent and Service local NDJSON IPC connection status",
-                ),
-                description_zh: String::from(
-                    "Agent and Service local NDJSON IPC connection status",
-                ),
-                keywords: vec![
-                    String::from("ipc"),
-                    String::from("agent"),
-                    String::from("service"),
-                ],
-            },
-        ],
-    });
+    let mut desc = SettingsModuleDescriptor::new(
+        module_id.clone(),
+        LocalizedText::bilingual("Environment", "环境概览"),
+        LocalizedText::bilingual(
+            "pengj-env directories, IPC endpoints, and UI settings file",
+            "pengj-env 目录、IPC 端点与 UI 设置文件",
+        ),
+        FluentIcon::EnvVars,
+    );
+    desc.items = vec![
+        SettingsItemMeta::new(
+            "pengj_env.config_dir",
+            module_id.clone(),
+            LocalizedText::bilingual("Configuration Directory", "配置目录"),
+            LocalizedText::bilingual(
+                "Directory containing config.toml and ui-settings.json",
+                "存放 config.toml 与 ui-settings.json 的目录",
+            ),
+        )
+        .with_keywords(vec![
+            String::from("config"),
+            String::from("pengj-env"),
+            String::from("directory"),
+            String::from("toml"),
+        ]),
+        SettingsItemMeta::new(
+            "pengj_env.state_dir",
+            module_id.clone(),
+            LocalizedText::bilingual("State & Logs Directory", "状态与日志目录"),
+            LocalizedText::bilingual(
+                "Directory storing runtime state and task logs",
+                "存放运行态数据与任务日志的目录",
+            ),
+        )
+        .with_keywords(vec![
+            String::from("state"),
+            String::from("logs"),
+            String::from("runtime"),
+        ]),
+        SettingsItemMeta::new(
+            "pengj_env.ipc",
+            module_id,
+            LocalizedText::bilingual("Control Plane IPC", "控制面 IPC"),
+            LocalizedText::bilingual(
+                "Agent and Service local NDJSON IPC connection status",
+                "Agent 与 Service 本机 NDJSON IPC 连接状态",
+            ),
+        )
+        .with_keywords(vec![
+            String::from("ipc"),
+            String::from("agent"),
+            String::from("service"),
+        ]),
+    ];
+    registry.register_module(desc);
     registry
 }
 
-/// 使用初始 [`SettingsState`] 构建开箱即用的 [`SettingsCanvasView`]。
+/// 声明式模块化设置中心状态容器（基于 `unbound-ui` 统一 `ViewBuilder::settings_system`）。
+#[derive(Debug, Clone)]
+pub struct PengjEnvSettingsView {
+    /// 持久化设置状态。
+    pub state: SettingsState,
+    /// 设置中心运行态视图状态（活动模块、搜索词、滚动位置与输入缓冲）。
+    pub view_state: SettingsViewState,
+    /// 设置模块与搜索索引注册表。
+    pub registry: SettingsRegistry,
+    /// 当前操作系统深色模式标志（在 `ThemePreference::System` 下生效）。
+    pub system_dark: bool,
+    /// 当前操作系统强调色（在 `AccentMode::System` 下生效）。
+    pub system_accent: Option<Color>,
+    /// 当前操作系统透明度特效开关。
+    pub system_transparency_enabled: bool,
+}
+
+impl PengjEnvSettingsView {
+    /// 基于初始 [`SettingsState`] 与 [`SettingsRegistry`] 构建声明式设置视图容器。
+    #[must_use]
+    pub fn new(state: SettingsState, registry: SettingsRegistry) -> Self {
+        Self {
+            state,
+            view_state: SettingsViewState::new(),
+            registry,
+            system_dark: true,
+            system_accent: None,
+            system_transparency_enabled: true,
+        }
+    }
+
+    /// 计算当前实际生效的主题种类。
+    #[must_use]
+    pub fn effective_theme_kind(&self) -> ThemeKind {
+        self.state.effective_theme_kind(self.system_dark)
+    }
+
+    /// 同步操作系统深浅色偏好。
+    pub fn apply_system_dark(&mut self, system_dark: bool) {
+        self.system_dark = system_dark;
+    }
+
+    /// 同步操作系统强调色。
+    pub fn apply_system_accent(&mut self, accent: Option<Color>) {
+        self.system_accent = accent;
+    }
+
+    /// 按三态顺序循环切换主题偏好：`System -> Light -> Dark -> System`。
+    pub fn cycle_theme_three_state(&mut self) -> ThemePreference {
+        let next = match self.state.appearance.theme {
+            ThemePreference::System => ThemePreference::Light,
+            ThemePreference::Light => ThemePreference::Dark,
+            ThemePreference::Dark | ThemePreference::HighContrast => ThemePreference::System,
+        };
+        self.state.appearance.theme = next;
+        next
+    }
+
+    /// 将字符输入追加到设置页全局搜索词（供无头测试与快捷输入复用）。
+    pub fn handle_text_input(&mut self, ch: char) {
+        if !ch.is_control() {
+            self.view_state.search_query.push(ch);
+        }
+    }
+
+    /// 从设置页全局搜索词末尾删除一个字符。
+    pub fn handle_backspace(&mut self) {
+        self.view_state.search_query.pop();
+    }
+
+    /// 更新设置页垂直滚动偏移（纯状态维护，实际滚动由声明式运行时托管）。
+    pub fn handle_scroll(&mut self, _delta_y: f32) {}
+
+    /// 在声明式 [`ViewBuilder`] 指定视口矩形内渲染统一设置中心与 `pengj-env` 自定义模块。
+    pub fn render_declarative(
+        &mut self,
+        view: &mut ViewBuilder<'_>,
+        body_rect: Rect,
+        ui_state: &UiState,
+        settings_path: Option<&Path>,
+    ) {
+        if body_rect.size.x <= 0.0 || body_rect.size.y <= 0.0 {
+            return;
+        }
+        let active_locale = Locale::from_tag(&self.state.language.locale_tag);
+        let config = SettingsViewConfig::new(active_locale)
+            .with_sidebar(true)
+            .with_system_dark(self.system_dark)
+            .with_system_accent(self.system_accent)
+            .with_system_transparency(self.system_transparency_enabled);
+
+        let mut hooks = PengjEnvSettingsHooks {
+            ui_state,
+            settings_path,
+        };
+
+        let mut host_desc = RawNodeDesc::container()
+            .row()
+            .width(Dim::px(body_rect.size.x.max(0.0)))
+            .height(Dim::px(body_rect.size.y.max(0.0)));
+        host_desc.position = Position::Absolute as u8;
+        host_desc.inset = Edges {
+            left: body_rect.origin.x,
+            top: body_rect.origin.y,
+            right: 0.0,
+            bottom: 0.0,
+        };
+
+        view.container(SETTINGS_VIEW_HOST_KEY, host_desc, |host| {
+            let _ = host.settings_system(
+                SETTINGS_VIEW_ROOT_KEY,
+                &config,
+                &self.state,
+                &mut self.view_state,
+                &self.registry,
+                &mut hooks,
+            );
+        });
+    }
+}
+
+/// `pengj-env` 自定义设置模块的声明式渲染钩子实现。
+struct PengjEnvSettingsHooks<'a> {
+    ui_state: &'a UiState,
+    settings_path: Option<&'a Path>,
+}
+
+impl PengjEnvSettingsHooks<'_> {
+    fn render_info_card(view: &mut ViewBuilder<'_>, index: u64, title: &str, detail: String) {
+        let base_key = mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, index);
+        let mut card = RawNodeDesc::container()
+            .column()
+            .width(Dim::percent(100.0))
+            .padding(Edges::ltrb(16.0, 14.0, 16.0, 14.0))
+            .gap(4.0)
+            .radius(CornerRole::Card.base_radius())
+            .fill_token(u32::from(Token::CARD_BG.raw()))
+            .border(u32::from(Token::CARD_BORDER.raw()), 1.0);
+        card.flex_shrink = 0.0;
+        view.container(base_key, card, |inner| {
+            inner.text_primary(
+                mix_key(base_key, 1),
+                title,
+                typography::font_size::BODY_STRONG,
+                typography::weight::SEMIBOLD,
+            );
+            inner.text_muted(mix_key(base_key, 2), detail, typography::font_size::CAPTION);
+        });
+    }
+}
+
+impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
+    fn render_custom_module(
+        &mut self,
+        view: &mut ViewBuilder<'_>,
+        custom_id: &str,
+        _subpage: Option<&str>,
+    ) {
+        if custom_id != SETTINGS_MODULE_PENGJ_ENV {
+            return;
+        }
+        let settings_file = self.settings_path.map_or_else(
+            || String::from("<default config dir>/ui-settings.json"),
+            |p| p.display().to_string(),
+        );
+        let config_dir = if self.ui_state.config_overview.config_dir.is_empty() {
+            String::from("<not loaded>")
+        } else {
+            self.ui_state.config_overview.config_dir.clone()
+        };
+        let state_dir = if self.ui_state.config_overview.state_dir.is_empty() {
+            String::from("<not loaded>")
+        } else {
+            self.ui_state.config_overview.state_dir.clone()
+        };
+        let profiles = if self.ui_state.config_overview.active_profiles.is_empty() {
+            String::from("<default>")
+        } else {
+            self.ui_state.config_overview.active_profiles.join(", ")
+        };
+        let status_detail = format!(
+            "Agent: {:?} · Service: {:?} · Profiles: {profiles} · Mode: {}",
+            self.ui_state.agent_connection,
+            self.ui_state.service_connection,
+            if self.ui_state.offline_fallback {
+                "Offline"
+            } else {
+                "Online"
+            }
+        );
+
+        Self::render_info_card(view, 1, "UI Settings File (Auto-save)", settings_file);
+        Self::render_info_card(view, 2, "Configuration Directory (Read-only)", config_dir);
+        Self::render_info_card(view, 3, "State & Logs Directory", state_dir);
+        Self::render_info_card(view, 4, "Control Plane Status", status_detail);
+    }
+}
+
+/// 使用初始 [`SettingsState`] 构建开箱即用的 [`PengjEnvSettingsView`]。
 #[must_use]
-pub fn build_settings_canvas_view(settings: SettingsState) -> SettingsCanvasView {
-    SettingsCanvasView::new(settings, build_settings_registry())
+pub fn build_settings_canvas_view(settings: SettingsState) -> PengjEnvSettingsView {
+    PengjEnvSettingsView::new(settings, build_settings_registry())
 }
 
 /// 构造 `pengj-env` 桌面端正式 [`NavigationShell`]（七大 CLI 功能页 + 页脚三态主题切换 + 内置 Settings 入口）。
@@ -354,7 +559,13 @@ pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
     if shell.selected_id() != Some(target_id) {
         shell.select(target_id);
     }
-    shell.desc_mut().header = Some(page_header_title(state.page).to_owned());
+    if state.page == NavPage::Settings {
+        shell.desc_mut().pane_display_mode = NavigationViewPaneDisplayMode::LeftCompact;
+        shell.desc_mut().header = None;
+    } else {
+        shell.desc_mut().pane_display_mode = NavigationViewPaneDisplayMode::Auto;
+        shell.desc_mut().header = Some(page_header_title(state.page).to_owned());
+    }
     if let Some(NavigationViewMenuItem::Item(theme_item)) =
         shell.desc_mut().footer_menu_items.first_mut()
     {
@@ -1303,7 +1514,7 @@ pub fn draw_with_navigation_and_cursor(
     )
 }
 
-/// 完整桌面内容区绘制入口（支持将 [`SettingsCanvasView`] 挂载至 [`NavPage::Settings`] 路由）。
+/// 完整桌面内容区绘制入口（支持将 [`PengjEnvSettingsView`] 状态同步至 [`NavPage::Settings`] 路由）。
 #[expect(
     clippy::too_many_arguments,
     reason = "desktop scene renderer forwards navigation shell, settings view, and canvas context"
@@ -1311,8 +1522,8 @@ pub fn draw_with_navigation_and_cursor(
 pub fn draw_with_navigation_and_settings(
     state: &UiState,
     shell: &mut NavigationShell,
-    settings_view: Option<&mut SettingsCanvasView>,
-    settings_path: Option<&Path>,
+    _settings_view: Option<&mut PengjEnvSettingsView>,
+    _settings_path: Option<&Path>,
     content: Rect,
     backdrop_active: bool,
     cursor_pos: Option<Vec2>,
@@ -1351,7 +1562,7 @@ pub fn draw_with_navigation_and_settings(
             &reload_btn,
             reload_rect,
             control_state_for(reload_rect, cursor_pos, false, false),
-            &(),
+            &SpinnerState::default(),
         );
     }
 
@@ -1394,26 +1605,7 @@ pub fn draw_with_navigation_and_settings(
     canvas.push_clip(body_rect);
 
     if state.page == NavPage::Settings {
-        let active_locale = Locale::from_tag(&state.settings.language.locale_tag);
-        if let Some(view) = settings_view {
-            view.render_with_custom(canvas, body_rect, active_locale, |c, r, custom_id, _| {
-                if custom_id == SETTINGS_MODULE_PENGJ_ENV {
-                    draw_pengj_env_settings_module(state, settings_path, c, r);
-                }
-            });
-        } else {
-            let mut fallback_view = build_settings_canvas_view(state.settings.clone());
-            fallback_view.render_with_custom(
-                canvas,
-                body_rect,
-                active_locale,
-                |c, r, custom_id, _| {
-                    if custom_id == SETTINGS_MODULE_PENGJ_ENV {
-                        draw_pengj_env_settings_module(state, settings_path, c, r);
-                    }
-                },
-            );
-        }
+        // 设置中心内容由 PengjEnvApplication::view 通过声明式 ViewBuilder::settings_system 渲染。
     } else {
         draw_toolbar_buttons(
             &compute_page_toolbar_buttons(state, body_rect),
@@ -1522,65 +1714,6 @@ fn draw_shell_update_banner(
     canvas.widget(out);
 }
 
-fn draw_pengj_env_settings_module(
-    state: &UiState,
-    settings_path: Option<&Path>,
-    canvas: &mut UiCanvas<'_>,
-    body_rect: Rect,
-) {
-    let settings_file = settings_path.map_or_else(
-        || String::from("<default config dir>/ui-settings.json"),
-        |p| p.display().to_string(),
-    );
-    let profiles = if state.config_overview.active_profiles.is_empty() {
-        String::from("<default>")
-    } else {
-        state.config_overview.active_profiles.join(", ")
-    };
-    let rows = vec![
-        InfoCardRow::card(
-            "UI Settings File",
-            settings_file,
-            "Auto-save",
-            FluentIcon::FileText,
-        ),
-        InfoCardRow::card(
-            "Configuration Directory",
-            if state.config_overview.config_dir.is_empty() {
-                "<not loaded>"
-            } else {
-                state.config_overview.config_dir.as_str()
-            },
-            "Read-only",
-            FluentIcon::Folder,
-        ),
-        InfoCardRow::card(
-            "State & Logs Directory",
-            if state.config_overview.state_dir.is_empty() {
-                "<not loaded>"
-            } else {
-                state.config_overview.state_dir.as_str()
-            },
-            "",
-            FluentIcon::Drive,
-        ),
-        InfoCardRow::card(
-            "Control Plane Status",
-            format!(
-                "Agent: {:?} · Service: {:?} · Profiles: {profiles}",
-                state.agent_connection, state.service_connection
-            ),
-            if state.offline_fallback {
-                "Offline"
-            } else {
-                "Online"
-            },
-            FluentIcon::EnvVars,
-        ),
-    ];
-    draw_info_cards(&rows, body_rect, canvas);
-}
-
 /// 兼容旧无状态绘制接口（内部创建临时 `NavigationShell` 并按非云母底色渲染）。
 pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -> Vec<HitTarget> {
     let mut shell = build_navigation_shell(state);
@@ -1625,7 +1758,7 @@ fn draw_toolbar_buttons(
             if let Some(icon) = btn.icon {
                 desc = desc.shell_icon(icon);
             }
-            canvas.emit_widget(node_id, &desc, btn.rect, control, &());
+            canvas.emit_widget(node_id, &desc, btn.rect, control, &SpinnerState::default());
         }
         idx += 1;
     }
@@ -1803,7 +1936,7 @@ fn draw_tasks_page(
                     &elev_btn,
                     elev_rect,
                     control_state_for(elev_rect, cursor_pos, false, false),
-                    &(),
+                    &SpinnerState::default(),
                 );
             }
 
@@ -1821,7 +1954,7 @@ fn draw_tasks_page(
                 &restart_btn,
                 restart_rect,
                 control_state_for(restart_rect, cursor_pos, false, false),
-                &(),
+                &SpinnerState::default(),
             );
 
             let stop_rect = Rect::new(
@@ -1838,7 +1971,7 @@ fn draw_tasks_page(
                 &stop_btn,
                 stop_rect,
                 control_state_for(stop_rect, cursor_pos, false, false),
-                &(),
+                &SpinnerState::default(),
             );
         }
     }
@@ -2347,10 +2480,10 @@ fn draw_info_cards(rows: &[InfoCardRow], body_rect: Rect, canvas: &mut UiCanvas<
 #[cfg(test)]
 mod tests {
     use super::{
-        HitAction, NAV_ID_BOOTSTRAP, NAV_ID_THEME, SETTINGS_MODULE_PENGJ_ENV,
-        build_navigation_shell, build_settings_canvas_view, build_settings_registry,
-        compute_content_layout, draw_content, draw_with_navigation_and_cursor,
-        draw_with_navigation_and_settings, nav_page_to_id, theme_footer_icon, theme_footer_label,
+        HitAction, NAV_ID_BOOTSTRAP, NAV_ID_THEME, PengjEnvSettingsView, SETTINGS_MODULE_PENGJ_ENV,
+        ViewBuilder, build_navigation_shell, build_settings_canvas_view, build_settings_registry,
+        compute_content_layout, draw_content, draw_with_navigation_and_cursor, nav_page_to_id,
+        theme_footer_icon, theme_footer_label,
     };
     use crate::client::{
         AggregatedStatus, ConfigOverview, DoctorSummary, EnvSyncPreviewView, PlanItemView,
@@ -2476,13 +2609,21 @@ mod tests {
                     );
                     assert_eq!(shell.selected_id(), Some(nav_page_to_id(page)));
                     let content_layout = compute_content_layout(&state, shell.layout());
-                    let header = content_layout.header_rect.expect("header rect");
-                    if let Some(banner) = content_layout.offline_banner_rect {
-                        assert!(banner.origin.y >= header.origin.y + header.size.y);
+                    if page == NavPage::Settings {
+                        assert!(
+                            content_layout.header_rect.is_none(),
+                            "Settings page hides outer header to avoid duplicate Settings title"
+                        );
+                    } else {
+                        let header = content_layout.header_rect.expect("header rect");
+                        if let Some(banner) = content_layout.offline_banner_rect {
+                            assert!(banner.origin.y >= header.origin.y + header.size.y);
+                        }
+                        assert!(
+                            content_layout.page_body_rect.origin.y
+                                >= header.origin.y + header.size.y
+                        );
                     }
-                    assert!(
-                        content_layout.page_body_rect.origin.y >= header.origin.y + header.size.y
-                    );
                     if page == NavPage::Tasks {
                         if offline {
                             assert!(targets.iter().any(|t| t.action == HitAction::StartAgent));
@@ -2630,24 +2771,41 @@ mod tests {
             }
         )));
 
-        // 在 Settings 页渲染 SettingsCanvasView（含自定义 pengj-env 模块）
+        // 在 Settings 页通过声明式 ViewBuilder::settings_system 渲染（含自定义 pengj-env 模块）
         state.page = NavPage::Settings;
         let mut settings_view = build_settings_canvas_view(state.settings.clone());
         settings_view.view_state.active_module =
             SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
-        let mut text = TextSystem::new();
-        let mut icons = IconAtlas::new();
-        let mut canvas = UiCanvas::new(&mut text, &mut icons, 1.0);
-        let _ = draw_with_navigation_and_settings(
-            &state,
-            &mut shell,
-            Some(&mut settings_view),
-            None,
-            DEFAULT_VIEWPORT,
-            false,
-            None,
-            &mut canvas,
+
+        struct SettingsRenderTestApp {
+            state: UiState,
+            settings_view: PengjEnvSettingsView,
+        }
+        impl unbound_app::Application for SettingsRenderTestApp {
+            type State = ();
+            fn init(&mut self, _ctx: &mut unbound_app::AppContext) -> Self::State {}
+            fn reduce(
+                &mut self,
+                _state: &mut Self::State,
+                _event: unbound_app::AppEvent,
+                _ctx: &mut unbound_app::AppContext,
+            ) -> unbound_app::EventOutcome {
+                unbound_app::EventOutcome::default()
+            }
+            fn view(&mut self, _state: &Self::State, view: &mut ViewBuilder<'_>) {
+                self.settings_view
+                    .render_declarative(view, DEFAULT_VIEWPORT, &self.state, None);
+            }
+        }
+        let mut harness = unbound_app::KeyboardA11yHarness::new(
+            SettingsRenderTestApp {
+                state,
+                settings_view,
+            },
+            DEFAULT_VIEWPORT.size.x as u32,
+            DEFAULT_VIEWPORT.size.y as u32,
         );
-        assert!(!text.take_updates().is_empty());
+        let _ = harness.settle_frame();
+        assert!(!harness.runtime().scene().primitives.is_empty());
     }
 }

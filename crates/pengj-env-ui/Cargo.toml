@@ -15,13 +15,16 @@ pengj-env-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unbound-ui = { path = "../../submodules/unbound-ui/crates/unbound-ui", features = ["updater"] }
+unbound-abi = { path = "../../submodules/unbound-ui/crates/unbound-abi" }
+unbound-app = { path = "../../submodules/unbound-ui/crates/unbound-app" }
 unbound-headless = { path = "../../submodules/unbound-ui/crates/unbound-headless" }
 unbound-math = { path = "../../submodules/unbound-ui/crates/unbound-math" }
+unbound-platform = { path = "../../submodules/unbound-ui/crates/unbound-platform" }
 unbound-theme = { path = "../../submodules/unbound-ui/crates/unbound-theme" }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [dev-dependencies]
-pengj-updater = { git = "https://github.com/pengjiaxusz/pengj-updater.git", rev = "ee708d31d9dd352f6d2d1d62d1e784250f408cb3" }
+pengj-updater = { git = "https://github.com/pengjiaxusz/pengj-updater.git", rev = "f0fe6a3cb056d036fbfe7c1e8af323197141793a" }
 tempfile.workspace = true

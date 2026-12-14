@@ -1566,7 +1566,7 @@ dependencies = [
 name = "pengj-env-core"
 version = "0.1.0"
 dependencies = [
- "pengj-updater",
+ "pengj-updater 0.1.0 (git+https://github.com/pengjiaxusz/pengj-updater.git?rev=ee708d31d9dd352f6d2d1d62d1e784250f408cb3)",
  "serde",
  "serde_json",
  "tempfile",
@@ -1579,12 +1579,15 @@ name = "pengj-env-ui"
 version = "0.1.0"
 dependencies = [
  "pengj-env-core",
- "pengj-updater",
+ "pengj-updater 0.1.0 (git+https://github.com/pengjiaxusz/pengj-updater.git?rev=f0fe6a3cb056d036fbfe7c1e8af323197141793a)",
  "serde",
  "serde_json",
  "tempfile",
+ "unbound-abi",
+ "unbound-app",
  "unbound-headless",
  "unbound-math",
+ "unbound-platform",
  "unbound-theme",
  "unbound-ui",
  "winresource",
@@ -1594,6 +1597,11 @@ dependencies = [
 name = "pengj-updater"
 version = "0.1.0"
 source = "git+https://github.com/pengjiaxusz/pengj-updater.git?rev=ee708d31d9dd352f6d2d1d62d1e784250f408cb3#ee708d31d9dd352f6d2d1d62d1e784250f408cb3"
+
+[[package]]
+name = "pengj-updater"
+version = "0.1.0"
+source = "git+https://github.com/pengjiaxusz/pengj-updater.git?rev=f0fe6a3cb056d036fbfe7c1e8af323197141793a#f0fe6a3cb056d036fbfe7c1e8af323197141793a"
 
 [[package]]
 name = "percent-encoding"
@@ -3010,6 +3018,7 @@ dependencies = [
  "log",
  "raw-window-handle",
  "smithay-client-toolkit",
+ "tracing",
  "unbound-a11y",
  "unbound-gpu",
  "unbound-icons",
@@ -3098,7 +3107,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "flate2",
- "pengj-updater",
+ "pengj-updater 0.1.0 (git+https://github.com/pengjiaxusz/pengj-updater.git?rev=f0fe6a3cb056d036fbfe7c1e8af323197141793a)",
  "reqwest",
  "serde",
  "serde_json",
