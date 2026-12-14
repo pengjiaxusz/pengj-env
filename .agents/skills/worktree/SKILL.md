@@ -21,6 +21,16 @@ just wt-create feature-a
 
 一条命令建分支、建同级目录（`<主仓名>-feature-a`，与主仓同级）、接线共享编译目录，并通过仓库初始化入口把子模块补齐。目录或分支已存在时它直接报错——不复用、不覆盖已有工作树。
 
+在带子模块的仓库中手动使用 `git worktree add` 新建工作树时，先探测主仓子模块是否为浅克隆（`git -C <主仓子模块路径> rev-parse --is-shallow-repository` 为 `true`，或其 git 目录下存在 `shallow` 文件）。非浅克隆时传 `--reference` 复用本地对象库；主仓子模块为浅克隆时跳过 `--reference`，改用 `--depth 1` 初始化：
+
+```sh
+# 非浅克隆子模块：复用主仓本地对象库
+git submodule update --init --reference <主仓子模块路径>
+
+# 浅克隆子模块（或默认轻量初始化）：跳过 --reference
+git submodule update --init --depth 1
+```
+
 ## 共享目录怎么来的
 
 路径**就是主工作树的 `target/`**。判定方式是比对 `git rev-parse --git-dir` 与 `--git-common-dir`：两者相等说明自己就是主工作树（普通仓库、子模块、`--separate-git-dir` 都属于这态），取 `--show-toplevel`；只有链接工作树才读 `git worktree list --porcelain` 的第一条。因此同一仓库的所有工作树推出同一个值——你站在特性分支的工作树里，算出来的是主工作树的路径，不是它自己的。`just` 构建配方把它注入为 `CARGO_TARGET_DIR`，自检读的是同一个值——推导逻辑只有一份。
