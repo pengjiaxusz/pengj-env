@@ -73,4 +73,9 @@ description: >-
   5. **薄入口秒启与防退化红线**：`live-desktop.yml` 仅作**极薄快速启动入口**（已彻底移除 `startup_cmd`，严禁将编译、依赖安装或测试放进热机启动流程）；必须先启动热机至 `Session READY`，再由 Agent 在热机内部通过控制桥 `acquire -> git-sync -> exec -> release` 执行一切编译、预热与测试。**严禁**压低 `idle_timeout_minutes`（最低 15 分钟）或在跑完后直接 `gh run cancel` 强杀工作流（`transport=auto` 已支持 `cloudflared` + ETag `github-relay` 双通道无缝回退）。
 - **生命周期与缓存保鲜**：默认 **20 分钟智能空闲自动关机**（命令执行期间暂停计时，任意控制请求重置计时，支持 `set-idle-timeout` 动态调整）；单机运行至 **330 分钟（5.5 小时）软上限**自动切入 `draining` 等当前命令完成后优雅退场（回执含 `max_duration_reached: true` 供接力）；退出阶段（`if: always()`）仅按 `Cargo.lock` 哈希回写第三方依赖缓存，严禁将工作区 `incremental` 目录写入平台缓存。
 
+### E. Agent 三拍验证节奏（PR 快测门禁 + 30 分钟定时全量巡检）
+- **第一拍 · 内循环（5～15 秒）**：改码调错期间在热机内只跑定向单测 `cargo nextest run --profile fast -p <crate> -E 'test(<module>)'`，不跑无关用例。
+- **第二拍 · PR 快测门禁（30～90 秒）**：合并前运行 `just test-pr`（精确受影响 crate 与可选 `[[module_filter]]`、`[profile.pr]` 跳过 `slow_`/`gui_`/`e2e_`，同时自动以 `default` 档显式放行本次 PR 新增/修改的测试）+ `just clippy-affected` + `cargo fmt --all -- --check` + `just gate-check`。归还热机前可顺手执行 `pengj-templates-cli target prune --auto --dir .`，清掉陈旧增量会话并保住热依赖缓存。
+- **第三拍 · 后台主干定时全量（每 30 分钟，零等待）**：`scheduled-full-sweep.yml` 先比对 `CI_FULL_GREEN_SHA`（无新提交 5 秒退出），有新提交时并行拉满多台热机跑完全量无头 + GUI + E2E 测试；变红时自动维护唯一 `ci:main-red` 追踪 Issue 供后续 Agent 感知。
+
 <!-- PENGJ_TEMPLATE_END -->
