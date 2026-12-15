@@ -34,7 +34,7 @@ disable-model-invocation: true
 
 ## 全自动覆写契约（子代理自读技能 + 反向请示主代理）
 
-所有底层原子技能（`wayfinder`、`six-thinking-hats`、`grilling`、`grill-with-docs`、`qa-accept`、`visual-boards`、`research`、`prototype`、`to-spec`、`to-tickets`、`implement-spec`、`diagnosing-bugs`、`code-review`、`template-sync`、`subrepo-sync`、`handoff`、`verify-routing`、`dagu`、`pr`、`tdd`、`wait-what`）保持独立不变，供用户随时手动调用。当 `autopilot` 编排调度它们时：
+所有底层原子技能（`wayfinder`、`six-thinking-hats`、`grilling`、`grill-with-docs`、`qa-accept`、`repo-hygiene`、`visual-boards`、`research`、`prototype`、`to-spec`、`to-tickets`、`implement-spec`、`diagnosing-bugs`、`code-review`、`template-sync`、`subrepo-sync`、`handoff`、`verify-routing`、`dagu`、`pr`、`tdd`、`wait-what`）保持独立不变，供用户随时手动调用。当 `autopilot` 编排调度它们时：
 - **指针派单 + 首步自读铁律**：主代理派单**只传目标 `SKILL.md` 路径与上下文指针**，严禁在提示词中转述/复述技能细则，也严禁跳过子代理亲自在主上下文建 `wayfinder:map`/Spec/工单。子代理首步必须完整实读目标 `SKILL.md`，复用其产物格式、确定性脚本（`gh-issue-ops.mjs`、`pengj-templates-cli`）、标签/原生 Status 规范与验证路由。
 - **规划/决策类技能 → 重定向为向主代理反向请示（Reverse Check-in）**：`autopilot` 覆写面向人类的 HITL 停步，并将规划/决策类技能（`wayfinder:map`、`to-spec`、`to-tickets`）的确认点**重定向为向 Commander 反向请示**。`Planner` 合并执行 `to-spec` + `to-tickets` 时采用**单次合批反向请示**：读完两份技能后，一次性向 Commander 呈报「测试接缝（seams）+ Spec 7 节骨架（若 Grill/Prototype 有产出，须在 `## 实现决策` 下包含 `### 硬约束与不变量` 与 `### 已否决方案及原因`）+ 拟拆工单表（标题/标签/阻塞边/同边界合包理由）」，获批后再以单次聚合脚本完成建单、原生挂链与 `verify-spec`。
 - **执行类技能 → 首步实读，遇边界/歧义再反向请示**：执行类子代理（`implement-spec`、`tdd`、`code-review`、`qa-accept` 等）首步完整实读对应 `SKILL.md` 后自主推进，仅在遇到未决边界或歧义时向主代理发起反向请示。
@@ -63,7 +63,7 @@ disable-model-invocation: true
 
 ### 阶段 0：强制实证进场与直通车分流
 1. **已定稿 Spec 直通车（Pre-planned Fast Path）**：若入口已明确指向通过 `verify-spec` 的已定稿 Spec 与 `Todo` 子工单（且关联 ADR / 术语已锁定），直接跳过 `Scout`、阶段 1 的 `Research / Griller / Planner`，由主代理直接创建集成分支进入 **阶段 2**（实现 Worker 在各自 worktree 内按需直读仓库规范与源码）。
-2. 其余场景拉起全新上下文的 **侦察子 Agent（Scout）** 读取目标仓库 `AGENTS.md`、`GLOSSARY.md`、相关 ADR、问题代码路径与 `verify-routing` 环境分级，将精炼事实写入 `~/.cache/autopilot/<run-slug>/` 持久化笔记（若为 `/autopilot /qa-accept` 或 `/qa-accept --auto`，直接进入 **Q 档**）。
+2. 其余场景拉起全新上下文的 **侦察子 Agent（Scout）** 读取目标仓库 `AGENTS.md`、`GLOSSARY.md`、相关 ADR、问题代码路径与 `verify-routing` 环境分级，将精炼事实写入 `~/.cache/autopilot/<run-slug>/` 持久化笔记（若为 `/autopilot /qa-accept` 或 `/qa-accept --auto`，直接进入 **Q 档**）。若入口涉及仓库卫生巡检、12 小时停滞分支/PR/Issue 整理或 `ci:main-red` 主干红灯自愈，首步直接调用 `node .agents/skills/repo-hygiene/scripts/repo-hygiene-scan.mjs --json` 一次性获取全量分级清单（自动闭环 P0/P1/P2，保留 P3 交用户决策，不触碰 `ignored` 项）。
 3. 按复杂度与不确定性自动分流至四档之一：
 
 | 档位 | 命中条件 | 执行路径 |
