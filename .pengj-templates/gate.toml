@@ -20,6 +20,8 @@
 #   commit.scopes            scope 三态：整行或整段删掉 = 拒绝所有 scope；["*"]（推荐默认）=
 #                            放行任意合规格式的小写 scope；列出条目 = 收紧为静态白名单
 #                            （`a/b` 这类分段 scope 要求每一段都命中）。
+#   fmt.scope                all（默认，全仓 `cargo fmt --all -- --check`）| diff（仅校验
+#                            本次 PR/推送变更的 `.rs` 文件，自动跳过 `submodules/`）。
 #   prepush.commands         pre-push 钩子在「内置秒级检查（`cargo fmt --check` + 语言守卫）」
 #                            之后按序执行的可选命令。默认留空（[]）以保持推送秒级响应——
 #                            clippy / 全量测试等重型检查应交由 CI。每条是「程序 + 参数」，
