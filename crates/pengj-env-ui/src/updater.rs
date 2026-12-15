@@ -483,8 +483,8 @@ fn format_compact_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod ed25519_manifest_tests {
     use super::*;
-    use pengj_updater::{UpdateError, UpdateManifest};
     use unbound_ui::unbound_updater::{Ed25519ManifestVerifier, RFC8032_ALL_ZERO_SEED_PUBLIC_KEY};
+    use unbound_updater_core::{UpdateError, UpdateManifest};
 
     fn bytes_to_hex(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() * 2);

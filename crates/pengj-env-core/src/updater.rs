@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pengj_updater::{
+use unbound_updater_core::{
     ChecksumVerifier, GitHubReleaseSource, InstallLayout, MemoryArchiveExtractor,
     MemoryReleaseSource, PlanAction, PlatformTarget, ReleaseMetadata, ReleaseSource, UpdateConfig,
     UpdateManifest, UpdaterEngine, VersionPolicy, apply_manifest_update, plan_update,
@@ -16,13 +16,13 @@ use pengj_updater::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use pengj_updater::cleanup_old_backups;
+pub use unbound_updater_core::cleanup_old_backups;
 
 /// 默认公开 GitHub 仓库路径。
 pub const DEFAULT_GITHUB_REPO: &str = "pengjiaxusz/pengj-env";
 
 /// 校验清单文件名（随每次 Release 上传）。
-pub const CHECKSUM_MANIFEST_NAME: &str = pengj_updater::CHECKSUM_MANIFEST_NAME;
+pub const CHECKSUM_MANIFEST_NAME: &str = unbound_updater_core::CHECKSUM_MANIFEST_NAME;
 
 /// 自更新引擎统一错误类型。
 #[derive(Debug, Error)]
@@ -55,18 +55,18 @@ pub enum UpdateError {
     Io(#[from] std::io::Error),
 }
 
-impl From<pengj_updater::UpdateError> for UpdateError {
-    fn from(err: pengj_updater::UpdateError) -> Self {
+impl From<unbound_updater_core::UpdateError> for UpdateError {
+    fn from(err: unbound_updater_core::UpdateError) -> Self {
         match err {
-            pengj_updater::UpdateError::InvalidVersion(raw) => Self::InvalidVersion(raw),
-            pengj_updater::UpdateError::UnsupportedTarget(target) => {
+            unbound_updater_core::UpdateError::InvalidVersion(raw) => Self::InvalidVersion(raw),
+            unbound_updater_core::UpdateError::UnsupportedTarget(target) => {
                 Self::UnsupportedTarget(target)
             }
-            pengj_updater::UpdateError::Transport(msg)
-            | pengj_updater::UpdateError::ReleaseNotFound(msg)
-            | pengj_updater::UpdateError::ExternalUpdater(msg) => Self::Transport(msg),
-            pengj_updater::UpdateError::MissingChecksum(asset) => Self::MissingChecksum(asset),
-            pengj_updater::UpdateError::ChecksumMismatch {
+            unbound_updater_core::UpdateError::Transport(msg)
+            | unbound_updater_core::UpdateError::ReleaseNotFound(msg)
+            | unbound_updater_core::UpdateError::ExternalUpdater(msg) => Self::Transport(msg),
+            unbound_updater_core::UpdateError::MissingChecksum(asset) => Self::MissingChecksum(asset),
+            unbound_updater_core::UpdateError::ChecksumMismatch {
                 asset,
                 expected,
                 actual,
@@ -75,24 +75,24 @@ impl From<pengj_updater::UpdateError> for UpdateError {
                 expected,
                 actual,
             },
-            pengj_updater::UpdateError::Extract(msg)
-            | pengj_updater::UpdateError::UnsafePath(msg) => Self::Extract(msg),
-            pengj_updater::UpdateError::MissingArtifact(name) => Self::MissingBinary(name),
-            pengj_updater::UpdateError::InstallFailed {
+            unbound_updater_core::UpdateError::Extract(msg)
+            | unbound_updater_core::UpdateError::UnsafePath(msg) => Self::Extract(msg),
+            unbound_updater_core::UpdateError::MissingArtifact(name) => Self::MissingBinary(name),
+            unbound_updater_core::UpdateError::InstallFailed {
                 message,
                 rolled_back,
             } => Self::Io(std::io::Error::other(format!(
                 "atomic install failed (rolled_back={rolled_back}): {message}"
             ))),
-            pengj_updater::UpdateError::InvalidManifest(msg) => Self::InvalidManifest(msg),
-            pengj_updater::UpdateError::Delta(msg) => Self::Delta(msg),
-            pengj_updater::UpdateError::Signature(msg) => Self::Signature(msg),
-            pengj_updater::UpdateError::Io(io_err) => Self::Io(io_err),
+            unbound_updater_core::UpdateError::InvalidManifest(msg) => Self::InvalidManifest(msg),
+            unbound_updater_core::UpdateError::Delta(msg) => Self::Delta(msg),
+            unbound_updater_core::UpdateError::Signature(msg) => Self::Signature(msg),
+            unbound_updater_core::UpdateError::Io(io_err) => Self::Io(io_err),
         }
     }
 }
 
-/// 语义化版本号（支持可选前导 `v` 与预发布后缀，底层委托给 `pengj_updater::SemVer`）。
+/// 语义化版本号（支持可选前导 `v` 与预发布后缀，底层委托给 `unbound_updater_core::SemVer`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemVer {
     pub major: u64,
@@ -101,8 +101,8 @@ pub struct SemVer {
     pub pre: Option<String>,
 }
 
-impl From<pengj_updater::SemVer> for SemVer {
-    fn from(value: pengj_updater::SemVer) -> Self {
+impl From<unbound_updater_core::SemVer> for SemVer {
+    fn from(value: unbound_updater_core::SemVer) -> Self {
         Self {
             major: value.major,
             minor: value.minor,
@@ -112,7 +112,7 @@ impl From<pengj_updater::SemVer> for SemVer {
     }
 }
 
-impl From<&SemVer> for pengj_updater::SemVer {
+impl From<&SemVer> for unbound_updater_core::SemVer {
     fn from(value: &SemVer) -> Self {
         Self {
             major: value.major,
@@ -126,25 +126,25 @@ impl From<&SemVer> for pengj_updater::SemVer {
 impl SemVer {
     /// 解析 `v0.2.0`、`0.2.0` 或 `0.2.0-rc.1` 格式的语义化版本号。
     pub fn parse(raw: &str) -> Result<Self, UpdateError> {
-        pengj_updater::SemVer::parse(raw)
+        unbound_updater_core::SemVer::parse(raw)
             .map(Self::from)
             .map_err(Into::into)
     }
 
     /// 格式化为不带前导 `v` 的标准版本串。
     pub fn to_version_string(&self) -> String {
-        pengj_updater::SemVer::from(self).to_version_string()
+        unbound_updater_core::SemVer::from(self).to_version_string()
     }
 
     /// 格式化为带前导 `v` 的 Git Tag。
     pub fn to_tag(&self) -> String {
-        pengj_updater::SemVer::from(self).to_tag()
+        unbound_updater_core::SemVer::from(self).to_tag()
     }
 }
 
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        pengj_updater::SemVer::from(self).cmp(&pengj_updater::SemVer::from(other))
+        unbound_updater_core::SemVer::from(self).cmp(&unbound_updater_core::SemVer::from(other))
     }
 }
 
@@ -156,7 +156,7 @@ impl PartialOrd for SemVer {
 
 /// 规范化用户输入的版本或 Tag（统一带前导 `v`）。
 pub fn normalize_tag(raw: &str) -> Result<(String, SemVer), UpdateError> {
-    let (tag, ver) = pengj_updater::normalize_tag(raw)?;
+    let (tag, ver) = unbound_updater_core::normalize_tag(raw)?;
     Ok((tag, SemVer::from(ver)))
 }
 
@@ -229,7 +229,7 @@ pub fn verify_sha256(asset: &str, bytes: &[u8], expected_hex: &str) -> Result<St
 
 /// 从 GitHub `/releases/latest` 重定向 URL（如 `.../releases/tag/v0.2.0`）提取 Tag。
 pub fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
-    pengj_updater::extract_tag_from_redirect_url(url)
+    unbound_updater_core::extract_tag_from_redirect_url(url)
 }
 
 /// 版本检查返回结果（供人类文本与 `--json` 输出共用）。
@@ -252,7 +252,7 @@ pub trait ArchiveExtractor {
     fn extract(&self, archive_path: &Path, dest_dir: &Path) -> Result<(), UpdateError>;
 }
 
-/// 基于 `pengj_updater::GitHubReleaseSource` 的零重依赖 Release 传输实现。
+/// 基于 `unbound_updater_core::GitHubReleaseSource` 的零重依赖 Release 传输实现。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemReleaseTransport;
 
@@ -273,14 +273,14 @@ impl ReleaseTransport for SystemReleaseTransport {
     }
 }
 
-/// 基于 `pengj_updater::SystemArchiveExtractor` 的跨平台归档解压器。
+/// 基于 `unbound_updater_core::SystemArchiveExtractor` 的跨平台归档解压器。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemArchiveExtractor;
 
 impl ArchiveExtractor for SystemArchiveExtractor {
     fn extract(&self, archive_path: &Path, dest_dir: &Path) -> Result<(), UpdateError> {
-        pengj_updater::ArchiveExtractor::extract(
-            &pengj_updater::SystemArchiveExtractor,
+        unbound_updater_core::ArchiveExtractor::extract(
+            &unbound_updater_core::SystemArchiveExtractor,
             archive_path,
             dest_dir,
         )
@@ -288,11 +288,11 @@ impl ArchiveExtractor for SystemArchiveExtractor {
     }
 }
 
-/// 将 `pengj-env` 的 [`ReleaseTransport`] 适配为 `pengj_updater::ReleaseSource`。
+/// 将 `pengj-env` 的 [`ReleaseTransport`] 适配为 `unbound_updater_core::ReleaseSource`。
 struct TransportSourceAdapter<'a, T>(&'a T);
 
 impl<T: ReleaseTransport> ReleaseSource for TransportSourceAdapter<'_, T> {
-    fn list_releases(&self, repo: &str) -> pengj_updater::UpdateResult<Vec<ReleaseMetadata>> {
+    fn list_releases(&self, repo: &str) -> unbound_updater_core::UpdateResult<Vec<ReleaseMetadata>> {
         let tag = self.0.fetch_latest_tag(repo).map_err(to_engine_error)?;
         let meta = ReleaseMetadata::github(repo, &tag, false)?;
         Ok(vec![meta])
@@ -302,7 +302,7 @@ impl<T: ReleaseTransport> ReleaseSource for TransportSourceAdapter<'_, T> {
         &self,
         repo: &str,
         _policy: &VersionPolicy,
-    ) -> pengj_updater::UpdateResult<ReleaseMetadata> {
+    ) -> unbound_updater_core::UpdateResult<ReleaseMetadata> {
         let tag = self.0.fetch_latest_tag(repo).map_err(to_engine_error)?;
         ReleaseMetadata::github(repo, &tag, false)
     }
@@ -311,54 +311,64 @@ impl<T: ReleaseTransport> ReleaseSource for TransportSourceAdapter<'_, T> {
         &self,
         repo: &str,
         raw_tag: &str,
-    ) -> pengj_updater::UpdateResult<ReleaseMetadata> {
-        let (tag, ver) = pengj_updater::normalize_tag(raw_tag)?;
+    ) -> unbound_updater_core::UpdateResult<ReleaseMetadata> {
+        let (tag, ver) = unbound_updater_core::normalize_tag(raw_tag)?;
         ReleaseMetadata::github(repo, &tag, ver.is_prerelease())
     }
 
-    fn download_bytes(&self, url: &str) -> pengj_updater::UpdateResult<Vec<u8>> {
+    fn download_bytes(&self, url: &str) -> unbound_updater_core::UpdateResult<Vec<u8>> {
         self.0.download_bytes(url).map_err(to_engine_error)
     }
 }
 
-/// 将 `pengj-env` 的 [`ArchiveExtractor`] 适配为 `pengj_updater::ArchiveExtractor`。
+/// 将 `pengj-env` 的 [`ArchiveExtractor`] 适配为 `unbound_updater_core::ArchiveExtractor`。
 struct ExtractorAdapter<'a, E>(&'a E);
 
-impl<E: ArchiveExtractor> pengj_updater::ArchiveExtractor for ExtractorAdapter<'_, E> {
-    fn extract(&self, archive_path: &Path, dest_dir: &Path) -> pengj_updater::UpdateResult<()> {
+impl<E: ArchiveExtractor> unbound_updater_core::ArchiveExtractor for ExtractorAdapter<'_, E> {
+    fn extract(
+        &self,
+        archive_path: &Path,
+        dest_dir: &Path,
+    ) -> unbound_updater_core::UpdateResult<()> {
         self.0
             .extract(archive_path, dest_dir)
             .map_err(to_engine_error)
     }
 }
 
-fn to_engine_error(err: UpdateError) -> pengj_updater::UpdateError {
+fn to_engine_error(err: UpdateError) -> unbound_updater_core::UpdateError {
     match err {
-        UpdateError::InvalidVersion(raw) => pengj_updater::UpdateError::InvalidVersion(raw),
+        UpdateError::InvalidVersion(raw) => unbound_updater_core::UpdateError::InvalidVersion(raw),
         UpdateError::UnsupportedTarget(target) => {
-            pengj_updater::UpdateError::UnsupportedTarget(target)
+            unbound_updater_core::UpdateError::UnsupportedTarget(target)
         }
-        UpdateError::Transport(msg) => pengj_updater::UpdateError::Transport(msg),
-        UpdateError::MissingChecksum(asset) => pengj_updater::UpdateError::MissingChecksum(asset),
+        UpdateError::Transport(msg) => unbound_updater_core::UpdateError::Transport(msg),
+        UpdateError::MissingChecksum(asset) => {
+            unbound_updater_core::UpdateError::MissingChecksum(asset)
+        }
         UpdateError::ChecksumMismatch {
             asset,
             expected,
             actual,
-        } => pengj_updater::UpdateError::ChecksumMismatch {
+        } => unbound_updater_core::UpdateError::ChecksumMismatch {
             asset,
             expected,
             actual,
         },
-        UpdateError::Extract(msg) => pengj_updater::UpdateError::Extract(msg),
-        UpdateError::MissingBinary(name) => pengj_updater::UpdateError::MissingArtifact(name),
-        UpdateError::InvalidManifest(msg) => pengj_updater::UpdateError::InvalidManifest(msg),
-        UpdateError::Delta(msg) => pengj_updater::UpdateError::Delta(msg),
-        UpdateError::Signature(msg) => pengj_updater::UpdateError::Signature(msg),
-        UpdateError::Io(io_err) => pengj_updater::UpdateError::Io(io_err),
+        UpdateError::Extract(msg) => unbound_updater_core::UpdateError::Extract(msg),
+        UpdateError::MissingBinary(name) => {
+            unbound_updater_core::UpdateError::MissingArtifact(name)
+        }
+        UpdateError::InvalidManifest(msg) => {
+            unbound_updater_core::UpdateError::InvalidManifest(msg)
+        }
+        UpdateError::Delta(msg) => unbound_updater_core::UpdateError::Delta(msg),
+        UpdateError::Signature(msg) => unbound_updater_core::UpdateError::Signature(msg),
+        UpdateError::Io(io_err) => unbound_updater_core::UpdateError::Io(io_err),
     }
 }
 
-/// 检查 GitHub Release 是否存在更新版本（委托给 `pengj_updater::UpdaterEngine`）。
+/// 检查 GitHub Release 是否存在更新版本（委托给 `unbound_updater_core::UpdaterEngine`）。
 pub fn check_for_update<T: ReleaseTransport>(
     transport: &T,
     repo: &str,
@@ -366,7 +376,7 @@ pub fn check_for_update<T: ReleaseTransport>(
 ) -> Result<UpdateCheckResult, UpdateError> {
     let engine = UpdaterEngine::new(
         TransportSourceAdapter(transport),
-        pengj_updater::SystemArchiveExtractor,
+        unbound_updater_core::SystemArchiveExtractor,
     );
     let report = engine.check(repo, current_version, &VersionPolicy::stable())?;
     Ok(UpdateCheckResult {
@@ -422,7 +432,7 @@ pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtracto
     extractor: &E,
     target: ReleaseTarget,
     opts: &SelfUpdateOptions,
-    verifier: Option<&dyn pengj_updater::ManifestSignatureVerifier>,
+    verifier: Option<&dyn unbound_updater_core::ManifestSignatureVerifier>,
 ) -> Result<SelfUpdateReport, UpdateError> {
     let source = TransportSourceAdapter(transport);
     let policy = VersionPolicy::stable().with_force(opts.force);
@@ -505,8 +515,8 @@ pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtracto
             });
         }
         Err(
-            pengj_updater::UpdateError::Transport(_)
-            | pengj_updater::UpdateError::ReleaseNotFound(_),
+            unbound_updater_core::UpdateError::Transport(_)
+            | unbound_updater_core::UpdateError::ReleaseNotFound(_),
         ) => {
             // 远端未发布增量清单时无缝回退至完整归档双二进制原子更新
         }
@@ -553,7 +563,7 @@ pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtracto
     })
 }
 
-/// 原子替换单个目标二进制（底层委托给 `pengj_updater::UpdaterEngine` 的 `SingleBinary` 布局）。
+/// 原子替换单个目标二进制（底层委托给 `unbound_updater_core::UpdaterEngine` 的 `SingleBinary` 布局）。
 pub fn swap_binary_atomically(staged: &Path, dest: &Path) -> Result<(), UpdateError> {
     let install_dir = dest
         .parent()
@@ -870,7 +880,7 @@ mod tests {
     }
     #[test]
     fn self_update_consumes_delta_manifest_and_replaces_dual_binaries() {
-        use pengj_updater::{
+        use unbound_updater_core::{
             DELTA_ALGORITHM_V1, DeltaPatch, MANIFEST_SCHEMA_VERSION, ManifestFile,
             generate_delta_with_threshold,
         };
@@ -1037,16 +1047,16 @@ mod tests {
         expected_sig: String,
     }
 
-    impl pengj_updater::ManifestSignatureVerifier for StaticVerifier {
+    impl unbound_updater_core::ManifestSignatureVerifier for StaticVerifier {
         fn verify(
             &self,
             _canonical_payload: &[u8],
             signature_hex: &str,
-        ) -> Result<(), pengj_updater::UpdateError> {
+        ) -> Result<(), unbound_updater_core::UpdateError> {
             if signature_hex == self.expected_sig {
                 Ok(())
             } else {
-                Err(pengj_updater::UpdateError::Signature(String::from(
+                Err(unbound_updater_core::UpdateError::Signature(String::from(
                     "signature mismatch",
                 )))
             }
@@ -1055,7 +1065,7 @@ mod tests {
 
     #[test]
     fn self_update_with_verifier_enforces_manifest_signature() {
-        use pengj_updater::{MANIFEST_SCHEMA_VERSION, ManifestFile};
+        use unbound_updater_core::{MANIFEST_SCHEMA_VERSION, ManifestFile};
         let tmp = TempDir::new().expect("temp dir");
         let target = ReleaseTarget {
             os: "linux",
