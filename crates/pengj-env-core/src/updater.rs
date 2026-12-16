@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use unbound_updater_core::{
     ChecksumVerifier, GitHubReleaseSource, InstallLayout, MemoryArchiveExtractor,
     MemoryReleaseSource, PlanAction, PlatformTarget, ReleaseMetadata, ReleaseSource, UpdateConfig,
     UpdateManifest, UpdaterEngine, VersionPolicy, apply_manifest_update, plan_update,
 };
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 pub use unbound_updater_core::cleanup_old_backups;
 
@@ -65,7 +65,9 @@ impl From<unbound_updater_core::UpdateError> for UpdateError {
             unbound_updater_core::UpdateError::Transport(msg)
             | unbound_updater_core::UpdateError::ReleaseNotFound(msg)
             | unbound_updater_core::UpdateError::ExternalUpdater(msg) => Self::Transport(msg),
-            unbound_updater_core::UpdateError::MissingChecksum(asset) => Self::MissingChecksum(asset),
+            unbound_updater_core::UpdateError::MissingChecksum(asset) => {
+                Self::MissingChecksum(asset)
+            }
             unbound_updater_core::UpdateError::ChecksumMismatch {
                 asset,
                 expected,
@@ -292,7 +294,10 @@ impl ArchiveExtractor for SystemArchiveExtractor {
 struct TransportSourceAdapter<'a, T>(&'a T);
 
 impl<T: ReleaseTransport> ReleaseSource for TransportSourceAdapter<'_, T> {
-    fn list_releases(&self, repo: &str) -> unbound_updater_core::UpdateResult<Vec<ReleaseMetadata>> {
+    fn list_releases(
+        &self,
+        repo: &str,
+    ) -> unbound_updater_core::UpdateResult<Vec<ReleaseMetadata>> {
         let tag = self.0.fetch_latest_tag(repo).map_err(to_engine_error)?;
         let meta = ReleaseMetadata::github(repo, &tag, false)?;
         Ok(vec![meta])
