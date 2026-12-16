@@ -391,7 +391,7 @@ pub fn badge_snapshot_to_widget_state(
 #[must_use]
 pub fn localized_banner_labels(locale: Locale, managed_readonly: bool) -> UpdateBannerLabels {
     match locale {
-        Locale::EnUs | Locale::JaJp | Locale::KoKr => {
+        Locale::EnUs | Locale::JaJp | Locale::KoKr | Locale::DeDe | Locale::FrFr => {
             let mut labels = UpdateBannerLabels::default();
             if managed_readonly {
                 labels.action_update = String::from("View details");
