@@ -22,10 +22,12 @@ use unbound_platform::window::WindowConfig;
 use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
-    BuiltinSettingsModule, DevToolsPolicy, FacadeAppAdapter, JsonSettingsStore, Locale,
-    MotionPolicy, NavigationShell, NavigationViewEvent, Rect, SettingsActionDecoder, SettingsEvent,
-    SettingsModuleId, StartupHandle, ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2,
-    WakeHandle, WidgetRouter, apply_event, apply_settings_to_context,
+    BuiltinSettingsModule, DevToolsPolicy, FacadeAppAdapter, InstallArtifactsSettingsBridge,
+    JsonSettingsStore, Locale, MotionPolicy, NavigationShell, NavigationViewEvent, Rect,
+    SettingsActionDecoder, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind,
+    ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter,
+    apply_settings_to_context, bind_install_artifacts_wake,
+    create_default_install_artifacts_bridge, route_settings_event_with_install_artifacts,
 };
 
 use crate::client::{
@@ -180,6 +182,8 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     settings_view: PengjEnvSettingsView,
     settings_store: Option<JsonSettingsStore>,
     updater: PengjEnvUpdater,
+    install_artifacts: InstallArtifactsSettingsBridge,
+    install_artifacts_rev: u64,
     exit_requested: bool,
     last_applied_theme: ThemeKind,
     router: WidgetRouter<HitAction>,
@@ -237,6 +241,9 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         let (updates_tx, updates_rx) = mpsc::channel();
         state.settings.appearance.theme = state.theme;
         let _ = updater.on_startup(&mut state.settings);
+        let install_artifacts = create_default_install_artifacts_bridge(None);
+        install_artifacts.sync(&mut state.settings);
+        let install_artifacts_rev = install_artifacts.revision();
         state.update_banner = updater.active_banner_state();
         state.update_banner_managed_readonly = updater.is_banner_managed_readonly();
         state.update_badge = updater.active_badge_state(0.0);
@@ -250,6 +257,8 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             settings_view,
             settings_store,
             updater,
+            install_artifacts,
+            install_artifacts_rev,
             exit_requested: false,
             last_applied_theme,
             router: WidgetRouter::new(),
@@ -442,6 +451,22 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
+    /// 同步后台安装产物桥接器的最新探测/变更状态到设置视图与根状态。
+    fn sync_install_artifacts_to_state(&mut self, ctx: Option<&mut AppContext>) {
+        let rev = self.install_artifacts.revision();
+        if rev != self.install_artifacts_rev {
+            self.install_artifacts_rev = rev;
+            self.install_artifacts.sync(&mut self.settings_view.state);
+            reduce(
+                &mut self.state,
+                UiAction::ApplySettings(Box::new(self.settings_view.state.clone())),
+            );
+            if let Some(c) = ctx {
+                c.invalidate();
+            }
+        }
+    }
+
     /// 将设置页点击路由至 [`PengjEnvSettingsView`] 与 [`PengjEnvUpdater`]（兼容旧无头测试入口）。
     pub fn handle_settings_click(
         &mut self,
@@ -492,12 +517,17 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 host_action = Some(action);
             }
             BridgeEventOutcome::Ignored => {
-                apply_event(&mut self.settings_view.state, &event);
+                route_settings_event_with_install_artifacts(
+                    &self.install_artifacts,
+                    &event,
+                    &mut self.settings_view.state,
+                );
             }
         }
 
         let should_persist = !matches!(event, SettingsEvent::ModuleNavigated { .. });
         self.sync_updater_to_state(None);
+        self.sync_install_artifacts_to_state(None);
         self.sync_settings_to_state_and_ctx(should_persist, None);
         apply_settings_to_context(
             &self.settings_view.state,
@@ -958,6 +988,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
     }
 
     fn attach_wakeup(&mut self, wake: WakeHandle) {
+        bind_install_artifacts_wake(&self.install_artifacts, wake.clone());
         if self.worker.is_some() {
             return;
         }
@@ -1255,6 +1286,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
             ctx.invalidate();
         }
         self.sync_updater_to_state(Some(ctx));
+        self.sync_install_artifacts_to_state(Some(ctx));
         // 同步操作系统强调色至模块化设置视图。
         if self.settings_view.system_accent != ctx.system_accent() {
             self.settings_view.apply_system_accent(ctx.system_accent());

@@ -141,8 +141,42 @@ jobs:
           fi
           exit "$status"
 
+      - name: 校验迁移文档与下游水位线
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          base="${GATE_BASE:-}"
+          if printf '%s' "$base" | grep -qE '^0+$' || { [ -n "$base" ] && ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; }; then
+            base=""
+          fi
+          set +e
+          if [ -n "$base" ]; then
+            output=$(pengj-templates-cli gate check-migration --base "$base" 2>&1)
+          else
+            output=$(pengj-templates-cli gate check-migration 2>&1)
+          fi
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## 迁移门禁未通过"
+              echo ""
+              echo '```'
+              printf '%s\n' "$output"
+              echo '```'
+              echo ""
+              echo '请在 `docs/migrations/` 新增或更新迁移账本条目、同步推进 `.pengj-templates/migrations.toml` 中的 `last_migrated_ref`，或在 PR 正文 / 提交说明中显式声明 `[skip-migration: <具体理由>]`。'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
       - name: 运行代码语言守卫
         if: steps.changes.outputs.code_changed == 'true'
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set +e
           output=$(pengj-templates-cli gate check 2>&1)
@@ -369,8 +403,7 @@ jobs:
           output=$( (cargo hakari generate --diff && cargo hakari manage-deps --dry-run) 2>&1 )
           status=$?
           set -e
-          printf '%s
-' "$output"
+          printf '%s\n' "$output"
           if [ "$status" -ne 0 ]; then
             {
               echo "## cargo-hakari workspace-hack 未同步"
