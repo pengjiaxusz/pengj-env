@@ -20,6 +20,7 @@ use unbound_abi::{Dim, Edges, Position, RawNodeDesc};
 use unbound_app::{ViewBuilder, mix_key};
 use unbound_math::Color;
 use unbound_theme::{ThemeKind, typography};
+use unbound_ui::settings::{store_effective_theme_kind, store_motion_settings};
 use unbound_ui::widgets::alert::{AlertDesc, Severity};
 use unbound_ui::widgets::badge::{BadgeDesc, BadgeVariant};
 use unbound_ui::widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
@@ -40,14 +41,17 @@ use unbound_ui::{
     NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
     NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsIconSlot, SettingsItemMeta,
     SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsRenderHooks,
-    SettingsState, SettingsViewBuilderExt, SettingsViewConfig, SettingsViewState, ThemePreference,
+    SettingsStore, SettingsViewBuilderExt, SettingsViewConfig, SettingsViewState, ThemePreference,
     Token, UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas, UpdateBannerAction, UpdateBannerDesc,
     UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2,
     emit_update_banner_with_shaper, emit_update_status_badge,
 };
 
 use crate::client::BootstrapOperation;
-use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, UiState};
+use crate::state::{
+    ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, UiState,
+    set_store_theme_preference, store_theme_preference,
+};
 use crate::updater::localized_banner_labels;
 
 /// 导航项 ID：Tasks。
@@ -315,10 +319,10 @@ pub fn build_settings_registry() -> SettingsRegistry {
 }
 
 /// 声明式模块化设置中心状态容器（基于 `unbound-ui` 统一 `ViewBuilder::settings_system`）。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PengjEnvSettingsView {
-    /// 持久化设置状态。
-    pub state: SettingsState,
+    /// 持久化设置存储。
+    pub state: SettingsStore,
     /// 设置中心运行态视图状态（活动模块、搜索词、滚动位置与输入缓冲）。
     pub view_state: SettingsViewState,
     /// 设置模块与搜索索引注册表。
@@ -332,9 +336,9 @@ pub struct PengjEnvSettingsView {
 }
 
 impl PengjEnvSettingsView {
-    /// 基于初始 [`SettingsState`] 与 [`SettingsRegistry`] 构建声明式设置视图容器。
+    /// 基于初始 [`SettingsStore`] 与 [`SettingsRegistry`] 构建声明式设置视图容器。
     #[must_use]
-    pub fn new(state: SettingsState, registry: SettingsRegistry) -> Self {
+    pub fn new(state: SettingsStore, registry: SettingsRegistry) -> Self {
         Self {
             state,
             view_state: SettingsViewState::new(),
@@ -348,7 +352,7 @@ impl PengjEnvSettingsView {
     /// 计算当前实际生效的主题种类。
     #[must_use]
     pub fn effective_theme_kind(&self) -> ThemeKind {
-        self.state.effective_theme_kind(self.system_dark)
+        store_effective_theme_kind(&self.state, self.system_dark)
     }
 
     /// 同步操作系统深浅色偏好。
@@ -363,12 +367,12 @@ impl PengjEnvSettingsView {
 
     /// 按三态顺序循环切换主题偏好：`System -> Light -> Dark -> System`。
     pub fn cycle_theme_three_state(&mut self) -> ThemePreference {
-        let next = match self.state.appearance.theme {
+        let next = match store_theme_preference(&self.state) {
             ThemePreference::System => ThemePreference::Light,
             ThemePreference::Light => ThemePreference::Dark,
             ThemePreference::Dark | ThemePreference::HighContrast => ThemePreference::System,
         };
-        self.state.appearance.theme = next;
+        set_store_theme_preference(&mut self.state, next);
         next
     }
 
@@ -398,7 +402,7 @@ impl PengjEnvSettingsView {
         if body_rect.size.x <= 0.0 || body_rect.size.y <= 0.0 {
             return;
         }
-        let active_locale = Locale::from_tag(&self.state.language.locale_tag);
+        let active_locale = Locale::from_tag(&self.state.builtin().language.locale);
         let config = SettingsViewConfig::new(active_locale)
             .with_sidebar(true)
             .with_system_dark(self.system_dark)
@@ -449,6 +453,7 @@ impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
         view: &mut ViewBuilder<'_>,
         custom_id: &str,
         _subpage: Option<&str>,
+        _store: &SettingsStore,
     ) {
         if custom_id != SETTINGS_MODULE_PENGJ_ENV {
             return;
@@ -582,9 +587,9 @@ impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
     }
 }
 
-/// 使用初始 [`SettingsState`] 构建开箱即用的 [`PengjEnvSettingsView`]。
+/// 使用初始 [`SettingsStore`] 构建开箱即用的 [`PengjEnvSettingsView`]。
 #[must_use]
-pub fn build_settings_canvas_view(settings: SettingsState) -> PengjEnvSettingsView {
+pub fn build_settings_canvas_view(settings: SettingsStore) -> PengjEnvSettingsView {
     PengjEnvSettingsView::new(settings, build_settings_registry())
 }
 
@@ -621,9 +626,7 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
             .selects_on_invoked(false),
     )];
 
-    let motion_policy = state
-        .settings
-        .motion
+    let motion_policy = store_motion_settings(&state.settings)
         .resolve_policy(unbound_platform::prefers_reduced_motion());
     NavigationShell::new(menu_items)
         .with_pane_display_mode(NavigationViewPaneDisplayMode::Auto)
@@ -659,9 +662,7 @@ pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
             theme_item.icon = Some(icon);
         }
     }
-    let motion_policy = state
-        .settings
-        .motion
+    let motion_policy = store_motion_settings(&state.settings)
         .resolve_policy(unbound_platform::prefers_reduced_motion());
     if shell.motion_policy() != motion_policy {
         shell.set_motion_policy(motion_policy);
@@ -1784,7 +1785,7 @@ fn draw_shell_update_banner(
     cursor_pos: Option<Vec2>,
     canvas: &mut UiCanvas<'_>,
 ) {
-    let locale = Locale::from_tag(&state.settings.language.locale_tag);
+    let locale = Locale::from_tag(&state.settings.builtin().language.locale);
     let desc = UpdateBannerDesc::new(banner_rect, banner_state.clone())
         .with_labels(localized_banner_labels(
             locale,
@@ -2410,9 +2411,9 @@ fn draw_system_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>)
         format!(
             "Version: v{} · Channel: {:?} · Auto-check: {} · Apply on exit: {}",
             doc.version,
-            state.settings.updates.channel,
-            state.settings.updates.auto_check,
-            state.settings.updates.apply_on_exit
+            state.settings.builtin().updates.channel,
+            state.settings.builtin().updates.auto_check,
+            state.settings.builtin().updates.apply_on_exit
         ),
         "Settings -> Updates",
         FluentIcon::Download,
@@ -2890,7 +2891,8 @@ mod tests {
 
         // 在 Settings 页通过声明式 ViewBuilder::settings_system 渲染（含自定义 pengj-env 模块）
         state.page = NavPage::Settings;
-        let mut settings_view = build_settings_canvas_view(state.settings.clone());
+        let mut settings_view =
+            build_settings_canvas_view(crate::state::clone_settings_store(&state.settings));
         settings_view.view_state.active_module =
             SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
 

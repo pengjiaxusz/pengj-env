@@ -5,7 +5,7 @@
 //! 接入 `pengj-env-gui` 桌面宿主，负责：
 //! - 构造面向公开仓库 `pengjiaxusz/pengj-env` Releases 的应用更新配置与运行时；
 //! - 将设置页 `SettingsEvent::Network*` / `Update*` 事件转发给 [`UpdateSettingsBridge`]，
-//!   并将后台线程进度、镜像测速、代理热重载与安装权限形态投影回 `SettingsState`；
+//!   并将后台线程进度、镜像测速、代理热重载与安装权限形态投影回 `SettingsViewState`；
 //! - 将运行时的 [`UpdateBannerSnapshot`] / [`UpdateStatusBadgeSnapshot`] 投影为纯视图
 //!   `UpdateBannerState` / `UpdateStatusBadgeState`，供主壳层顶部横幅与 Settings 页脚徽标绘制；
 //! - 处理启动自动检查（`maybe_trigger_startup_auto_check`）与应用正常退出时的延迟交接（`on_exit`）。
@@ -19,8 +19,8 @@ use unbound_ui::unbound_updater::{
     UpdateStatusBadgeSnapshot, UpdaterBackend, UpdaterResult,
 };
 use unbound_ui::{
-    Locale, SettingsEvent, SettingsState, UpdateBannerAction, UpdateBannerLabels,
-    UpdateBannerState, UpdateStatusBadgeState,
+    Locale, SettingsEvent, SettingsStore, SettingsViewState, UpdateBannerAction,
+    UpdateBannerLabels, UpdateBannerState, UpdateStatusBadgeState,
 };
 
 /// `pengj-env` 公开 GitHub 发布仓库标识。
@@ -134,48 +134,48 @@ impl PengjEnvUpdater {
     }
 
     /// 在应用初始化阶段同步初始状态，并按开关幂等触发启动 `auto_check`。
-    pub fn on_startup(&self, settings: &mut SettingsState) -> bool {
-        self.bridge.sync(settings);
+    pub fn on_startup(&self, view_state: &mut SettingsViewState) -> bool {
+        self.bridge.sync(view_state);
         if self.startup_auto_check_enabled {
             let started = self.bridge.maybe_trigger_startup_auto_check();
-            self.bridge.sync(settings);
+            self.bridge.sync(view_state);
             started
         } else {
             false
         }
     }
 
-    /// 将后台线程最新状态投影同步回 [`SettingsState`]；若阶段或网络探测有变化返回 `true`。
-    pub fn sync_to_settings(&mut self, settings: &mut SettingsState) -> bool {
-        let prev_updates = settings.updates.clone();
-        let prev_network_status = settings.network.connectivity_status.clone();
-        let prev_probing = settings.network.probing_all;
-        let prev_detected_proxy = settings.network.proxy.detected_system_proxy.clone();
-        let prev_probe_statuses: Vec<_> = settings
-            .network
+    /// 将后台线程最新状态投影同步回 [`SettingsViewState`]；若阶段或网络探测有变化返回 `true`。
+    pub fn sync_to_settings(&mut self, view_state: &mut SettingsViewState) -> bool {
+        let prev_updates = view_state.updates_runtime.clone();
+        let prev_network_status = view_state.network_draft.connectivity_status.clone();
+        let prev_probing = view_state.network_draft.probing_all;
+        let prev_detected_proxy = view_state.network_draft.proxy.detected_system_proxy.clone();
+        let prev_probe_statuses: Vec<_> = view_state
+            .network_draft
             .mirror_rules
             .iter()
             .map(|r| (r.id.clone(), r.probe_status.clone()))
             .collect();
 
-        self.bridge.sync(settings);
+        self.bridge.sync(view_state);
 
         let current_sig = banner_signature(&self.bridge.banner_snapshot());
         if current_sig.is_none() {
             self.banner_dismissed_signature = None;
         }
 
-        let next_probe_statuses: Vec<_> = settings
-            .network
+        let next_probe_statuses: Vec<_> = view_state
+            .network_draft
             .mirror_rules
             .iter()
             .map(|r| (r.id.clone(), r.probe_status.clone()))
             .collect();
 
-        settings.updates != prev_updates
-            || settings.network.connectivity_status != prev_network_status
-            || settings.network.probing_all != prev_probing
-            || settings.network.proxy.detected_system_proxy != prev_detected_proxy
+        view_state.updates_runtime != prev_updates
+            || view_state.network_draft.connectivity_status != prev_network_status
+            || view_state.network_draft.probing_all != prev_probing
+            || view_state.network_draft.proxy.detected_system_proxy != prev_detected_proxy
             || next_probe_statuses != prev_probe_statuses
     }
 
@@ -183,9 +183,10 @@ impl PengjEnvUpdater {
     pub fn handle_settings_event(
         &mut self,
         event: &SettingsEvent,
-        settings: &mut SettingsState,
+        store: &mut SettingsStore,
+        view_state: &mut SettingsViewState,
     ) -> BridgeEventOutcome {
-        let outcome = self.bridge.handle_event(event, settings);
+        let outcome = self.bridge.handle_event(event, store, view_state);
         if matches!(
             event,
             SettingsEvent::UpdateCheckRequested
@@ -201,9 +202,10 @@ impl PengjEnvUpdater {
     /// 触发一次显式更新检查（清除当前会话的横幅收起状态并同步最新状态）。
     pub fn trigger_check_for_updates(
         &mut self,
-        settings: &mut SettingsState,
+        store: &mut SettingsStore,
+        view_state: &mut SettingsViewState,
     ) -> BridgeEventOutcome {
-        self.handle_settings_event(&SettingsEvent::UpdateCheckRequested, settings)
+        self.handle_settings_event(&SettingsEvent::UpdateCheckRequested, store, view_state)
     }
 
     /// 返回当前主壳层全局 `UpdateBanner` 的纯视图状态（若已收起或 `Hidden` 返回 `None`）。
@@ -239,7 +241,8 @@ impl PengjEnvUpdater {
     pub fn handle_banner_action(
         &mut self,
         action: UpdateBannerAction,
-        settings: &mut SettingsState,
+        store: &mut SettingsStore,
+        view_state: &mut SettingsViewState,
     ) -> BannerActionOutcome {
         let snapshot = self.bridge.banner_snapshot();
         match action {
@@ -257,19 +260,27 @@ impl PengjEnvUpdater {
                     managed_readonly: false,
                     ..
                 } => {
-                    let _ = self
-                        .handle_settings_event(&SettingsEvent::UpdateDownloadRequested, settings);
+                    let _ = self.handle_settings_event(
+                        &SettingsEvent::UpdateDownloadRequested,
+                        store,
+                        view_state,
+                    );
                     BannerActionOutcome::RuntimeActionDispatched
                 }
                 UpdateBannerSnapshot::Downloading { .. } => {
-                    let _ =
-                        self.handle_settings_event(&SettingsEvent::UpdateCancelRequested, settings);
+                    let _ = self.handle_settings_event(
+                        &SettingsEvent::UpdateCancelRequested,
+                        store,
+                        view_state,
+                    );
                     BannerActionOutcome::RuntimeActionDispatched
                 }
                 UpdateBannerSnapshot::ReadyToRestart { .. } => {
-                    match self
-                        .handle_settings_event(&SettingsEvent::UpdateRestartNowRequested, settings)
-                    {
+                    match self.handle_settings_event(
+                        &SettingsEvent::UpdateRestartNowRequested,
+                        store,
+                        view_state,
+                    ) {
                         BridgeEventOutcome::HostAction(
                             BridgeHostAction::RequestAppExitAfterHandoff(plan),
                         ) => BannerActionOutcome::RequestAppExit(plan),
@@ -282,7 +293,7 @@ impl PengjEnvUpdater {
                     } else {
                         SettingsEvent::UpdateCheckRequested
                     };
-                    let _ = self.handle_settings_event(&evt, settings);
+                    let _ = self.handle_settings_event(&evt, store, view_state);
                     BannerActionOutcome::RuntimeActionDispatched
                 }
             },

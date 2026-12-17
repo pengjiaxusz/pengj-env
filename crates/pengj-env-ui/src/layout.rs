@@ -664,7 +664,7 @@ mod tests {
                 ] {
                     let mut state = populated_state(offline);
                     state.theme = theme;
-                    state.settings.appearance.theme = theme;
+                    crate::state::set_store_theme_preference(&mut state.settings, theme);
                     state.page = page;
                     state.env_preview = Some(crate::client::EnvSyncPreviewView {
                         scope: pengj_env_core::env_sync::EnvScope::All,

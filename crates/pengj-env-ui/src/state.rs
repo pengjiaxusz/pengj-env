@@ -3,8 +3,14 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use unbound_ui::unbound_settings_core::{
+    BackdropPreference as CoreBackdropPreference, BuiltinModuleId, ThemeMode as CoreThemeMode,
+};
 use unbound_ui::widgets::terminal_view::{ConsoleBuffer, LogLevel, LogStream, TerminalViewState};
-use unbound_ui::{SettingsState, ThemePreference, UpdateBannerState, UpdateStatusBadgeState};
+use unbound_ui::{
+    BackdropPreferenceKind, CURRENT_SCHEMA_VERSION, MigrationPipeline, SettingsStore,
+    ThemePreference, UpdateBannerState, UpdateStatusBadgeState,
+};
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::{BootstrapMode, BootstrapStatusReport};
@@ -34,6 +40,56 @@ pub enum NavPage {
 
 /// 统一复用 `unbound-theme` 三态主题偏好（Light / Dark / System / HighContrast）。
 pub type ThemeMode = ThemePreference;
+
+/// 通过纯内存 JSON 快照深拷贝 [`SettingsStore`]（保留内置配置、扩展命名空间与未知字段）。
+#[must_use]
+pub fn clone_settings_store(store: &SettingsStore) -> SettingsStore {
+    store
+        .to_json_value()
+        .and_then(|value| {
+            SettingsStore::from_json_value_with_migrations(
+                value,
+                &MigrationPipeline::new(CURRENT_SCHEMA_VERSION),
+            )
+            .map(|outcome| outcome.store)
+        })
+        .unwrap_or_default()
+}
+
+/// 读取 [`SettingsStore`] 中的外观主题偏好（[`ThemePreference`]）。
+#[must_use]
+pub const fn store_theme_preference(store: &SettingsStore) -> ThemePreference {
+    match store.builtin().appearance.theme {
+        CoreThemeMode::System => ThemePreference::System,
+        CoreThemeMode::Light => ThemePreference::Light,
+        CoreThemeMode::Dark => ThemePreference::Dark,
+        CoreThemeMode::HighContrast => ThemePreference::HighContrast,
+    }
+}
+
+/// 将 [`ThemePreference`] 写入 [`SettingsStore`] 的外观配置段。
+pub fn set_store_theme_preference(store: &mut SettingsStore, pref: ThemePreference) {
+    let core_theme = match pref {
+        ThemePreference::System => CoreThemeMode::System,
+        ThemePreference::Light => CoreThemeMode::Light,
+        ThemePreference::Dark => CoreThemeMode::Dark,
+        ThemePreference::HighContrast => CoreThemeMode::HighContrast,
+    };
+    let _ = store.update_builtin(BuiltinModuleId::Appearance, |b| {
+        b.appearance.theme = core_theme;
+    });
+}
+
+/// 读取 [`SettingsStore`] 中的窗口后景材质偏好（[`BackdropPreferenceKind`]）。
+#[must_use]
+pub const fn store_backdrop_preference(store: &SettingsStore) -> BackdropPreferenceKind {
+    match store.builtin().appearance.backdrop {
+        CoreBackdropPreference::None => BackdropPreferenceKind::None,
+        CoreBackdropPreference::Mica => BackdropPreferenceKind::Mica,
+        CoreBackdropPreference::MicaAlt => BackdropPreferenceKind::Tabbed,
+        CoreBackdropPreference::Acrylic => BackdropPreferenceKind::Acrylic,
+    }
+}
 
 /// 任务总览页的作用域筛选条件。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -127,11 +183,11 @@ impl ConfirmAction {
 }
 
 /// 桌面客户端完整视图状态。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UiState {
     pub page: NavPage,
     pub theme: ThemePreference,
-    pub settings: SettingsState,
+    pub settings: SettingsStore,
     pub scope_filter: ScopeFilter,
     pub state_filter: StateFilter,
     pub selected_task: Option<String>,
@@ -168,12 +224,56 @@ pub struct UiState {
     pub feedback: Option<FeedbackBanner>,
 }
 
+impl Clone for UiState {
+    fn clone(&self) -> Self {
+        Self {
+            page: self.page,
+            theme: self.theme,
+            settings: clone_settings_store(&self.settings),
+            scope_filter: self.scope_filter,
+            state_filter: self.state_filter,
+            selected_task: self.selected_task.clone(),
+            log_query: self.log_query.clone(),
+            logs_errors_only: self.logs_errors_only,
+            log_limit: self.log_limit,
+            logs: self.logs.clone(),
+            log_buffer: Arc::clone(&self.log_buffer),
+            log_terminal_state: self.log_terminal_state.clone(),
+            agent_connection: self.agent_connection,
+            service_connection: self.service_connection,
+            offline_fallback: self.offline_fallback,
+            tasks: self.tasks.clone(),
+            config_overview: self.config_overview.clone(),
+            plan_items: self.plan_items.clone(),
+            bootstrap_steps: self.bootstrap_steps.clone(),
+            bootstrap_step_count: self.bootstrap_step_count,
+            bootstrap_mode: self.bootstrap_mode,
+            bootstrap_status: self.bootstrap_status.clone(),
+            bootstrap_preview: self.bootstrap_preview.clone(),
+            doctor: self.doctor.clone(),
+            validation_summary: self.validation_summary.clone(),
+            update_status: self.update_status.clone(),
+            update_preview: self.update_preview.clone(),
+            update_banner: self.update_banner.clone(),
+            update_banner_managed_readonly: self.update_banner_managed_readonly,
+            update_badge: self.update_badge,
+            env_scope: self.env_scope,
+            env_preview: self.env_preview.clone(),
+            shims_preview: self.shims_preview.clone(),
+            repo_status: self.repo_status.clone(),
+            repo_preview: self.repo_preview.clone(),
+            pending_confirm: self.pending_confirm,
+            feedback: self.feedback.clone(),
+        }
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
-        let settings = SettingsState::default();
+        let settings = SettingsStore::new();
         Self {
             page: NavPage::Tasks,
-            theme: settings.appearance.theme,
+            theme: store_theme_preference(&settings),
             settings,
             scope_filter: ScopeFilter::All,
             state_filter: StateFilter::All,
@@ -217,15 +317,15 @@ impl Default for UiState {
 }
 
 /// 驱动 `UiState` 演进的纯数据动作枚举。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum UiAction {
     Navigate(NavPage),
     /// 按标准三态顺序循环主题（`Light -> Dark -> System -> Light`）。
     ToggleTheme,
-    /// 显式设置三态或高对比度主题偏好并同步至 `settings.appearance.theme`。
+    /// 显式设置三态或高对比度主题偏好并同步至 `settings.builtin().appearance.theme`。
     SetTheme(ThemePreference),
-    /// 应用完整的 `unbound_ui::SettingsState` 并同步顶层主题偏好。
-    ApplySettings(Box<SettingsState>),
+    /// 应用完整的 `unbound_ui::SettingsStore` 并同步顶层主题偏好。
+    ApplySettings(Box<SettingsStore>),
     SetScopeFilter(ScopeFilter),
     SetStateFilter(StateFilter),
     SelectTask(Option<String>),
@@ -268,15 +368,15 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         UiAction::ToggleTheme => {
             let next = state.theme.cycle_three_state();
             state.theme = next;
-            state.settings.appearance.theme = next;
+            set_store_theme_preference(&mut state.settings, next);
         }
         UiAction::SetTheme(pref) => {
             state.theme = pref;
-            state.settings.appearance.theme = pref;
+            set_store_theme_preference(&mut state.settings, pref);
         }
         UiAction::ApplySettings(settings) => {
             let settings = *settings;
-            state.theme = settings.appearance.theme;
+            state.theme = store_theme_preference(&settings);
             state.settings = settings;
         }
         UiAction::SetScopeFilter(filter) => {
@@ -508,7 +608,7 @@ impl UiState {
 mod tests {
     use super::{
         ConfirmAction, NavPage, ScopeFilter, StateFilter, ThemePreference, UiAction, UiState,
-        reduce,
+        reduce, set_store_theme_preference, store_theme_preference,
     };
     use crate::client::{
         AggregatedStatus, ConfigOverview, DoctorSummary, ScopeConnectionState, TaskViewItem,
@@ -516,7 +616,8 @@ mod tests {
     use pengj_env_core::env_sync::EnvScope;
     use pengj_env_core::supervisor::TaskState;
     use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
-    use unbound_ui::SettingsState;
+    use unbound_ui::SettingsStore;
+    use unbound_ui::unbound_settings_core::BuiltinModuleId;
 
     fn sample_status(offline: bool) -> AggregatedStatus {
         AggregatedStatus {
@@ -612,27 +713,38 @@ mod tests {
         reduce(&mut state, UiAction::Navigate(NavPage::System));
         assert_eq!(state.pending_confirm, None);
 
-        // 验证三态循环：System -> Light -> Dark -> System 并同步到 SettingsState
+        // 验证三态循环：System -> Light -> Dark -> System 并同步到 SettingsStore
         reduce(&mut state, UiAction::ToggleTheme);
         assert_eq!(state.theme, ThemePreference::Light);
-        assert_eq!(state.settings.appearance.theme, ThemePreference::Light);
+        assert_eq!(
+            store_theme_preference(&state.settings),
+            ThemePreference::Light
+        );
         reduce(&mut state, UiAction::ToggleTheme);
         assert_eq!(state.theme, ThemePreference::Dark);
-        assert_eq!(state.settings.appearance.theme, ThemePreference::Dark);
+        assert_eq!(
+            store_theme_preference(&state.settings),
+            ThemePreference::Dark
+        );
         reduce(&mut state, UiAction::ToggleTheme);
         assert_eq!(state.theme, ThemePreference::System);
-        assert_eq!(state.settings.appearance.theme, ThemePreference::System);
+        assert_eq!(
+            store_theme_preference(&state.settings),
+            ThemePreference::System
+        );
 
         // 验证 ApplySettings 同步状态并支持导航至 Settings 页
-        let mut updated_settings = SettingsState::default();
-        updated_settings.appearance.theme = ThemePreference::Light;
-        updated_settings.display.ui_scale = 1.25;
+        let mut updated_settings = SettingsStore::new();
+        set_store_theme_preference(&mut updated_settings, ThemePreference::Light);
+        let _ = updated_settings.update_builtin(BuiltinModuleId::Display, |b| {
+            b.display.ui_scale = 1.25;
+        });
         reduce(
             &mut state,
             UiAction::ApplySettings(Box::new(updated_settings)),
         );
         assert_eq!(state.theme, ThemePreference::Light);
-        assert!((state.settings.display.ui_scale - 1.25).abs() < f32::EPSILON);
+        assert!((state.settings.builtin().display.ui_scale - 1.25).abs() < f32::EPSILON);
 
         reduce(&mut state, UiAction::Navigate(NavPage::Settings));
         assert_eq!(state.page, NavPage::Settings);
