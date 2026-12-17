@@ -3136,6 +3136,7 @@ dependencies = [
  "unbound-updater-ui",
  "unbound-welcome",
  "unbound-widgets",
+ "unbound-workspace",
  "unbound-workspace-hack",
  "unbound-world",
 ]

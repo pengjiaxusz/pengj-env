@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::BootstrapMode;
@@ -192,6 +192,7 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     last_applied_theme: ThemeKind,
     router: WidgetRouter<HitAction>,
     refresh_interval: Duration,
+    started_at: Instant,
     updates_rx: mpsc::Receiver<WorkerUpdate>,
     updates_tx: mpsc::Sender<WorkerUpdate>,
     cmd_tx: Option<mpsc::Sender<WorkerCommand>>,
@@ -267,6 +268,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             last_applied_theme,
             router: WidgetRouter::new(),
             refresh_interval,
+            started_at: Instant::now(),
             updates_rx,
             updates_tx,
             cmd_tx: None,
@@ -275,6 +277,11 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             startup_handle: Arc::new(Mutex::new(None)),
             worker: None,
         }
+    }
+
+    /// 返回自应用启动以来的单调毫秒时间戳，供 `NavigationShell` 拖拽守卫使用。
+    fn monotonic_now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// 只读访问统一自更新控制器。
@@ -1344,7 +1351,9 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
 
     fn on_pointer_move(&mut self, ctx: &mut AppContext, x: f32, y: f32) {
         let pos = Vec2::new(x, y);
-        let nav_changed = self.nav_shell.on_pointer_move(ctx.content_rect(), pos);
+        let nav_changed =
+            self.nav_shell
+                .on_pointer_move(ctx.content_rect(), pos, self.monotonic_now_ms());
         let content_changed = self.router.on_pointer_move(pos);
         if nav_changed || content_changed {
             ctx.invalidate();
