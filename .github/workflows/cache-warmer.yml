@@ -23,5 +23,5 @@ jobs:
     uses: pengjiaxusz/pengj-templates/.github/workflows/cache-warmer-reusable.yml@main
     with:
       project_slug: pengj-env
-      submodules: "false"
+      submodules: "true"
       release_tag: cache-base

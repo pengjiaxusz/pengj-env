@@ -27,6 +27,6 @@ jobs:
     with:
       project_slug: pengj-env
       default_branch: main
-      submodules: false
+      submodules: true
       force: ${{ inputs.force || false }}
     secrets: inherit
