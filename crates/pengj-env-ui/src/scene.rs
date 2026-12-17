@@ -40,11 +40,12 @@ use unbound_ui::{
     ControlState, FluentIcon, Locale, LocalizedText, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
     NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
     NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsIconSlot, SettingsItemMeta,
-    SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsRenderHooks,
-    SettingsStore, SettingsViewBuilderExt, SettingsViewConfig, SettingsViewState, ThemePreference,
-    Token, UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas, UpdateBannerAction, UpdateBannerDesc,
-    UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2,
-    emit_update_banner_with_shaper, emit_update_status_badge,
+    SettingsModuleDescriptor, SettingsModuleId, SettingsPage, SettingsRegistry,
+    SettingsRenderHooks, SettingsStore, SettingsViewBuilderExt, SettingsViewConfig,
+    SettingsViewState, ThemePreference, Token, UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas,
+    UpdateBannerAction, UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState,
+    UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2, emit_update_banner_with_shaper,
+    emit_update_status_badge,
 };
 
 use crate::client::BootstrapOperation;
@@ -440,7 +441,7 @@ impl PengjEnvSettingsView {
     }
 }
 
-/// `pengj-env` 自定义设置模块的声明式渲染钩子实现（零特化复用 `settings_section` 与 `card`）。
+/// `pengj-env` 自定义设置模块的声明式渲染钩子实现（零特化复用 `SettingsPage::section` 与 `card`）。
 struct PengjEnvSettingsHooks<'a> {
     ui_state: &'a UiState,
     settings_path: Option<&'a Path>,
@@ -450,7 +451,7 @@ struct PengjEnvSettingsHooks<'a> {
 impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
     fn render_custom_module(
         &mut self,
-        view: &mut ViewBuilder<'_>,
+        page: &mut SettingsPage<'_, '_>,
         custom_id: &str,
         _subpage: Option<&str>,
         _store: &SettingsStore,
@@ -510,7 +511,7 @@ impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
             "Environment & Control Plane"
         };
 
-        view.settings_section(SETTINGS_CUSTOM_CARD_KEY_BASE, section_title, |sec| {
+        page.section(SETTINGS_CUSTOM_CARD_KEY_BASE, section_title, |sec| {
             sec.card(
                 mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 1),
                 SettingsIconSlot::fluent(FluentIcon::FileText),
