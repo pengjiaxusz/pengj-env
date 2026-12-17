@@ -2894,6 +2894,7 @@ version = "0.1.0"
 dependencies = [
  "rustc-hash",
  "serde",
+ "unbound-anim",
  "unbound-gpu",
  "unbound-icons",
  "unbound-input",
