@@ -181,6 +181,8 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
     if let Some(theme_override) = args.theme {
         set_store_theme_preference(&mut persisted_settings, theme_override);
     }
+    // 启动首次水合完成后锚定 SoftRestart 基线，避免非默认持久化值触发虚假重启提示条。
+    persisted_settings.capture_soft_restart_baseline();
 
     let status = client.fetch_status();
 
