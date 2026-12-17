@@ -204,12 +204,7 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
 
 impl<C: ControlPlaneClient + 'static> Drop for PengjEnvDesktopApp<C> {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        self.cmd_tx.take();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-        let _ = self.updater.on_exit();
+        self.stop_worker_and_updater_exit();
     }
 }
 
@@ -292,6 +287,21 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     /// 返回是否已触发应用退出交接请求（供无头测试断言）。
     pub fn exit_requested(&self) -> bool {
         self.exit_requested
+    }
+
+    fn stop_worker_and_updater_exit(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.cmd_tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let _ = self.updater.on_exit();
+    }
+
+    /// 进程级退出前同步收尾：持久化设置、停止后台线程并执行幂等延迟更新交接。
+    pub fn on_app_exit(&mut self) {
+        self.persist_settings();
+        self.stop_worker_and_updater_exit();
     }
 
     /// 只读访问当前视图状态（便于单元测试）。
@@ -389,7 +399,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     fn handle_updater_host_action(
         &mut self,
         action: BridgeHostAction,
-        mut ctx: Option<&mut AppContext>,
+        ctx: Option<&mut AppContext>,
     ) {
         match action {
             BridgeHostAction::CopyToClipboard(_text) => {
@@ -427,11 +437,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             }
             BridgeHostAction::RequestAppExitAfterHandoff(_) => {
                 self.exit_requested = true;
-                if ctx.take().is_some() {
-                    self.stop_flag.store(true, Ordering::SeqCst);
-                    #[cfg(not(test))]
-                    std::process::exit(0);
-                }
+                self.stop_flag.store(true, Ordering::SeqCst);
             }
         }
         if let Some(c) = ctx {
@@ -557,6 +563,9 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         self.sync_motion_policy(ctx.motion_policy());
         if let Some(action) = host_action {
             self.handle_updater_host_action(action, None);
+        }
+        if self.exit_requested {
+            ctx.exit_app();
         }
         true
     }
@@ -1535,6 +1544,9 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
             }
         }
         let outcome = self.facade.reduce(state, event, ctx);
+        if self.facade.app().exit_requested() {
+            ctx.exit_app();
+        }
         if self.facade.app().state().page == NavPage::Settings
             && self.facade.app_mut().sync_settings_text_inputs(ctx)
         {
@@ -1569,6 +1581,10 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
         ctx: &mut RuntimeAppContext,
     ) -> DirtyFlags {
         self.facade.on_after_layout(state, layout, ctx)
+    }
+
+    fn on_app_exit(&mut self, _state: &mut Self::State, _ctx: &mut RuntimeAppContext) {
+        self.facade.app_mut().on_app_exit();
     }
 }
 
