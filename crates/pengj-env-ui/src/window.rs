@@ -19,6 +19,7 @@ use unbound_app::{
     ScaleOsdFrame, ViewBuilder,
 };
 use unbound_platform::window::WindowConfig;
+use unbound_ui::settings::store_surface_style;
 use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
@@ -40,7 +41,10 @@ use crate::scene::{
     build_settings_canvas_view, compute_content_layout, draw_with_navigation_and_settings,
     id_to_nav_page, sync_navigation_shell,
 };
-use crate::state::{ConfirmAction, FeedbackBanner, NavPage, UiAction, UiState, reduce};
+use crate::state::{
+    ConfirmAction, FeedbackBanner, NavPage, UiAction, UiState, clone_settings_store, reduce,
+    set_store_theme_preference, store_backdrop_preference, store_theme_preference,
+};
 use crate::updater::{BannerActionOutcome, PengjEnvUpdater, open_external_url};
 
 /// 桌面端模块化设置持久化文件名（位于 `pengj-env` 配置目录下）。
@@ -239,16 +243,16 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         updater: PengjEnvUpdater,
     ) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel();
-        state.settings.appearance.theme = state.theme;
-        let _ = updater.on_startup(&mut state.settings);
+        set_store_theme_preference(&mut state.settings, state.theme);
+        let mut settings_view = build_settings_canvas_view(clone_settings_store(&state.settings));
+        let _ = updater.on_startup(&mut settings_view.view_state);
         let install_artifacts = create_default_install_artifacts_bridge(None);
-        install_artifacts.sync(&mut state.settings);
+        install_artifacts.sync(&mut settings_view.view_state);
         let install_artifacts_rev = install_artifacts.revision();
         state.update_banner = updater.active_banner_state();
         state.update_banner_managed_readonly = updater.is_banner_managed_readonly();
         state.update_badge = updater.active_badge_state(0.0);
         let nav_shell = build_navigation_shell(&state);
-        let settings_view = build_settings_canvas_view(state.settings.clone());
         let last_applied_theme = settings_view.effective_theme_kind();
         Self {
             client: Arc::new(client),
@@ -320,7 +324,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     fn sync_settings_to_state_and_ctx(&mut self, persist: bool, ctx: Option<&mut AppContext>) {
         reduce(
             &mut self.state,
-            UiAction::ApplySettings(Box::new(self.settings_view.state.clone())),
+            UiAction::ApplySettings(Box::new(clone_settings_store(&self.settings_view.state))),
         );
         sync_navigation_shell(&mut self.nav_shell, &self.state);
         let desired = self.settings_view.effective_theme_kind();
@@ -393,7 +397,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 open_external_url(&url);
             }
             BridgeHostAction::BrowseLocalPackageFile => {
-                self.settings_view.state.updates.manual_download_expanded = Some(true);
+                self.settings_view
+                    .view_state
+                    .updates_runtime
+                    .manual_download_expanded = Some(true);
             }
             BridgeHostAction::ExportNetworkProfileFile { .. } => {
                 reduce(
@@ -426,7 +433,9 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     }
 
     fn sync_updater_to_state(&mut self, mut ctx: Option<&mut AppContext>) {
-        let settings_changed = self.updater.sync_to_settings(&mut self.settings_view.state);
+        let settings_changed = self
+            .updater
+            .sync_to_settings(&mut self.settings_view.view_state);
         let banner = self.updater.active_banner_state();
         let managed_readonly = self.updater.is_banner_managed_readonly();
         let badge = self.updater.active_badge_state(0.0);
@@ -456,10 +465,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         let rev = self.install_artifacts.revision();
         if rev != self.install_artifacts_rev {
             self.install_artifacts_rev = rev;
-            self.install_artifacts.sync(&mut self.settings_view.state);
+            self.install_artifacts.sync(&mut self.settings_view.view_state);
             reduce(
                 &mut self.state,
-                UiAction::ApplySettings(Box::new(self.settings_view.state.clone())),
+                UiAction::ApplySettings(Box::new(clone_settings_store(&self.settings_view.state))),
             );
             if let Some(c) = ctx {
                 c.invalidate();
@@ -486,7 +495,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             &mut self.settings_view.view_state,
             &self.settings_view.registry,
         );
-        let locale = Locale::from_tag(&self.settings_view.state.language.locale_tag);
+        let locale = Locale::from_tag(&self.settings_view.state.builtin().language.locale);
         let decoded = if locale == Locale::EnUs {
             SettingsActionDecoder::decode(
                 node,
@@ -508,10 +517,11 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         };
 
         let mut host_action = None;
-        match self
-            .updater
-            .handle_settings_event(&event, &mut self.settings_view.state)
-        {
+        match self.updater.handle_settings_event(
+            &event,
+            &mut self.settings_view.state,
+            &mut self.settings_view.view_state,
+        ) {
             BridgeEventOutcome::Handled => {}
             BridgeEventOutcome::HostAction(action) => {
                 host_action = Some(action);
@@ -521,6 +531,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     &self.install_artifacts,
                     &event,
                     &mut self.settings_view.state,
+                    &mut self.settings_view.view_state,
                 );
             }
         }
@@ -567,14 +578,20 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         );
 
         if self.settings_view.view_state.local_package_path_input != prev_local_path {
-            self.settings_view.state.updates.local_package_path = self
+            self.settings_view
+                .view_state
+                .updates_runtime
+                .local_package_path = self
                 .settings_view
                 .view_state
                 .local_package_path_input
                 .clone();
         }
         if self.settings_view.view_state.local_package_sha256_input != prev_local_sha {
-            self.settings_view.state.updates.local_package_sha256 = self
+            self.settings_view
+                .view_state
+                .updates_runtime
+                .local_package_sha256 = self
                 .settings_view
                 .view_state
                 .local_package_sha256_input
@@ -848,9 +865,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             }
             HitAction::CheckUpdate => {
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
-                let outcome = self
-                    .updater
-                    .trigger_check_for_updates(&mut self.settings_view.state);
+                let outcome = self.updater.trigger_check_for_updates(
+                    &mut self.settings_view.state,
+                    &mut self.settings_view.view_state,
+                );
                 if let BridgeEventOutcome::HostAction(action) = outcome {
                     self.handle_updater_host_action(action, None);
                 }
@@ -868,9 +886,11 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
             }
             HitAction::UpdateBanner(action) => {
-                let outcome = self
-                    .updater
-                    .handle_banner_action(action, &mut self.settings_view.state);
+                let outcome = self.updater.handle_banner_action(
+                    action,
+                    &mut self.settings_view.state,
+                    &mut self.settings_view.view_state,
+                );
                 match outcome {
                     BannerActionOutcome::OpenUpdatesSettings => {
                         reduce(&mut self.state, UiAction::Navigate(NavPage::Settings));
@@ -1410,8 +1430,8 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
     });
     let settings_store = JsonSettingsStore::new(settings_path);
     let backdrop = resolve_backdrop_preference(
-        initial_state.settings.appearance.backdrop,
-        initial_state.settings.appearance.surface_style != unbound_ui::SurfaceStyle::Solid,
+        store_backdrop_preference(&initial_state.settings),
+        store_surface_style(&initial_state.settings) != unbound_ui::SurfaceStyle::Solid,
     );
     let app_cfg = AppConfig {
         title: config.title,
@@ -1791,7 +1811,7 @@ mod tests {
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::Light);
         assert_eq!(
-            app.settings_view().state.appearance.theme,
+            store_theme_preference(&app.settings_view().state),
             ThemePreference::Light
         );
 
@@ -1891,14 +1911,14 @@ mod tests {
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::Light);
         assert_eq!(
-            store.load_or_default().appearance.theme,
+            store_theme_preference(&store.load_or_default()),
             ThemePreference::Light
         );
 
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::Dark);
         assert_eq!(
-            store.load_or_default().appearance.theme,
+            store_theme_preference(&store.load_or_default()),
             ThemePreference::Dark
         );
 
@@ -2066,17 +2086,19 @@ mod tests {
             SettingsModuleId::Builtin(BuiltinSettingsModule::Updates)
         );
 
-        // 3. 模拟 Network 连通性测试事件通过 UpdateSettingsBridge 回写至 SettingsState
-        let mut settings = app.settings_view().state.clone();
+        // 3. 模拟 Network 连通性测试事件通过 UpdateSettingsBridge 回写至 SettingsViewState
+        let mut settings = clone_settings_store(&app.settings_view().state);
+        let mut view_state = app.settings_view().view_state.clone();
         let _ = app.updater.handle_settings_event(
             &SettingsEvent::NetworkTestConnectivityRequested,
             &mut settings,
+            &mut view_state,
         );
         thread::sleep(Duration::from_millis(80));
-        let _ = app.updater.sync_to_settings(&mut settings);
+        let _ = app.updater.sync_to_settings(&mut view_state);
         assert!(
-            settings
-                .network
+            view_state
+                .network_draft
                 .connectivity_status
                 .as_deref()
                 .is_some_and(|s| s.contains("ok:"))
@@ -2102,26 +2124,43 @@ mod tests {
     fn motion_settings_json_store_roundtrip_syncs_to_runtime_and_nav_shell() {
         use super::PengjEnvApplication;
         use unbound_app::KeyboardA11yHarness;
-        use unbound_ui::{AppConfig, MotionCategory, ReducedMotionMode, SettingsState};
+        use unbound_ui::settings::store_motion_settings;
+        use unbound_ui::{
+            AppConfig, MotionCategory, MotionSettings, ReducedMotionMode, SettingsEvent,
+            SettingsStore, SettingsViewState, apply_event,
+        };
 
         let tmp = TempDir::new().expect("create temp dir");
         let settings_path = tmp.path().join(UI_SETTINGS_FILE_NAME);
         let store = JsonSettingsStore::new(&settings_path);
 
         // 1. 持久化四分类动效配置并通过 JsonSettingsStore 回读
-        let mut persisted = SettingsState::default();
-        persisted.motion.enabled = true;
-        persisted.motion.animation_speed = 1.5;
-        persisted.motion.reduced_motion = ReducedMotionMode::AlwaysOff;
-        persisted.motion.categories.movement.speed_scale = Some(2.0);
-        persisted.motion.categories.scrolling.enabled = false;
-        persisted.motion.categories.decorative.enabled = false;
+        let mut persisted = SettingsStore::new();
+        let mut view_state = SettingsViewState::new();
+        let mut motion = MotionSettings {
+            enabled: true,
+            animation_speed: 1.5,
+            reduced_motion: ReducedMotionMode::AlwaysOff,
+            ..MotionSettings::default()
+        };
+        motion.categories.movement.speed_scale = Some(2.0);
+        motion.categories.scrolling.enabled = false;
+        motion.categories.decorative.enabled = false;
+        apply_event(
+            &mut persisted,
+            &mut view_state,
+            &SettingsEvent::MotionChanged(motion),
+        );
         store.save(&persisted).expect("save motion settings");
 
         let loaded = store.load_or_default();
-        assert_eq!(loaded.motion, persisted.motion);
+        assert_eq!(
+            store_motion_settings(&loaded),
+            store_motion_settings(&persisted)
+        );
 
         // 2. 启动 PengjEnvApplication 并验证 init 经 apply_motion_settings 同步至 Runtime 与 NavigationShell
+        let expected = store_motion_settings(&persisted).resolve_policy(false);
         let state = UiState {
             settings: loaded,
             ..UiState::default()
@@ -2132,7 +2171,6 @@ mod tests {
             Duration::from_secs(10),
             Some(store),
         );
-        let expected = persisted.motion.resolve_policy(false);
         assert_eq!(app.nav_shell_motion_policy(), expected);
 
         let harness = KeyboardA11yHarness::new(
@@ -2147,34 +2185,32 @@ mod tests {
         assert!(!policy.category(MotionCategory::Scrolling).enabled);
         assert!(!policy.category(MotionCategory::Decorative).enabled);
 
-        // 3. 兼容旧版顶层 smooth_scrolling=false 的 JSON 反序列化并经 init 闭环同步
-        let legacy_path = tmp.path().join("legacy-ui-settings.json");
+        // 3. 验证统一 SettingsStore JSON 反序列化 anim_scrolling=false 并经 init 闭环同步
+        let v1_path = tmp.path().join("v1-motion-settings.json");
         std::fs::write(
-            &legacy_path,
-            r#"{"motion":{"animation_speed":1.25,"reduced_motion":"AlwaysOff","smooth_scrolling":false}}"#,
+            &v1_path,
+            r#"{"schema_version":1,"appearance":{"animations_enabled":true,"animation_speed":1.25,"reduced_motion":"full","anim_scrolling":false}}"#,
         )
-        .expect("write legacy settings json");
-        let legacy_loaded = JsonSettingsStore::new(&legacy_path).load_or_default();
-        assert!(legacy_loaded.motion.enabled);
-        assert!(!legacy_loaded.motion.categories.scrolling.enabled);
-        assert_eq!(
-            legacy_loaded.motion.reduced_motion,
-            ReducedMotionMode::AlwaysOff
-        );
-        let legacy_app = PengjEnvDesktopApp::new(
+        .expect("write v1 settings json");
+        let v1_loaded = JsonSettingsStore::new(&v1_path).load_or_default();
+        let v1_motion = store_motion_settings(&v1_loaded);
+        assert!(v1_motion.enabled);
+        assert!(!v1_motion.categories.scrolling.enabled);
+        assert_eq!(v1_motion.reduced_motion, ReducedMotionMode::AlwaysOff);
+        let v1_app = PengjEnvDesktopApp::new(
             MockClient::new(),
             UiState {
-                settings: legacy_loaded,
+                settings: v1_loaded,
                 ..UiState::default()
             },
             Duration::from_secs(10),
         );
-        let legacy_harness = KeyboardA11yHarness::new(
-            PengjEnvApplication::new(AppConfig::default(), legacy_app),
+        let v1_harness = KeyboardA11yHarness::new(
+            PengjEnvApplication::new(AppConfig::default(), v1_app),
             1280,
             720,
         );
-        let legacy_policy = legacy_harness.runtime().context().motion_policy();
-        assert!(!legacy_policy.category(MotionCategory::Scrolling).enabled);
+        let v1_policy = v1_harness.runtime().context().motion_policy();
+        assert!(!v1_policy.category(MotionCategory::Scrolling).enabled);
     }
 }

@@ -14,7 +14,9 @@ use pengj_env_core::ipc::default_ipc_endpoint;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_ui::client::{ControlPlaneClient, LocalControlPlaneClient};
 use pengj_env_ui::layout::{DEFAULT_VIEWPORT, verify_layout};
-use pengj_env_ui::state::{NavPage, UiAction, UiState, reduce};
+use pengj_env_ui::state::{
+    NavPage, UiAction, UiState, reduce, set_store_theme_preference, store_theme_preference,
+};
 use pengj_env_ui::window::{UI_SETTINGS_FILE_NAME, WindowHostConfig, run_windowed};
 use unbound_ui::{JsonSettingsStore, ThemePreference};
 
@@ -177,14 +179,14 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
     let settings_path = client.config_dir.join(UI_SETTINGS_FILE_NAME);
     let mut persisted_settings = JsonSettingsStore::new(&settings_path).load_or_default();
     if let Some(theme_override) = args.theme {
-        persisted_settings.appearance.theme = theme_override;
+        set_store_theme_preference(&mut persisted_settings, theme_override);
     }
 
     let status = client.fetch_status();
 
     let mut state = UiState {
         page: args.page,
-        theme: persisted_settings.appearance.theme,
+        theme: store_theme_preference(&persisted_settings),
         settings: persisted_settings,
         ..UiState::default()
     };
