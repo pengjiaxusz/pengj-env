@@ -43,7 +43,7 @@ use crate::scene::{
 };
 use crate::state::{
     ConfirmAction, FeedbackBanner, NavPage, UiAction, UiState, clone_settings_store, reduce,
-    set_store_theme_preference, store_backdrop_preference, store_theme_preference,
+    set_store_theme_preference, store_backdrop_preference,
 };
 use crate::updater::{BannerActionOutcome, PengjEnvUpdater, open_external_url};
 
@@ -465,7 +465,8 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         let rev = self.install_artifacts.revision();
         if rev != self.install_artifacts_rev {
             self.install_artifacts_rev = rev;
-            self.install_artifacts.sync(&mut self.settings_view.view_state);
+            self.install_artifacts
+                .sync(&mut self.settings_view.view_state);
             reduce(
                 &mut self.state,
                 UiAction::ApplySettings(Box::new(clone_settings_store(&self.settings_view.state))),
@@ -1573,7 +1574,10 @@ mod tests {
         ShimsPreviewView, TaskViewItem, UpdateCheckView,
     };
     use crate::scene::HitAction;
-    use crate::state::{ConfirmAction, NavPage, UiAction, UiState, reduce};
+    use crate::state::{
+        ConfirmAction, NavPage, UiAction, UiState, clone_settings_store, reduce,
+        store_theme_preference,
+    };
     use pengj_env_core::bootstrap::BootstrapMode;
     use pengj_env_core::env_sync::EnvScope;
     use pengj_env_core::supervisor::TaskState;
