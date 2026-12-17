@@ -188,6 +188,13 @@ impl PengjEnvUpdater {
     ) -> BridgeEventOutcome {
         let outcome = self.bridge.handle_event(event, store, view_state);
         if matches!(
+            outcome,
+            BridgeEventOutcome::HostAction(BridgeHostAction::RequestAppExitAfterHandoff(_))
+        ) {
+            // 外部更新器已通过立即重启交接拉起，标记跳过退出钩子中的延迟交接防重复拉起。
+            self.exit_handoff_dispatched.store(true, Ordering::Release);
+        }
+        if matches!(
             event,
             SettingsEvent::UpdateCheckRequested
                 | SettingsEvent::UpdateDownloadRequested
