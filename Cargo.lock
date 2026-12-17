@@ -3062,6 +3062,7 @@ dependencies = [
  "accesskit",
  "serde",
  "serde_json",
+ "tracing",
  "unbound-a11y",
  "unbound-abi",
  "unbound-anim",
