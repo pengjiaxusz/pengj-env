@@ -502,7 +502,7 @@ fn format_compact_bytes(bytes: u64) -> String {
 mod ed25519_manifest_tests {
     use super::*;
     use unbound_ui::unbound_updater::{Ed25519ManifestVerifier, RFC8032_ALL_ZERO_SEED_PUBLIC_KEY};
-    use unbound_updater_core::{UpdateError, UpdateManifest};
+    use unbound_updater_core::UpdateManifest;
 
     fn bytes_to_hex(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() * 2);
@@ -554,9 +554,12 @@ mod ed25519_manifest_tests {
         let mut tampered = manifest.clone();
         tampered.version = "9.9.10-tampered".to_owned();
         let tampered_canonical = tampered.canonical_signing_bytes();
-        assert!(matches!(
-            verifier.verify(&tampered_canonical, TEST_SIG_HEX),
-            Err(UpdateError::Signature(_))
-        ));
+        let err = verifier
+            .verify(&tampered_canonical, TEST_SIG_HEX)
+            .expect_err("tampered manifest must be rejected with signature error");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("signature"),
+            "expected signature error, got: {err}"
+        );
     }
 }
