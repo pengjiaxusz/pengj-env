@@ -1571,7 +1571,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8)",
+ "unbound-updater-core",
 ]
 
 [[package]]
@@ -1589,7 +1589,7 @@ dependencies = [
  "unbound-platform",
  "unbound-theme",
  "unbound-ui",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8)",
+ "unbound-updater-core",
  "winresource",
 ]
 
@@ -2889,6 +2889,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-dag-layout"
+version = "0.1.0"
+dependencies = [
+ "rustc-hash",
+ "smallvec",
+ "unbound-workspace-hack",
+]
+
+[[package]]
 name = "unbound-devtools"
 version = "0.1.0"
 dependencies = [
@@ -3124,6 +3133,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unbound-app",
+ "unbound-dag-layout",
  "unbound-devtools",
  "unbound-gpu",
  "unbound-headless",
@@ -3146,7 +3156,7 @@ dependencies = [
 [[package]]
 name = "unbound-updater"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=19b83ae576640fa7be99b897aaf58cd42ea5c5ca#19b83ae576640fa7be99b897aaf58cd42ea5c5ca"
+source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8#9ff03f3764eb23ba78d2df0599b43a9261ebcfe8"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3154,15 +3164,10 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.8.23",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=19b83ae576640fa7be99b897aaf58cd42ea5c5ca)",
+ "unbound-updater-core",
  "url",
  "windows",
 ]
-
-[[package]]
-name = "unbound-updater-core"
-version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=19b83ae576640fa7be99b897aaf58cd42ea5c5ca#19b83ae576640fa7be99b897aaf58cd42ea5c5ca"
 
 [[package]]
 name = "unbound-updater-core"
@@ -3175,7 +3180,7 @@ version = "0.1.0"
 dependencies = [
  "unbound-settings",
  "unbound-updater",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=19b83ae576640fa7be99b897aaf58cd42ea5c5ca)",
+ "unbound-updater-core",
  "unbound-workspace-hack",
  "url",
 ]
@@ -3223,6 +3228,7 @@ dependencies = [
  "unbound-anim",
  "unbound-asset",
  "unbound-canvas",
+ "unbound-dag-layout",
  "unbound-gpu",
  "unbound-headless",
  "unbound-icons",
