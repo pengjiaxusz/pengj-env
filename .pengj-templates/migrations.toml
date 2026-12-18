@@ -41,6 +41,6 @@ name = "unbound-updater"
 repo = "unbound-ui/unbound-updater"
 kind = "cargo-git"
 manifest_path = "crates/pengj-env-core/Cargo.toml"
-last_migrated_ref = "19b83ae576640fa7be99b897aaf58cd42ea5c5ca"
+last_migrated_ref = "9ff03f3764eb23ba78d2df0599b43a9261ebcfe8"
 applied_ids = ["2026-12-13-external-updater-atomic-tx-and-receipt-sync", "2026-12-15-three-crate-workspace-and-ui-bridge-split"]
 dismissed_ids = []

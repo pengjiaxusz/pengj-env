@@ -247,6 +247,16 @@ pub struct UpdateCheckResult {
 pub trait ReleaseTransport {
     fn fetch_latest_tag(&self, repo: &str) -> Result<String, UpdateError>;
     fn download_bytes(&self, url: &str) -> Result<Vec<u8>, UpdateError>;
+
+    /// 按必需资产清单查询最新且资产真实存在的发布 Tag；若最新 Release 仍在编译尚未上传对应资产，
+    /// 返回 `Ok(None)` 以避免编译中途报错。默认实现回退至 [`Self::fetch_latest_tag`]。
+    fn fetch_latest_ready_tag(
+        &self,
+        repo: &str,
+        _required_assets: &[&str],
+    ) -> Result<Option<String>, UpdateError> {
+        self.fetch_latest_tag(repo).map(Some)
+    }
 }
 
 /// 压缩包解压抽象接缝。
@@ -268,6 +278,19 @@ impl ReleaseTransport for SystemReleaseTransport {
     fn fetch_latest_tag(&self, repo: &str) -> Result<String, UpdateError> {
         let release = Self::source().fetch_latest_release(repo, &VersionPolicy::stable())?;
         Ok(release.tag)
+    }
+
+    fn fetch_latest_ready_tag(
+        &self,
+        repo: &str,
+        required_assets: &[&str],
+    ) -> Result<Option<String>, UpdateError> {
+        let release = Self::source().fetch_latest_ready_release(
+            repo,
+            &VersionPolicy::stable(),
+            required_assets,
+        )?;
+        Ok(release.map(|meta| meta.tag))
     }
 
     fn download_bytes(&self, url: &str) -> Result<Vec<u8>, UpdateError> {
@@ -373,22 +396,37 @@ fn to_engine_error(err: UpdateError) -> unbound_updater_core::UpdateError {
     }
 }
 
-/// 检查 GitHub Release 是否存在更新版本（委托给 `unbound_updater_core::UpdaterEngine`）。
+/// 检查 GitHub Release 是否存在资产已就绪的更新版本（启用当前平台资产存在性校验，编译中途不报错）。
 pub fn check_for_update<T: ReleaseTransport>(
     transport: &T,
     repo: &str,
     current_version: &str,
 ) -> Result<UpdateCheckResult, UpdateError> {
-    let engine = UpdaterEngine::new(
-        TransportSourceAdapter(transport),
-        unbound_updater_core::SystemArchiveExtractor,
+    let current_ver = SemVer::parse(current_version)?;
+    let required_asset = current_release_target().ok().map(|t| t.asset_name());
+    let ready_tag = match required_asset.as_deref() {
+        Some(asset) => transport.fetch_latest_ready_tag(repo, &[asset])?,
+        None => transport.fetch_latest_ready_tag(repo, &[])?,
+    };
+    let Some(tag) = ready_tag else {
+        let current_str = current_ver.to_version_string();
+        return Ok(UpdateCheckResult {
+            current: current_str.clone(),
+            latest: current_str,
+            update_available: false,
+            release_url: format!("https://github.com/{repo}/releases"),
+        });
+    };
+    let latest_meta = ReleaseMetadata::github(repo, &tag, false)?;
+    let update_available = VersionPolicy::stable().should_update(
+        &unbound_updater_core::SemVer::from(&current_ver),
+        &latest_meta.version,
     );
-    let report = engine.check(repo, current_version, &VersionPolicy::stable())?;
     Ok(UpdateCheckResult {
-        current: report.current,
-        latest: report.latest,
-        update_available: report.update_available,
-        release_url: report.release_url,
+        current: current_ver.to_version_string(),
+        latest: latest_meta.version.to_version_string(),
+        update_available,
+        release_url: latest_meta.release_url,
     })
 }
 
@@ -441,12 +479,28 @@ pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtracto
 ) -> Result<SelfUpdateReport, UpdateError> {
     let source = TransportSourceAdapter(transport);
     let policy = VersionPolicy::stable().with_force(opts.force);
+    let current_ver = SemVer::parse(&opts.current_version)?;
     let release = match opts.target_version.as_deref() {
         Some(raw) => source.fetch_release_by_tag(&opts.repo, raw)?,
-        None => source.fetch_latest_release(&opts.repo, &policy)?,
+        None => {
+            let asset_name = target.asset_name();
+            let Some(ready_tag) = transport.fetch_latest_ready_tag(&opts.repo, &[&asset_name])?
+            else {
+                return Ok(SelfUpdateReport {
+                    current_version: current_ver.to_version_string(),
+                    target_tag: current_ver.to_tag(),
+                    target_version: current_ver.to_version_string(),
+                    asset_name,
+                    sha256: None,
+                    install_dir: opts.install_dir.clone(),
+                    replaced_files: Vec::new(),
+                    skipped_up_to_date: true,
+                    dry_run: opts.dry_run,
+                });
+            };
+            ReleaseMetadata::github(&opts.repo, &ready_tag, false)?
+        }
     };
-
-    let current_ver = SemVer::parse(&opts.current_version)?;
     let target_ver = SemVer::from(release.version.clone());
     if !opts.force && target_ver <= current_ver {
         return Ok(SelfUpdateReport {
@@ -540,7 +594,7 @@ pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtracto
             bundle_subdir: Some(String::from("pengj-env")),
         },
     );
-    config.target_version = opts.target_version.clone();
+    config.target_version = Some(release.tag.clone());
     config.policy = policy;
     config.dry_run = opts.dry_run;
     config.verify_checksum = true;
@@ -647,6 +701,60 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    struct UnreadyAssetTransport;
+
+    impl ReleaseTransport for UnreadyAssetTransport {
+        fn fetch_latest_tag(&self, _repo: &str) -> Result<String, UpdateError> {
+            Ok(String::from("v9.9.9"))
+        }
+
+        fn fetch_latest_ready_tag(
+            &self,
+            _repo: &str,
+            _required_assets: &[&str],
+        ) -> Result<Option<String>, UpdateError> {
+            Ok(None)
+        }
+
+        fn download_bytes(&self, url: &str) -> Result<Vec<u8>, UpdateError> {
+            Err(UpdateError::Transport(format!(
+                "unexpected download: {url}"
+            )))
+        }
+    }
+
+    #[test]
+    fn unready_release_assets_report_up_to_date_without_error() {
+        let check = check_for_update(&UnreadyAssetTransport, DEFAULT_GITHUB_REPO, "0.10.0")
+            .expect("missing platform assets must not error");
+        assert!(!check.update_available);
+        assert_eq!(check.current, "0.10.0");
+        assert_eq!(check.latest, "0.10.0");
+
+        let tmp = TempDir::new().expect("temp dir");
+        let target = ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+            archive_ext: "tar.gz",
+            binary_ext: "",
+        };
+        let report = execute_self_update(
+            &UnreadyAssetTransport,
+            &FakeExtractor { entries: vec![] },
+            target,
+            &SelfUpdateOptions {
+                repo: String::from(DEFAULT_GITHUB_REPO),
+                current_version: String::from("0.10.0"),
+                target_version: None,
+                force: false,
+                dry_run: false,
+                install_dir: tmp.path().to_path_buf(),
+            },
+        )
+        .expect("self update must skip gracefully when assets are not ready");
+        assert!(report.skipped_up_to_date);
     }
 
     #[test]

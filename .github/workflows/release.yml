@@ -1,4 +1,4 @@
-name: Release
+name: 手动发版流水线
 
 # 纯手动触发发版流程：按 tag_name 直接打 tag 与发布（支持 draft 与 dry_run），统一委托上游 release-manual-reusable.yml。
 on:

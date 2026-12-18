@@ -739,7 +739,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1571,7 +1571,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
- "unbound-updater-core",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8)",
 ]
 
 [[package]]
@@ -1589,7 +1589,7 @@ dependencies = [
  "unbound-platform",
  "unbound-theme",
  "unbound-ui",
- "unbound-updater-core",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8)",
  "winresource",
 ]
 
@@ -2021,7 +2021,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2485,7 +2485,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3154,7 +3154,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.8.23",
- "unbound-updater-core",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=19b83ae576640fa7be99b897aaf58cd42ea5c5ca)",
  "url",
  "windows",
 ]
@@ -3165,12 +3165,17 @@ version = "0.1.0"
 source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=19b83ae576640fa7be99b897aaf58cd42ea5c5ca#19b83ae576640fa7be99b897aaf58cd42ea5c5ca"
 
 [[package]]
+name = "unbound-updater-core"
+version = "0.1.0"
+source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8#9ff03f3764eb23ba78d2df0599b43a9261ebcfe8"
+
+[[package]]
 name = "unbound-updater-ui"
 version = "0.1.0"
 dependencies = [
  "unbound-settings",
  "unbound-updater",
- "unbound-updater-core",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=19b83ae576640fa7be99b897aaf58cd42ea5c5ca)",
  "unbound-workspace-hack",
  "url",
 ]
