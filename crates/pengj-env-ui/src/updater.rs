@@ -87,7 +87,7 @@ impl PengjEnvUpdater {
                 env!("CARGO_PKG_VERSION"),
                 PENGJ_ENV_EXTERNAL_UPDATER_BIN,
             )
-            .with_lifecycle_flags(false, true);
+            .with_lifecycle_flags(false, false, true);
             UpdateSettingsBridge::from_config(fallback)
                 .expect("fallback AppUpdaterConfig should initialize")
         });

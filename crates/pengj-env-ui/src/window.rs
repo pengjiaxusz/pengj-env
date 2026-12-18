@@ -2082,7 +2082,7 @@ mod tests {
                     tmp.path().join("updates"),
                     tmp.path().join("pengj-env"),
                 )
-                .with_lifecycle_flags(false, true);
+                .with_lifecycle_flags(false, false, true);
         let updater = crate::updater::PengjEnvUpdater::with_backend(config, Arc::new(StubBackend))
             .expect("init updater with stub backend");
 
