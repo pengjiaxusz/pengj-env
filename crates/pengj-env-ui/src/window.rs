@@ -23,9 +23,9 @@ use unbound_ui::settings::store_surface_style;
 use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
     AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
-    BuiltinSettingsModule, DevToolsPolicy, FacadeAppAdapter, InstallArtifactsSettingsBridge,
-    JsonSettingsStore, Locale, MotionPolicy, NavigationShell, NavigationViewEvent, Rect,
-    SettingsActionDecoder, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind,
+    BuiltinSettingsModule, DevToolsPolicy, FacadeAppAdapter, FileSettingsPersistence,
+    InstallArtifactsSettingsBridge, Locale, MotionPolicy, NavigationShell, NavigationViewEvent,
+    Rect, SettingsActionDecoder, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind,
     ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter,
     apply_settings_to_context, bind_install_artifacts_wake,
     create_default_install_artifacts_bridge, route_settings_event_with_install_artifacts,
@@ -184,7 +184,7 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     state: UiState,
     nav_shell: NavigationShell,
     settings_view: PengjEnvSettingsView,
-    settings_store: Option<JsonSettingsStore>,
+    settings_store: Option<FileSettingsPersistence>,
     updater: PengjEnvUpdater,
     install_artifacts: InstallArtifactsSettingsBridge,
     install_artifacts_rev: u64,
@@ -214,12 +214,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         Self::with_settings_store(client, state, refresh_interval, None)
     }
 
-    /// 构建带可选 [`JsonSettingsStore`] 持久化适配器的桌面客户端应用。
+    /// 构建带可选 [`FileSettingsPersistence`] 持久化适配器的桌面客户端应用。
     pub fn with_settings_store(
         client: C,
         state: UiState,
         refresh_interval: Duration,
-        settings_store: Option<JsonSettingsStore>,
+        settings_store: Option<FileSettingsPersistence>,
     ) -> Self {
         Self::with_settings_store_and_updater(
             client,
@@ -235,7 +235,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         client: C,
         mut state: UiState,
         refresh_interval: Duration,
-        settings_store: Option<JsonSettingsStore>,
+        settings_store: Option<FileSettingsPersistence>,
         updater: PengjEnvUpdater,
     ) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel();
@@ -334,7 +334,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
 
     fn persist_settings(&self) {
         if let Some(store) = &self.settings_store {
-            let _ = store.save(&self.settings_view.state);
+            let _ = store.save_store(&self.settings_view.state);
         }
     }
 
@@ -504,10 +504,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
 
     /// 将声明式设置中心节点点击/拖拽事件解码并归约至 [`PengjEnvSettingsView`] 与 [`PengjEnvUpdater`]。
     pub fn handle_settings_node_click(&mut self, node: u64, ctx: &mut RuntimeAppContext) -> bool {
+        let config = self.settings_view.build_view_config();
         SettingsActionDecoder::sync_text_inputs(
             ctx,
             &mut self.settings_view.view_state,
             &self.settings_view.registry,
+            &config,
         );
         let locale = Locale::from_tag(&self.settings_view.state.builtin().language.locale);
         let decoded = if locale == Locale::EnUs {
@@ -588,10 +590,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             .local_package_sha256_input
             .clone();
 
+        let config = self.settings_view.build_view_config();
         SettingsActionDecoder::sync_text_inputs(
             ctx,
             &mut self.settings_view.view_state,
             &self.settings_view.registry,
+            &config,
         );
 
         if self.settings_view.view_state.local_package_path_input != prev_local_path {
@@ -1341,7 +1345,10 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
     }
 
     fn draw(&mut self, ctx: &AppContext, canvas: &mut UiCanvas<'_>) {
-        let settings_path = self.settings_store.as_ref().map(JsonSettingsStore::path);
+        let settings_path = self
+            .settings_store
+            .as_ref()
+            .map(FileSettingsPersistence::path);
         let targets = draw_with_navigation_and_settings(
             &self.state,
             &mut self.nav_shell,
@@ -1447,7 +1454,7 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
             .config_dir
             .join(UI_SETTINGS_FILE_NAME)
     });
-    let settings_store = JsonSettingsStore::new(settings_path);
+    let settings_store = FileSettingsPersistence::new(settings_path);
     let backdrop = resolve_backdrop_preference(
         store_backdrop_preference(&initial_state.settings),
         store_surface_style(&initial_state.settings) != unbound_ui::SurfaceStyle::Solid,
@@ -1612,8 +1619,9 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
     use unbound_ui::{
-        BackdropPreference, BackdropPreferenceKind, JsonSettingsStore, StartupHandle, ThemeKind,
-        ThemePreference, UnboundApp, WakeHandle,
+        BackdropPreference, BackdropPreferenceKind, FileSettingsPersistence, MigrationPipeline,
+        SettingsPersistenceBackend, StartupHandle, ThemeKind, ThemePreference, UnboundApp,
+        WakeHandle,
     };
 
     struct MockClient {
@@ -1924,7 +1932,9 @@ mod tests {
     fn settings_persistence_three_state_sync_and_input_routing_work_end_to_end() {
         let tmp = TempDir::new().expect("create temp dir");
         let settings_path = tmp.path().join(UI_SETTINGS_FILE_NAME);
-        let store = JsonSettingsStore::new(&settings_path);
+        let store = FileSettingsPersistence::new(&settings_path);
+        let reader = FileSettingsPersistence::new(&settings_path);
+        let pipeline = MigrationPipeline::default();
 
         let client = MockClient::new();
         let initial = UiState::default();
@@ -1932,7 +1942,7 @@ mod tests {
             client,
             initial,
             Duration::from_secs(10),
-            Some(store.clone()),
+            Some(store),
         );
 
         // 三态切换：System -> Light -> Dark -> System，每次均实时落盘 ui-settings.json
@@ -1940,14 +1950,14 @@ mod tests {
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::Light);
         assert_eq!(
-            store_theme_preference(&store.load_or_default()),
+            store_theme_preference(&reader.load(&pipeline).expect("load settings").store),
             ThemePreference::Light
         );
 
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::Dark);
         assert_eq!(
-            store_theme_preference(&store.load_or_default()),
+            store_theme_preference(&reader.load(&pipeline).expect("load settings").store),
             ThemePreference::Dark
         );
 
@@ -2130,7 +2140,7 @@ mod tests {
                 .network_draft
                 .connectivity_status
                 .as_deref()
-                .is_some_and(|s| s.contains("ok:"))
+                .is_some_and(|s| s.contains("Reachable"))
         );
 
         // 4. 触发检查更新后等待后台线程收敛并同步到横幅状态（离线 stub 会进入 Failed 横幅与 Error 徽标）
@@ -2161,9 +2171,10 @@ mod tests {
 
         let tmp = TempDir::new().expect("create temp dir");
         let settings_path = tmp.path().join(UI_SETTINGS_FILE_NAME);
-        let store = JsonSettingsStore::new(&settings_path);
+        let store = FileSettingsPersistence::new(&settings_path);
+        let pipeline = MigrationPipeline::default();
 
-        // 1. 持久化四分类动效配置并通过 JsonSettingsStore 回读
+        // 1. 持久化四分类动效配置并通过 FileSettingsPersistence 回读
         let mut persisted = SettingsStore::new();
         let mut view_state = SettingsViewState::new();
         let mut motion = MotionSettings {
@@ -2180,9 +2191,9 @@ mod tests {
             &mut view_state,
             &SettingsEvent::MotionChanged(motion),
         );
-        store.save(&persisted).expect("save motion settings");
+        store.save_store(&persisted).expect("save motion settings");
 
-        let loaded = store.load_or_default();
+        let loaded = store.load(&pipeline).expect("load motion settings").store;
         assert_eq!(
             store_motion_settings(&loaded),
             store_motion_settings(&persisted)
@@ -2221,7 +2232,10 @@ mod tests {
             r#"{"schema_version":1,"appearance":{"animations_enabled":true,"animation_speed":1.25,"reduced_motion":"full","anim_scrolling":false}}"#,
         )
         .expect("write v1 settings json");
-        let v1_loaded = JsonSettingsStore::new(&v1_path).load_or_default();
+        let v1_loaded = FileSettingsPersistence::new(&v1_path)
+            .load(&pipeline)
+            .expect("load v1 settings")
+            .store;
         let v1_motion = store_motion_settings(&v1_loaded);
         assert!(v1_motion.enabled);
         assert!(!v1_motion.categories.scrolling.enabled);

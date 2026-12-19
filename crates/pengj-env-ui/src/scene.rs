@@ -392,6 +392,17 @@ impl PengjEnvSettingsView {
     /// 更新设置页垂直滚动偏移（纯状态维护，实际滚动由声明式运行时托管）。
     pub fn handle_scroll(&mut self, _delta_y: f32) {}
 
+    /// 构建与当前设置状态、主题、强调色与透明度一致的 [`SettingsViewConfig`]。
+    #[must_use]
+    pub fn build_view_config(&self) -> SettingsViewConfig<'static> {
+        let active_locale = Locale::from_tag(&self.state.builtin().language.locale);
+        SettingsViewConfig::new(active_locale)
+            .with_sidebar(true)
+            .with_system_dark(self.system_dark)
+            .with_system_accent(self.system_accent)
+            .with_system_transparency(self.system_transparency_enabled)
+    }
+
     /// 在声明式 [`ViewBuilder`] 指定视口矩形内渲染统一设置中心与 `pengj-env` 自定义模块。
     pub fn render_declarative(
         &mut self,
@@ -403,12 +414,8 @@ impl PengjEnvSettingsView {
         if body_rect.size.x <= 0.0 || body_rect.size.y <= 0.0 {
             return;
         }
-        let active_locale = Locale::from_tag(&self.state.builtin().language.locale);
-        let config = SettingsViewConfig::new(active_locale)
-            .with_sidebar(true)
-            .with_system_dark(self.system_dark)
-            .with_system_accent(self.system_accent)
-            .with_system_transparency(self.system_transparency_enabled);
+        let config = self.build_view_config();
+        let active_locale = config.locale;
 
         let mut hooks = PengjEnvSettingsHooks {
             ui_state,

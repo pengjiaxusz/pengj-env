@@ -18,7 +18,9 @@ use pengj_env_ui::state::{
     NavPage, UiAction, UiState, reduce, set_store_theme_preference, store_theme_preference,
 };
 use pengj_env_ui::window::{UI_SETTINGS_FILE_NAME, WindowHostConfig, run_windowed};
-use unbound_ui::{JsonSettingsStore, ThemePreference};
+use unbound_ui::{
+    FileSettingsPersistence, MigrationPipeline, SettingsPersistenceBackend, ThemePreference,
+};
 
 /// `pengj-env-gui` 命令行运行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +179,10 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
 
     let client = build_client(&args);
     let settings_path = client.config_dir.join(UI_SETTINGS_FILE_NAME);
-    let mut persisted_settings = JsonSettingsStore::new(&settings_path).load_or_default();
+    let mut persisted_settings = FileSettingsPersistence::new(&settings_path)
+        .load(&MigrationPipeline::default())
+        .map(|res| res.store)
+        .unwrap_or_default();
     if let Some(theme_override) = args.theme {
         set_store_theme_preference(&mut persisted_settings, theme_override);
     }
