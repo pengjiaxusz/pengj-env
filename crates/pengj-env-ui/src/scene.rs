@@ -39,13 +39,13 @@ use unbound_ui::widgets::{AlignX, AlignY};
 use unbound_ui::{
     ControlState, FluentIcon, Locale, LocalizedText, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
     NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
-    NavigationViewPaneDisplayMode, PointerPhase, Rect, SettingsIconSlot, SettingsItemMeta,
-    SettingsModuleDescriptor, SettingsModuleId, SettingsPage, SettingsRegistry,
-    SettingsRenderHooks, SettingsStore, SettingsViewBuilderExt, SettingsViewConfig,
-    SettingsViewState, ThemePreference, Token, UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas,
-    UpdateBannerAction, UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState,
-    UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2, emit_update_banner_with_shaper,
-    emit_update_status_badge,
+    NavigationViewPaneDisplayMode, PointerPhase, Rect, STANDARD_GENERAL_MODULE_ID,
+    SettingsIconSlot, SettingsItemMeta, SettingsModuleDescriptor, SettingsModuleId, SettingsPage,
+    SettingsRegistry, SettingsRenderHooks, SettingsStore, SettingsViewBuilderExt,
+    SettingsViewConfig, SettingsViewState, StandardDesktopCapabilities, ThemePreference, Token,
+    UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas, UpdateBannerAction, UpdateBannerDesc,
+    UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2,
+    emit_update_banner_with_shaper, emit_update_status_badge, settings_page_title,
 };
 
 use crate::client::BootstrapOperation;
@@ -239,7 +239,7 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
         NavPage::Config => "Config & Plan",
         NavPage::Bootstrap => "OS Bootstrap",
         NavPage::System => "System & Updates",
-        NavPage::Settings => "Settings",
+        NavPage::Settings => settings_page_title(Locale::EnUs),
     }
 }
 
@@ -250,10 +250,11 @@ const SETTINGS_VIEW_ROOT_KEY: u64 = 0x5E77_9E02;
 /// `pengj-env` 自定义设置模块信息卡片键前缀。
 const SETTINGS_CUSTOM_CARD_KEY_BASE: u64 = 0x5E77_9E10;
 
-/// 构建 `pengj-env` 模块化设置注册表（包含全部内置模块 + `pengj-env` 环境概览自定义模块）。
+/// 构建 `pengj-env` 模块化设置注册表（基于标准桌面设置预设 + `pengj-env` 环境概览自定义模块）。
 #[must_use]
 pub fn build_settings_registry() -> SettingsRegistry {
-    let mut registry = SettingsRegistry::with_default_modules();
+    let mut registry =
+        SettingsRegistry::with_standard_desktop_preset(&StandardDesktopCapabilities::default());
     let module_id = SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
     let mut desc = SettingsModuleDescriptor::new(
         module_id.clone(),
@@ -340,9 +341,13 @@ impl PengjEnvSettingsView {
     /// 基于初始 [`SettingsStore`] 与 [`SettingsRegistry`] 构建声明式设置视图容器。
     #[must_use]
     pub fn new(state: SettingsStore, registry: SettingsRegistry) -> Self {
+        let mut view_state = SettingsViewState::new();
+        let preferred = SettingsModuleId::Custom(String::from(STANDARD_GENERAL_MODULE_ID));
+        let resolved = registry.resolve_visible_active_module(&preferred, Some(&view_state));
+        view_state.navigate_to(resolved, None);
         Self {
             state,
-            view_state: SettingsViewState::new(),
+            view_state,
             registry,
             system_dark: true,
             system_accent: None,
@@ -2609,7 +2614,8 @@ mod tests {
     use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
     use unbound_ui::{
         BuiltinSettingsModule, FluentIcon, IconAtlas, NAVIGATION_VIEW_SETTINGS_ID,
-        NavigationViewEvent, SettingsModuleId, TextSystem, ThemePreference, UiCanvas, Vec2,
+        NavigationViewEvent, STANDARD_GENERAL_MODULE_ID, SettingsModuleId, TextSystem,
+        ThemePreference, UiCanvas, Vec2,
     };
 
     fn sample_state(offline: bool) -> UiState {
@@ -2851,12 +2857,23 @@ mod tests {
     #[test]
     fn settings_registry_and_sidebar_entry_expose_all_modules_and_three_state_theme() {
         let registry = build_settings_registry();
-        for builtin in BuiltinSettingsModule::ALL {
+        let general_id = SettingsModuleId::Custom(String::from(STANDARD_GENERAL_MODULE_ID));
+        assert!(
+            registry.find_module(&general_id).is_some(),
+            "missing standard desktop composite general module"
+        );
+        for builtin in [
+            BuiltinSettingsModule::Appearance,
+            BuiltinSettingsModule::Background,
+            BuiltinSettingsModule::Display,
+            BuiltinSettingsModule::Language,
+            BuiltinSettingsModule::Network,
+            BuiltinSettingsModule::PromptsAndBehavior,
+            BuiltinSettingsModule::Updates,
+        ] {
             assert!(
-                registry
-                    .find_module(&SettingsModuleId::Builtin(builtin))
-                    .is_some(),
-                "missing builtin settings module {builtin:?}"
+                registry.has_builtin_module(builtin),
+                "missing builtin settings capability {builtin:?}"
             );
         }
         assert!(
