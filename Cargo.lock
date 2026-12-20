@@ -3157,7 +3157,7 @@ dependencies = [
 [[package]]
 name = "unbound-updater"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=65710644dfde8f2f937fbc2b7cc5722203ccb358#65710644dfde8f2f937fbc2b7cc5722203ccb358"
+source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=c13413461bd712bcc98f9771b21a20f69c9f0108#c13413461bd712bcc98f9771b21a20f69c9f0108"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3165,7 +3165,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.8.23",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=65710644dfde8f2f937fbc2b7cc5722203ccb358)",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=c13413461bd712bcc98f9771b21a20f69c9f0108)",
  "url",
  "windows",
 ]
@@ -3173,12 +3173,12 @@ dependencies = [
 [[package]]
 name = "unbound-updater-core"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=65710644dfde8f2f937fbc2b7cc5722203ccb358#65710644dfde8f2f937fbc2b7cc5722203ccb358"
+source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8#9ff03f3764eb23ba78d2df0599b43a9261ebcfe8"
 
 [[package]]
 name = "unbound-updater-core"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8#9ff03f3764eb23ba78d2df0599b43a9261ebcfe8"
+source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=c13413461bd712bcc98f9771b21a20f69c9f0108#c13413461bd712bcc98f9771b21a20f69c9f0108"
 
 [[package]]
 name = "unbound-updater-ui"
@@ -3186,7 +3186,7 @@ version = "0.1.0"
 dependencies = [
  "unbound-settings",
  "unbound-updater",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=65710644dfde8f2f937fbc2b7cc5722203ccb358)",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=c13413461bd712bcc98f9771b21a20f69c9f0108)",
  "unbound-workspace-hack",
  "url",
 ]
