@@ -2928,6 +2928,7 @@ dependencies = [
  "unbound-theme",
  "unbound-vector",
  "unbound-workspace-hack",
+ "windows",
 ]
 
 [[package]]
