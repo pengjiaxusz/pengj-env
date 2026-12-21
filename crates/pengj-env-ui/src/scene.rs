@@ -31,8 +31,8 @@ use unbound_ui::settings::{
     Locale, LocalizedText, STANDARD_GENERAL_MODULE_ID, SettingsIconSlot, SettingsItemMeta,
     SettingsModuleDescriptor, SettingsModuleId, SettingsPage, SettingsRegistry,
     SettingsRenderHooks, SettingsStore, SettingsViewBuilderExt, SettingsViewConfig,
-    SettingsViewState, StandardDesktopCapabilities, settings_page_title, store_effective_theme_kind,
-    store_motion_settings,
+    SettingsViewState, StandardDesktopCapabilities, settings_page_title,
+    store_effective_theme_kind, store_motion_settings,
 };
 use unbound_ui::theme::{ThemePreference, Token};
 use unbound_ui::widgets::alert::{AlertDesc, Severity};
