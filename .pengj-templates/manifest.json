@@ -233,17 +233,17 @@
     ".github/workflows/adhoc.yml": "20f07d71012784e876ae02daa6b743a7813c3cd39df6b64caa0b7f521802deac",
     ".github/workflows/cache-cleanup.yml": "54ff16dbbbd8491482296b88a4e164f0880a4c8ebd687004ef955ba5d63c9b36",
     ".github/workflows/ci.yml": "36604e94317b0758b8cb584de822e6f31e99ec72136354a1ec33493792ea2ad0",
-    ".github/workflows/gate.yml": "388fa9d2914d2741ba377dcf7e8f4011c07f5c4a0116255433d7a861548329ce",
+    ".github/workflows/gate.yml": "4611d0226268c0945ca7f4bfef64b22dd2c3c9bc7f415b855d21fec80388cee2",
     ".github/workflows/live-desktop.yml": "582921f1d73dd7adc120c2397e35b6d03b873008c1db12e48913f5e13aa7d5fb",
     ".gitignore": "9baff1485772ec8ad02c975d0ac90fd191983c33244b9c1fbe052de0e7279b9a",
     ".pengj-templates/gate.toml": "4db4b3045bd19e38c2940519b110098ce7eae5f2f210d99f1c57425c51d18960",
     ".pengj-templates/just/gate.just": "2a4e876e0c38c2b9624c351f3d5dd126d0e91e3941270af68f990c41d19f8c50",
     ".pengj-templates/just/release.just": "0f4ffb56a7ea9790196926f97eaccfc5093cd504d63c25242313889de2f5dc4e",
-    ".pengj-templates/just/rust-ci.just": "4fbc718ff05a9f5bffea4fbb70aa4b1c5975562b149d4e291272164b372ebfc1",
+    ".pengj-templates/just/rust-ci.just": "b524cfa556879a9fe2b3bbded94e444f5ccac63681f9b3d6d878893d34070bbf",
     ".pengj-templates/just/rust-workspace.just": "9550f4b702de3044564e31891b3a2b771b26ce040fecdc7e0aefc3f4d0edcba2",
     ".pengj-templates/just/subrepo.just": "73084fbde5c27605622aa7c99341a1badcf116263d3e217f9296e7abcf03bfa9",
     ".pengj-templates/just/worktree.just": "fa028c5d36493407cb8713541259262da550e7ceb7631aa171b4cda48b11ce82",
-    ".pengj-templates/migrations.toml": "4d3b71d34f0cbdf445ae42bfbc6b5f0dbc359ae32d73241a9958070697da9075",
+    ".pengj-templates/migrations.toml": "7e9f759cd8c2b9a978a85b1fd881c0c817cf70236bb20213eac2cc397cc31ebc",
     ".pengj-templates/scripts/doctor.cmd": "3498d22336badc2843d5b57792d58c18771d805e9fc081e20108fae53b04ee00",
     ".pengj-templates/scripts/doctor.d/README.md": "fb7a29477e7f6216cf076a4344e6f97cda4b7aa48efc1f0e00209339acceb64f",
     ".pengj-templates/scripts/doctor.sh": "130f84f2957adc7fcc0c4a86a1bd639768dc0523d7a4e9bc4c73dbe9964e6637",
@@ -255,8 +255,8 @@
     ".vscode/settings.json": "02d7761542aa53a52908cd069107b958f783f2c2d0efe04f7a64a1e2f0faecf4",
     "AGENTS.md": "a0c90b2a76ba1ee88f67d2fd7a0e9a91bb756809a16f6fe6a5eea741cce6fbbd",
     "CONTRIBUTING.md": "6fd0822ce13702d3778fb6b3feba1aa352999fc3f4f80bd4751b9e7513dcf15d",
-    "Cargo.toml": "a8cb1a695fb72c331d552c215b92343acc750354c394e400efa2f2ddff952697",
+    "Cargo.toml": "1318ff62d7c77549f808f188ce7c7d8b41ae76115d9c52aef958544b98d0993b",
     "justfile": "b0dee6ecf58daa853367532fa9935acf0935e133cc3cfd7ad80c657ec2b66c6c",
-    "rust-toolchain.toml": "7271c211635386654befb235ed54aef12efe46376c4fe41c497c8d23bc1572ec"
+    "rust-toolchain.toml": "c6d07759f89d3d37e3e50a1567a22edddbe4fb2d2ea4fe386c26efaeb43f0371"
   }
 }
