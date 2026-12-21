@@ -1,0 +1,209 @@
+# PENGJ_TEMPLATE_START
+# .github/visual-manifest.toml —— 声明式视觉交付契约（v2）
+#
+# 本文件是以下三条链路的单一事实源：
+# 1. 服务端视觉门禁（`gate.yml` / `gate check-visual`）：硬拦截任何空壳脚本条目，
+#    按需运行 `[capture].coverage_check_cmd` 界面覆盖对账钩子，并在 PR 改动命中
+#    `ui_paths` 时校验原生 `user-attachments` 证据（或 `[skip-visual: <理由>]` /
+#    `[visual-scenes-unchanged: <理由>]` 显式声明）。
+# 2. 免编译实况视觉采集 CI（`visual-capture-reusable.yml`）：永不从零编译，按显式
+#    `platforms` 列表与模块组成 `platform × board` 二维矩阵消费预编译产物并实拍上墙。
+# 3. 主干实况视觉画廊（`visual-boards`）：采用三级声明结构 `[[visual_boards]]` →
+#    `[[surfaces]]` → `states` / `flows`；模块画廊 Issue 通过正文顶部隐藏锚点
+#    `<!-- visual-board-id: <board_id> -->` 与 `visual-board` 标签幂等自发现或自动建单
+#    （绝不反向写回仓库文件）；异常画面如实覆盖上墙并原地标记告警，汇总至总览目录与
+#    仓库唯一「视觉回归追踪 Issue」。
+#
+# 省流量媒体红线：
+# - 统一通过 `gh >= v2.107.0 --attach` 直传目标仓原生 `user-attachments`（私有仓严禁上传至公开代理仓）。
+# - 静态图：统一 WebP（`q=82–85`，单张目标 `< 300 KB`、硬上限 `1 MiB`）；画廊预检 `--check-file`
+#   硬拦截 PNG。
+# - 短视频：统一高压缩 H.264 MP4（`libx264` + `yuv420p` + `CRF 28` + `15–20fps` + `-movflags +faststart`，
+#   无声加 `-an`，`<= 20s`、目标 `< 1.5 MiB`、硬上限 `4 MiB`），裸链接独占一行（严禁进 Markdown 表格；
+#   画廊预检硬拦截 WebM 与 GIF）。
+# - 自适应多平台排版：1 平台单图、2–3 平台并排对比表、4+ 平台与短视频纵向堆叠。
+#
+# 完整 Schema 说明见 pengj-templates 的 `docs/spec/visual-delivery-manifest.md`。
+# 顶部受管说明块随 `pengj-templates-cli update` 刷新；下方配置值归本项目所有（已列入 update_ignore）。
+# PENGJ_TEMPLATE_END
+
+schema_version = 2
+
+# 显式目标平台列表（可扩展 macos、android、web 等）。
+platforms = ["windows", "linux"]
+
+# 触发服务端 PR 视觉证据门禁的路径模式（POSIX glob，支持 `**` 跨目录匹配）。
+ui_paths = [
+  "crates/pengj-env-ui/**",
+  "assets/**",
+]
+
+[capture]
+# 免编译实况采集 CI 消费的预编译产物来源（Release 资产来自手动发版流水线）。
+artifact_source = "release"
+artifact_pattern = ""
+# 通用无障碍语义树实况采图驱动入口。
+driver = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs"
+# 界面覆盖对账钩子（由 gate check-visual 执行，校验全部 NavPage 页面均已登记到画廊）。
+coverage_check_cmd = "python3 scripts/check_visual_coverage.py"
+settle_timeout_ms = 8000
+
+[release.asset_patterns]
+windows = "pengj-env-windows-x86_64.zip"
+linux = "pengj-env-linux-x86_64.tar.gz"
+
+[defaults]
+viewport = "1920x1080"
+launch_cmd = "cargo run -p pengj-env-ui --bin pengj-env-gui"
+settle_timeout_ms = 8000
+
+[overlay]
+# 热机侧 Pillow 通用叠加：自动绘制鼠标点击点、拖拽轨迹与视口标尺（零应用侵入）。
+bridge_input_trace = true
+app_debug_env = ""
+
+[visual_status]
+issue_title = "[Visual Status]"
+mode = "hub-and-boards"
+label = "visual-board"
+regression_issue_title = "[Visual Regression]"
+regression_label = "visual-regression"
+
+# 第一级：模块画廊声明（issue_number 留空由 <!-- visual-board-id: <id> --> 锚点幂等自发现）。
+[[visual_boards]]
+id = "core-control"
+name = "核心任务与日志控制台"
+watch_paths = [
+  "crates/pengj-env-ui/src/scene.rs",
+  "crates/pengj-env-ui/src/state.rs",
+  "crates/pengj-env-ui/src/client.rs",
+  "crates/pengj-env-ui/src/window.rs",
+  "crates/pengj-env-ui/src/layout.rs",
+]
+
+[[visual_boards]]
+id = "env-and-config"
+name = "环境、垫片与配置管理"
+watch_paths = [
+  "crates/pengj-env-ui/src/scene.rs",
+  "crates/pengj-env-ui/src/state.rs",
+  "crates/pengj-env-ui/src/client.rs",
+  "crates/pengj-env-core/src/env_sync.rs",
+  "crates/pengj-env-core/src/shims.rs",
+  "crates/pengj-env-core/src/config.rs",
+]
+
+[[visual_boards]]
+id = "system-and-settings"
+name = "引导、更新与系统设置"
+watch_paths = [
+  "crates/pengj-env-ui/src/scene.rs",
+  "crates/pengj-env-ui/src/state.rs",
+  "crates/pengj-env-ui/src/updater.rs",
+  "crates/pengj-env-ui/src/window.rs",
+  "crates/pengj-env-core/src/bootstrap.rs",
+  "crates/pengj-env-core/src/updater.rs",
+]
+
+# 第二/三级：界面 -> 多状态 WebP 截图（`states`）与交互 H.264 MP4 录屏（`flows`）。
+[[surfaces]]
+id = "tasks"
+board = "core-control"
+name = "Tasks Overview"
+description = "任务总览主界面（支持作用域/状态筛选与离线降级提示）"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题默认任务总览", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id core-control --launch-arg --page --launch-arg tasks --launch-arg --theme --launch-arg dark" },
+  { id = "light", description = "浅色主题任务总览", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id core-control --launch-arg --page --launch-arg tasks --launch-arg --theme --launch-arg light" },
+]
+flows = [
+  { id = "tasks-overview-flow", description = "任务总览页面交互录屏", media = "mp4", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id core-control --record-seconds 5 --launch-arg --page --launch-arg tasks --launch-arg --theme --launch-arg dark" },
+]
+
+[[surfaces]]
+id = "logs"
+board = "core-control"
+name = "Task Logs"
+description = "任务日志终端视图"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题日志视图", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id core-control --launch-arg --page --launch-arg logs --launch-arg --theme --launch-arg dark" },
+]
+flows = []
+
+[[surfaces]]
+id = "env"
+board = "env-and-config"
+name = "Environment Variables"
+description = "环境变量同步预览页"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题环境变量页", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id env-and-config --launch-arg --page --launch-arg env --launch-arg --theme --launch-arg dark" },
+]
+flows = []
+
+[[surfaces]]
+id = "shims"
+board = "env-and-config"
+name = "App Shims"
+description = "应用垫片管理与预览页"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题应用垫片页", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id env-and-config --launch-arg --page --launch-arg shims --launch-arg --theme --launch-arg dark" },
+]
+flows = []
+
+[[surfaces]]
+id = "config"
+board = "env-and-config"
+name = "Config & Plan"
+description = "配置与变更计划概览页"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题配置概览页", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id env-and-config --launch-arg --page --launch-arg config --launch-arg --theme --launch-arg dark" },
+]
+flows = []
+
+[[surfaces]]
+id = "bootstrap"
+board = "system-and-settings"
+name = "OS Bootstrap"
+description = "系统引导与服务注册页"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题系统引导页", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id system-and-settings --launch-arg --page --launch-arg bootstrap --launch-arg --theme --launch-arg dark" },
+]
+flows = []
+
+[[surfaces]]
+id = "system"
+board = "system-and-settings"
+name = "System & Updates"
+description = "系统诊断与更新管理页"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题系统与更新页", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id system-and-settings --launch-arg --page --launch-arg system --launch-arg --theme --launch-arg dark" },
+]
+flows = []
+
+[[surfaces]]
+id = "settings"
+board = "system-and-settings"
+name = "Settings"
+description = "模块化桌面设置中心"
+viewport = "1920x1080"
+overlay = false
+states = [
+  { id = "default", description = "深色主题设置页", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id system-and-settings --launch-arg --page --launch-arg settings --launch-arg --theme --launch-arg dark" },
+  { id = "high-contrast", description = "高对比度主题设置页", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id system-and-settings --launch-arg --page --launch-arg settings --launch-arg --theme --launch-arg high-contrast" },
+]
+flows = [
+  { id = "settings-flow", description = "设置页主题与模块切换录屏", media = "mp4", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id system-and-settings --record-seconds 5 --launch-arg --page --launch-arg settings --launch-arg --theme --launch-arg dark" },
+]
