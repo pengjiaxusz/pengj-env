@@ -27,5 +27,5 @@ unbound-theme = { path = "../../submodules/unbound-ui/crates/unbound-theme" }
 winresource = "0.1"
 
 [dev-dependencies]
-unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "9ff03f3764eb23ba78d2df0599b43a9261ebcfe8" }
+unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "b5c5639e0585ad58395a61799aeb75b2c6acc4da" }
 tempfile.workspace = true
