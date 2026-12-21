@@ -2846,6 +2846,7 @@ dependencies = [
  "unbound-gpu",
  "unbound-headless",
  "unbound-host",
+ "unbound-i18n",
  "unbound-icons",
  "unbound-input",
  "unbound-layout",
@@ -2906,6 +2907,8 @@ dependencies = [
  "serde",
  "unbound-anim",
  "unbound-gpu",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-icons",
  "unbound-input",
  "unbound-math",
@@ -2966,6 +2969,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "unbound-i18n-codegen"
+version = "0.1.0"
+dependencies = [
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "unbound-icons"
 version = "0.1.0"
 dependencies = [
@@ -2999,6 +3016,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "unbound-i18n",
  "unbound-settings",
  "unbound-workspace-hack",
 ]
@@ -3080,6 +3098,8 @@ dependencies = [
  "unbound-app",
  "unbound-asset",
  "unbound-gpu",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-icons",
  "unbound-input",
  "unbound-math",
@@ -3098,6 +3118,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-workspace-hack",
 ]
 
@@ -3123,6 +3145,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "unbound-anim",
+ "unbound-i18n",
  "unbound-math",
  "unbound-settings-core",
  "unbound-workspace-hack",
@@ -3140,6 +3163,7 @@ dependencies = [
  "unbound-devtools",
  "unbound-gpu",
  "unbound-headless",
+ "unbound-i18n",
  "unbound-icons",
  "unbound-installer-bridge",
  "unbound-math",
@@ -3207,6 +3231,8 @@ dependencies = [
  "unbound-a11y",
  "unbound-abi",
  "unbound-app",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-icons",
  "unbound-input",
  "unbound-math",
@@ -3234,6 +3260,8 @@ dependencies = [
  "unbound-dag-layout",
  "unbound-gpu",
  "unbound-headless",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-icons",
  "unbound-input",
  "unbound-math",
