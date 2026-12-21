@@ -3159,7 +3159,7 @@ dependencies = [
 [[package]]
 name = "unbound-updater"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=ec2a1afb8291eb0588dab5f0cb8f787eab08af4b#ec2a1afb8291eb0588dab5f0cb8f787eab08af4b"
+source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=b5c5639e0585ad58395a61799aeb75b2c6acc4da#b5c5639e0585ad58395a61799aeb75b2c6acc4da"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3167,7 +3167,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.8.23",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=ec2a1afb8291eb0588dab5f0cb8f787eab08af4b)",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=b5c5639e0585ad58395a61799aeb75b2c6acc4da)",
  "url",
  "windows",
 ]
@@ -3180,7 +3180,7 @@ source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb
 [[package]]
 name = "unbound-updater-core"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=ec2a1afb8291eb0588dab5f0cb8f787eab08af4b#ec2a1afb8291eb0588dab5f0cb8f787eab08af4b"
+source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=b5c5639e0585ad58395a61799aeb75b2c6acc4da#b5c5639e0585ad58395a61799aeb75b2c6acc4da"
 
 [[package]]
 name = "unbound-updater-ui"
@@ -3188,7 +3188,7 @@ version = "0.1.0"
 dependencies = [
  "unbound-settings",
  "unbound-updater",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=ec2a1afb8291eb0588dab5f0cb8f787eab08af4b)",
+ "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=b5c5639e0585ad58395a61799aeb75b2c6acc4da)",
  "unbound-workspace-hack",
  "url",
 ]
