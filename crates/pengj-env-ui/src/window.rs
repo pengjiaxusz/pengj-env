@@ -22,12 +22,11 @@ use unbound_platform::window::WindowConfig;
 use unbound_ui::settings::store_surface_style;
 use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
 use unbound_ui::{
-    AppConfig, AppContext, AppIcon, BackdropPreference, BackdropPreferenceKind,
-    BuiltinSettingsModule, DevToolsPolicy, FacadeAppAdapter, FileSettingsPersistence,
-    InstallArtifactsSettingsBridge, Locale, MotionPolicy, NavigationShell, NavigationViewEvent,
-    Rect, SettingsActionDecoder, SettingsEvent, SettingsModuleId, StartupHandle, ThemeKind,
-    ThemePreference, UiCanvas, UnboundApp, Vec2, WakeHandle, WidgetRouter,
-    apply_settings_to_context, bind_install_artifacts_wake,
+    AppConfig, AppContext, AppIcon, BackdropPreference, BuiltinSettingsModule, DevToolsPolicy,
+    FacadeAppAdapter, FileSettingsPersistence, InstallArtifactsSettingsBridge, Locale,
+    MotionPolicy, NavigationShell, NavigationViewEvent, Rect, SettingsActionDecoder, SettingsEvent,
+    SettingsModuleId, StartupHandle, ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2,
+    WakeHandle, WidgetRouter, apply_settings_to_context, bind_install_artifacts_wake,
     create_default_install_artifacts_bridge, route_settings_event_with_install_artifacts,
 };
 
@@ -76,18 +75,13 @@ impl Default for WindowHostConfig {
 /// 将设置系统的后景材质偏好与透明开关映射为 `AppConfig::backdrop`。
 #[must_use]
 pub const fn resolve_backdrop_preference(
-    kind: BackdropPreferenceKind,
+    kind: BackdropPreference,
     transparency_enabled: bool,
 ) -> BackdropPreference {
     if !transparency_enabled {
         return BackdropPreference::None;
     }
-    match kind {
-        BackdropPreferenceKind::Mica => BackdropPreference::Mica,
-        BackdropPreferenceKind::Tabbed => BackdropPreference::Tabbed,
-        BackdropPreferenceKind::Acrylic => BackdropPreference::Acrylic,
-        BackdropPreferenceKind::None => BackdropPreference::None,
-    }
+    kind
 }
 
 /// 后台工作线程发回 UI 线程的非阻塞增量更新。
@@ -1498,6 +1492,7 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
 /// 在设置页直接叠加 `ViewBuilder::settings_system` 统一声明式设置中心。
 pub struct PengjEnvApplication<C: ControlPlaneClient + 'static> {
     facade: FacadeAppAdapter<PengjEnvDesktopApp<C>>,
+    last_content_rect: Rect,
 }
 
 impl<C: ControlPlaneClient + 'static> PengjEnvApplication<C> {
@@ -1506,6 +1501,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvApplication<C> {
     pub fn new(config: AppConfig, app: PengjEnvDesktopApp<C>) -> Self {
         Self {
             facade: FacadeAppAdapter::new(config, app),
+            last_content_rect: DEFAULT_VIEWPORT,
         }
     }
 }
@@ -1515,6 +1511,7 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
 
     fn init(&mut self, ctx: &mut RuntimeAppContext) -> Self::State {
         self.facade.init(ctx);
+        self.last_content_rect = ctx.content_rect();
         let app = self.facade.app();
         apply_settings_to_context(
             &app.settings_view().state,
@@ -1532,6 +1529,7 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
         event: AppEvent,
         ctx: &mut RuntimeAppContext,
     ) -> EventOutcome {
+        self.last_content_rect = ctx.content_rect();
         let on_settings = self.facade.app().state().page == NavPage::Settings;
         if on_settings {
             match &event {
@@ -1565,7 +1563,7 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
     fn view(&mut self, state: &Self::State, view: &mut ViewBuilder<'_>) {
         self.facade.view(state, view);
         if self.facade.app().state().page == NavPage::Settings {
-            let content_rect = self.facade.ui_context().content_rect();
+            let content_rect = self.last_content_rect;
             self.facade
                 .app_mut()
                 .render_declarative_settings(view, content_rect);
@@ -1619,9 +1617,8 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
     use unbound_ui::{
-        BackdropPreference, BackdropPreferenceKind, FileSettingsPersistence, MigrationPipeline,
-        SettingsPersistenceBackend, StartupHandle, ThemeKind, ThemePreference, UnboundApp,
-        WakeHandle,
+        BackdropPreference, FileSettingsPersistence, MigrationPipeline, SettingsPersistenceBackend,
+        StartupHandle, ThemeKind, ThemePreference, UnboundApp, WakeHandle,
     };
 
     struct MockClient {
@@ -1984,11 +1981,11 @@ mod tests {
 
         // 验证后景材质映射
         assert_eq!(
-            resolve_backdrop_preference(BackdropPreferenceKind::Mica, true),
+            resolve_backdrop_preference(BackdropPreference::Mica, true),
             BackdropPreference::Mica
         );
         assert_eq!(
-            resolve_backdrop_preference(BackdropPreferenceKind::Acrylic, false),
+            resolve_backdrop_preference(BackdropPreference::Acrylic, false),
             BackdropPreference::None
         );
     }
