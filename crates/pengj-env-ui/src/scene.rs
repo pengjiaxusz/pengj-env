@@ -259,14 +259,18 @@ const SETTINGS_CUSTOM_CARD_KEY_BASE: u64 = 0x5E77_9E10;
 
 /// 构建 `pengj-env` 模块化设置注册表（基于标准桌面设置预设 + `pengj-env` 环境概览自定义模块）。
 #[must_use]
+fn bilingual(en: &str, zh: &str) -> LocalizedText {
+    LocalizedText::new(en).with_translation("zh-CN", zh)
+}
+
 pub fn build_settings_registry() -> SettingsRegistry {
     let mut registry =
         SettingsRegistry::with_standard_desktop_preset(&StandardDesktopCapabilities::default());
     let module_id = SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
     let mut desc = SettingsModuleDescriptor::new(
         module_id.clone(),
-        LocalizedText::bilingual("Environment", "环境概览"), // lang-ok: localized zh-CN settings copy
-        LocalizedText::bilingual(
+        bilingual("Environment", "环境概览"), // lang-ok: localized zh-CN settings copy
+        bilingual(
             "pengj-env directories, IPC endpoints, and UI settings file",
             "pengj-env 目录、IPC 端点与 UI 设置文件", // lang-ok: localized zh-CN settings copy
         ),
@@ -276,8 +280,8 @@ pub fn build_settings_registry() -> SettingsRegistry {
         SettingsItemMeta::new(
             "pengj_env.config_dir",
             module_id.clone(),
-            LocalizedText::bilingual("Configuration Directory", "配置目录"), // lang-ok: localized zh-CN settings copy
-            LocalizedText::bilingual(
+            bilingual("Configuration Directory", "配置目录"), // lang-ok: localized zh-CN settings copy
+            bilingual(
                 "Directory containing config.toml and ui-settings.json",
                 "存放 config.toml 与 ui-settings.json 的目录", // lang-ok: localized zh-CN settings copy
             ),
@@ -293,8 +297,8 @@ pub fn build_settings_registry() -> SettingsRegistry {
         SettingsItemMeta::new(
             "pengj_env.state_dir",
             module_id.clone(),
-            LocalizedText::bilingual("State & Logs Directory", "状态与日志目录"), // lang-ok: localized zh-CN settings copy
-            LocalizedText::bilingual(
+            bilingual("State & Logs Directory", "状态与日志目录"), // lang-ok: localized zh-CN settings copy
+            bilingual(
                 "Directory storing runtime state and task logs",
                 "存放运行态数据与任务日志的目录", // lang-ok: localized zh-CN settings copy
             ),
@@ -309,8 +313,8 @@ pub fn build_settings_registry() -> SettingsRegistry {
         SettingsItemMeta::new(
             "pengj_env.ipc",
             module_id,
-            LocalizedText::bilingual("Control Plane IPC", "控制面 IPC"), // lang-ok: localized zh-CN settings copy
-            LocalizedText::bilingual(
+            bilingual("Control Plane IPC", "控制面 IPC"), // lang-ok: localized zh-CN settings copy
+            bilingual(
                 "Agent and Service local NDJSON IPC connection status",
                 "Agent 与 Service 本机 NDJSON IPC 连接状态", // lang-ok: localized zh-CN settings copy
             ),
