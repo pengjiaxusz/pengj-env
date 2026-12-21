@@ -3,13 +3,11 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use unbound_ui::unbound_settings_core::{
-    BackdropPreference as CoreBackdropPreference, BuiltinModuleId, ThemeMode as CoreThemeMode,
-};
+use unbound_ui::unbound_settings_core::{BuiltinModuleId, ThemeMode as CoreThemeMode};
 use unbound_ui::widgets::terminal_view::{ConsoleBuffer, LogLevel, LogStream, TerminalViewState};
 use unbound_ui::{
-    BackdropPreferenceKind, CURRENT_SCHEMA_VERSION, MigrationPipeline, SettingsStore,
-    ThemePreference, UpdateBannerState, UpdateStatusBadgeState,
+    BackdropPreference, CURRENT_SCHEMA_VERSION, MigrationPipeline, SettingsStore, ThemePreference,
+    UpdateBannerState, UpdateStatusBadgeState,
 };
 
 use pengj_env_core::RuntimeScope;
@@ -80,15 +78,10 @@ pub fn set_store_theme_preference(store: &mut SettingsStore, pref: ThemePreferen
     });
 }
 
-/// 读取 [`SettingsStore`] 中的窗口后景材质偏好（[`BackdropPreferenceKind`]）。
+/// 读取 [`SettingsStore`] 中的窗口后景材质偏好（[`BackdropPreference`]）。
 #[must_use]
-pub const fn store_backdrop_preference(store: &SettingsStore) -> BackdropPreferenceKind {
-    match store.builtin().appearance.backdrop {
-        CoreBackdropPreference::None => BackdropPreferenceKind::None,
-        CoreBackdropPreference::Mica => BackdropPreferenceKind::Mica,
-        CoreBackdropPreference::MicaAlt => BackdropPreferenceKind::Tabbed,
-        CoreBackdropPreference::Acrylic => BackdropPreferenceKind::Acrylic,
-    }
+pub const fn store_backdrop_preference(store: &SettingsStore) -> BackdropPreference {
+    store.builtin().appearance.backdrop
 }
 
 /// 任务总览页的作用域筛选条件。
