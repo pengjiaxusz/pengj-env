@@ -20,7 +20,21 @@ use unbound_abi::{Dim, Edges, Position, RawNodeDesc};
 use unbound_app::{ViewBuilder, mix_key};
 use unbound_math::Color;
 use unbound_theme::{ThemeKind, typography};
-use unbound_ui::settings::{store_effective_theme_kind, store_motion_settings};
+use unbound_ui::canvas::UiCanvas;
+use unbound_ui::icons::FluentIcon;
+use unbound_ui::math::{Rect, Vec2};
+use unbound_ui::navigation::{
+    NAVIGATION_VIEW_SETTINGS_ID, NavigationShell, NavigationViewIcon, NavigationViewItem,
+    NavigationViewLayout, NavigationViewMenuItem, NavigationViewPaneDisplayMode,
+};
+use unbound_ui::settings::{
+    Locale, LocalizedText, STANDARD_GENERAL_MODULE_ID, SettingsIconSlot, SettingsItemMeta,
+    SettingsModuleDescriptor, SettingsModuleId, SettingsPage, SettingsRegistry,
+    SettingsRenderHooks, SettingsStore, SettingsViewBuilderExt, SettingsViewConfig,
+    SettingsViewState, StandardDesktopCapabilities, settings_page_title,
+    store_effective_theme_kind, store_motion_settings,
+};
+use unbound_ui::theme::{ThemePreference, Token};
 use unbound_ui::widgets::alert::{AlertDesc, Severity};
 use unbound_ui::widgets::badge::{BadgeDesc, BadgeVariant};
 use unbound_ui::widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
@@ -35,17 +49,10 @@ use unbound_ui::widgets::settings_card::{
 use unbound_ui::widgets::spinner::SpinnerState;
 use unbound_ui::widgets::terminal_view::{ConsoleFilter, LogLevel, TerminalViewDesc};
 use unbound_ui::widgets::toggle_button::{ToggleButtonDesc, ToggleButtonState};
-use unbound_ui::widgets::{AlignX, AlignY};
-use unbound_ui::{
-    ControlState, FluentIcon, Locale, LocalizedText, NAVIGATION_VIEW_SETTINGS_ID, NavigationShell,
-    NavigationViewIcon, NavigationViewItem, NavigationViewLayout, NavigationViewMenuItem,
-    NavigationViewPaneDisplayMode, PointerPhase, Rect, STANDARD_GENERAL_MODULE_ID,
-    SettingsIconSlot, SettingsItemMeta, SettingsModuleDescriptor, SettingsModuleId, SettingsPage,
-    SettingsRegistry, SettingsRenderHooks, SettingsStore, SettingsViewBuilderExt,
-    SettingsViewConfig, SettingsViewState, StandardDesktopCapabilities, ThemePreference, Token,
-    UPDATE_BANNER_DEFAULT_HEIGHT, UiCanvas, UpdateBannerAction, UpdateBannerDesc,
-    UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, Vec2,
-    emit_update_banner_with_shaper, emit_update_status_badge, settings_page_title,
+use unbound_ui::widgets::{
+    AlignX, AlignY, ControlState, PointerPhase, UPDATE_BANNER_DEFAULT_HEIGHT, UpdateBannerAction,
+    UpdateBannerDesc, UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc,
+    UpdateStatusBadgeState, emit_update_banner_with_shaper, emit_update_status_badge,
 };
 
 use crate::client::BootstrapOperation;
@@ -2612,11 +2619,15 @@ mod tests {
     use pengj_env_core::env_sync::EnvScope;
     use pengj_env_core::supervisor::TaskState;
     use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
-    use unbound_ui::{
-        BuiltinSettingsModule, FluentIcon, IconAtlas, NAVIGATION_VIEW_SETTINGS_ID,
-        NavigationViewEvent, STANDARD_GENERAL_MODULE_ID, SettingsModuleId, TextSystem,
-        ThemePreference, UiCanvas, Vec2,
+    use unbound_ui::canvas::UiCanvas;
+    use unbound_ui::icons::{FluentIcon, IconAtlas};
+    use unbound_ui::math::Vec2;
+    use unbound_ui::navigation::{NAVIGATION_VIEW_SETTINGS_ID, NavigationViewEvent};
+    use unbound_ui::settings::{
+        BuiltinSettingsModule, STANDARD_GENERAL_MODULE_ID, SettingsModuleId,
     };
+    use unbound_ui::text::TextSystem;
+    use unbound_ui::theme::ThemePreference;
 
     fn sample_state(offline: bool) -> UiState {
         let mut state = UiState::default();

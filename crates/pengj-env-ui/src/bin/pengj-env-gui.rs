@@ -18,9 +18,10 @@ use pengj_env_ui::state::{
     NavPage, UiAction, UiState, reduce, set_store_theme_preference, store_theme_preference,
 };
 use pengj_env_ui::window::{UI_SETTINGS_FILE_NAME, WindowHostConfig, run_windowed};
-use unbound_ui::{
-    FileSettingsPersistence, MigrationPipeline, SettingsPersistenceBackend, ThemePreference,
+use unbound_ui::settings::{
+    FileSettingsPersistence, MigrationPipeline, SettingsPersistenceBackend,
 };
+use unbound_ui::theme::ThemePreference;
 
 /// `pengj-env-gui` 命令行运行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,7 +291,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
-    use unbound_ui::ThemePreference;
+    use unbound_ui::theme::ThemePreference;
 
     #[test]
     fn parses_gui_cli_arguments() {

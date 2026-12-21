@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use unbound_ui::unbound_settings_core::{BuiltinModuleId, ThemeMode as CoreThemeMode};
-use unbound_ui::widgets::terminal_view::{ConsoleBuffer, LogLevel, LogStream, TerminalViewState};
-use unbound_ui::{
-    BackdropPreference, CURRENT_SCHEMA_VERSION, MigrationPipeline, SettingsStore, ThemePreference,
-    UpdateBannerState, UpdateStatusBadgeState,
+use unbound_settings_core::{BuiltinModuleId, ThemeMode as CoreThemeMode};
+use unbound_ui::settings::{
+    BackdropPreference, CURRENT_SCHEMA_VERSION, MigrationPipeline, SettingsStore,
 };
+use unbound_ui::theme::ThemePreference;
+use unbound_ui::widgets::terminal_view::{ConsoleBuffer, LogLevel, LogStream, TerminalViewState};
+use unbound_ui::widgets::{UpdateBannerState, UpdateStatusBadgeState};
 
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::{BootstrapMode, BootstrapStatusReport};
@@ -609,8 +610,8 @@ mod tests {
     use pengj_env_core::env_sync::EnvScope;
     use pengj_env_core::supervisor::TaskState;
     use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
-    use unbound_ui::SettingsStore;
-    use unbound_ui::unbound_settings_core::BuiltinModuleId;
+    use unbound_settings_core::BuiltinModuleId;
+    use unbound_ui::settings::SettingsStore;
 
     fn sample_status(offline: bool) -> AggregatedStatus {
         AggregatedStatus {
