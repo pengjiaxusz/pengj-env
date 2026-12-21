@@ -1587,6 +1587,7 @@ dependencies = [
  "unbound-headless",
  "unbound-math",
  "unbound-platform",
+ "unbound-settings-core",
  "unbound-theme",
  "unbound-ui",
  "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=9ff03f3764eb23ba78d2df0599b43a9261ebcfe8)",

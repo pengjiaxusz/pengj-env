@@ -19,16 +19,22 @@ use unbound_app::{
     ScaleOsdFrame, ViewBuilder,
 };
 use unbound_platform::window::WindowConfig;
-use unbound_ui::settings::store_surface_style;
-use unbound_ui::unbound_updater::{BridgeEventOutcome, BridgeHostAction};
-use unbound_ui::{
-    AppConfig, AppContext, AppIcon, BackdropPreference, BuiltinSettingsModule, DevToolsPolicy,
-    FacadeAppAdapter, FileSettingsPersistence, InstallArtifactsSettingsBridge, Locale,
-    MotionPolicy, NavigationShell, NavigationViewEvent, Rect, SettingsActionDecoder, SettingsEvent,
-    SettingsModuleId, StartupHandle, ThemeKind, ThemePreference, UiCanvas, UnboundApp, Vec2,
-    WakeHandle, WidgetRouter, apply_settings_to_context, bind_install_artifacts_wake,
+use unbound_ui::app::{AppIcon, MotionPolicy, StartupHandle, WakeHandle};
+use unbound_ui::canvas::UiCanvas;
+use unbound_ui::desktop::{AppConfig, AppContext, FacadeAppAdapter, UnboundApp};
+use unbound_ui::devtools::DevToolsPolicy;
+use unbound_ui::layout::WidgetRouter;
+use unbound_ui::math::{Rect, Vec2};
+use unbound_ui::navigation::{NavigationShell, NavigationViewEvent};
+use unbound_ui::settings::{
+    BackdropPreference, BuiltinSettingsModule, FileSettingsPersistence,
+    InstallArtifactsSettingsBridge, Locale, SettingsActionDecoder, SettingsEvent, SettingsModuleId,
+    apply_settings_to_context, bind_install_artifacts_wake,
     create_default_install_artifacts_bridge, route_settings_event_with_install_artifacts,
+    store_surface_style,
 };
+use unbound_ui::theme::{ThemeKind, ThemePreference};
+use unbound_ui::updater::{BridgeEventOutcome, BridgeHostAction};
 
 use crate::client::{
     AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
@@ -1451,7 +1457,7 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
     let settings_store = FileSettingsPersistence::new(settings_path);
     let backdrop = resolve_backdrop_preference(
         store_backdrop_preference(&initial_state.settings),
-        store_surface_style(&initial_state.settings) != unbound_ui::SurfaceStyle::Solid,
+        store_surface_style(&initial_state.settings) != unbound_ui::settings::SurfaceStyle::Solid,
     );
     let app_cfg = AppConfig {
         title: config.title,
@@ -1484,7 +1490,7 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
         height,
         ..WindowConfig::default()
     };
-    unbound_app::run_windowed(PengjEnvApplication::new(app_cfg, app), win_cfg)
+    unbound_app::window_runner::run_windowed(PengjEnvApplication::new(app_cfg, app), win_cfg)
         .map_err(|err| err.to_string())
 }
 
@@ -1616,10 +1622,12 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use tempfile::TempDir;
-    use unbound_ui::{
+    use unbound_ui::app::{StartupHandle, WakeHandle};
+    use unbound_ui::desktop::UnboundApp;
+    use unbound_ui::settings::{
         BackdropPreference, FileSettingsPersistence, MigrationPipeline, SettingsPersistenceBackend,
-        StartupHandle, ThemeKind, ThemePreference, UnboundApp, WakeHandle,
     };
+    use unbound_ui::theme::{ThemeKind, ThemePreference};
 
     struct MockClient {
         calls: Mutex<Vec<String>>,
@@ -1993,15 +2001,13 @@ mod tests {
     fn unified_updater_banner_settings_and_system_convergence_work_end_to_end() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-        use unbound_ui::unbound_updater::{
+        use unbound_ui::settings::{BuiltinSettingsModule, SettingsEvent, SettingsModuleId};
+        use unbound_ui::updater::{
             AppUpdaterConfig, ArtifactFetcher, DetectedSystemProxy, DownloadChunkCallback,
             ExternalUpdaterLaunchPlan, HttpDownloadResponse, MirrorProbeResult, ProcessLauncher,
             SharedNetworkProfile, UpdaterBackend, UpdaterError, UpdaterResult, UrlMirrorRule,
         };
-        use unbound_ui::{
-            BuiltinSettingsModule, SettingsEvent, SettingsModuleId, UpdateBannerAction,
-            UpdateBannerState, UpdateStatusBadgeState,
-        };
+        use unbound_ui::widgets::{UpdateBannerAction, UpdateBannerState, UpdateStatusBadgeState};
 
         struct StubFetcher;
         impl ArtifactFetcher for StubFetcher {
@@ -2049,7 +2055,7 @@ mod tests {
                     latency_ms: Some(12),
                     status_code: Some(200),
                     method_used: "HEAD",
-                    band: unbound_ui::unbound_updater::MirrorLatencyBand::Fast,
+                    band: unbound_ui::updater::MirrorLatencyBand::Fast,
                     error: None,
                 }
             }
@@ -2106,7 +2112,7 @@ mod tests {
         system_state.page = NavPage::System;
         let buttons = crate::scene::compute_page_toolbar_buttons(
             &system_state,
-            unbound_ui::Rect::new(0.0, 0.0, 800.0, 500.0),
+            unbound_ui::math::Rect::new(0.0, 0.0, 800.0, 500.0),
         );
         let labels: Vec<&str> = buttons.iter().map(|b| b.label.as_str()).collect();
         assert!(labels.contains(&"Check Updates"));
@@ -2160,10 +2166,11 @@ mod tests {
     fn motion_settings_json_store_roundtrip_syncs_to_runtime_and_nav_shell() {
         use super::PengjEnvApplication;
         use unbound_app::KeyboardA11yHarness;
-        use unbound_ui::settings::store_motion_settings;
-        use unbound_ui::{
-            AppConfig, MotionCategory, MotionSettings, ReducedMotionMode, SettingsEvent,
-            SettingsStore, SettingsViewState, apply_event,
+        use unbound_ui::desktop::AppConfig;
+        use unbound_ui::navigation::MotionCategory;
+        use unbound_ui::settings::{
+            MotionSettings, ReducedMotionMode, SettingsEvent, SettingsStore, SettingsViewState,
+            apply_event, store_motion_settings,
         };
 
         let tmp = TempDir::new().expect("create temp dir");

@@ -13,14 +13,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use unbound_ui::unbound_updater::{
+use unbound_ui::settings::{Locale, SettingsEvent, SettingsStore, SettingsViewState};
+use unbound_ui::updater::{
     AppUpdaterConfig, AppUpdaterRuntime, BridgeEventOutcome, BridgeHostAction,
     ExternalUpdaterLaunchPlan, UpdateBannerSnapshot, UpdateSettingsBridge,
     UpdateStatusBadgeSnapshot, UpdaterBackend, UpdaterResult,
 };
-use unbound_ui::{
-    Locale, SettingsEvent, SettingsStore, SettingsViewState, UpdateBannerAction,
-    UpdateBannerLabels, UpdateBannerState, UpdateStatusBadgeState,
+use unbound_ui::widgets::{
+    UpdateBannerAction, UpdateBannerLabels, UpdateBannerState, UpdateStatusBadgeState,
 };
 
 /// `pengj-env` 公开 GitHub 发布仓库标识。
@@ -501,7 +501,7 @@ fn format_compact_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod ed25519_manifest_tests {
     use super::*;
-    use unbound_ui::unbound_updater::{Ed25519ManifestVerifier, RFC8032_ALL_ZERO_SEED_PUBLIC_KEY};
+    use unbound_ui::updater::{Ed25519ManifestVerifier, RFC8032_ALL_ZERO_SEED_PUBLIC_KEY};
     use unbound_updater_core::UpdateManifest;
 
     fn bytes_to_hex(bytes: &[u8]) -> String {
