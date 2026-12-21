@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Core cross-platform configuration engine, supervisor, IPC protocol, and elevation broker for pengj-env"
 
 [dependencies]
-unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "9ff03f3764eb23ba78d2df0599b43a9261ebcfe8" }
+unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "b5c5639e0585ad58395a61799aeb75b2c6acc4da" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
