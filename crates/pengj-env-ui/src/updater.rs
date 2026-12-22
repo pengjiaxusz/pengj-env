@@ -1,4 +1,3 @@
-//! lang-allow: bilingual UpdateBanner labels for Locale::ZhCn
 //! `pengj-env` 桌面客户端统一自更新集成层（接入 `unbound-updater`）。
 //!
 //! 本模块将 `unbound_ui::unbound_updater`（[`AppUpdaterRuntime`] + [`UpdateSettingsBridge`]）
@@ -408,30 +407,22 @@ pub fn badge_snapshot_to_widget_state(
 /// 根据当前语言与只读受管标志构造主壳层 `UpdateBannerLabels`。
 #[must_use]
 pub fn localized_banner_labels(locale: Locale, managed_readonly: bool) -> UpdateBannerLabels {
-    match locale {
-        Locale::EnUs | Locale::JaJp | Locale::KoKr | Locale::DeDe | Locale::FrFr => {
-            let mut labels = UpdateBannerLabels::default();
-            if managed_readonly {
-                labels.action_update = String::from("View details");
-            }
-            labels
-        }
-        Locale::ZhCn | Locale::ZhTw => UpdateBannerLabels {
-            available_prefix: String::from("发现新版本"),
-            downloading_prefix: String::from("正在下载更新"),
-            ready_prefix: String::from("更新已就绪"),
-            failed_prefix: String::from("更新失败"),
-            action_update: if managed_readonly {
-                String::from("查看详情")
-            } else {
-                String::from("立即更新")
-            },
-            action_cancel: String::from("取消"),
-            action_restart: String::from("立即重启"),
-            action_retry: String::from("重试"),
-            action_later: String::from("稍后"),
-            action_dismiss: String::from("关闭"),
+    let s = crate::i18n::PengjEnvStrings::for_locale(locale);
+    UpdateBannerLabels {
+        available_prefix: s.banner_available_prefix.to_owned(),
+        downloading_prefix: s.banner_downloading_prefix.to_owned(),
+        ready_prefix: s.banner_ready_prefix.to_owned(),
+        failed_prefix: s.banner_failed_prefix.to_owned(),
+        action_update: if managed_readonly {
+            s.banner_action_view_details.to_owned()
+        } else {
+            s.banner_action_update.to_owned()
         },
+        action_cancel: s.banner_action_cancel.to_owned(),
+        action_restart: s.banner_action_restart.to_owned(),
+        action_retry: s.banner_action_retry.to_owned(),
+        action_later: s.banner_action_later.to_owned(),
+        action_dismiss: s.banner_action_dismiss.to_owned(),
     }
 }
 
