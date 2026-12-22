@@ -640,12 +640,7 @@ fn execute_windows_install(
             let script = build_windows_register_task_script(&opts.binary_path, user);
             commands.push(CommandInvocation::new(
                 "powershell.exe",
-                [
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    script.as_str(),
-                ],
+                ["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
             ));
         } else {
             // 使用 Windows 原生无头宿主 conhost.exe --headless，杜绝登录与后台拉起时弹出控制台黑框
@@ -1199,7 +1194,9 @@ mod tests {
         assert!(script.contains(r"-TaskPath '\pengj-env\' -TaskName 'Agent'"));
         assert!(script.contains(r#"-Execute 'conhost.exe' -Argument '--headless "C:\ProgramData\pengj-env\bin\pengj-env.exe" agent'"#));
         assert!(script.contains(r#"-AtLogOn -User "Development""#));
-        assert!(script.contains(r#"-UserId "Development" -LogonType Interactive -RunLevel Limited"#));
+        assert!(
+            script.contains(r#"-UserId "Development" -LogonType Interactive -RunLevel Limited"#)
+        );
         assert!(script.contains("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)"));
     }
 }
