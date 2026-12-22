@@ -696,6 +696,7 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             root_override: None,
             config_dir: Some(self.config_dir.clone()),
             state_dir: Some(self.state_dir.clone()),
+            target_user: None,
         };
         let executor = SystemCommandExecutor;
         let report = match op {
