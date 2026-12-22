@@ -15,7 +15,8 @@
     "agent",
     "vscode",
     "visual-delivery",
-    "unbound-ui"
+    "unbound-ui",
+    "auto-release"
   ],
   "options": {
     "channel": "nightly",
@@ -235,7 +236,9 @@
     ".github/workflows/ci.yml": "36604e94317b0758b8cb584de822e6f31e99ec72136354a1ec33493792ea2ad0",
     ".github/workflows/gate.yml": "4611d0226268c0945ca7f4bfef64b22dd2c3c9bc7f415b855d21fec80388cee2",
     ".github/workflows/live-desktop.yml": "582921f1d73dd7adc120c2397e35b6d03b873008c1db12e48913f5e13aa7d5fb",
+    ".github/workflows/scheduled-auto-release.yml": "ea9baf623d5b4a8f01387edff62717fac8dc2a48c6e42abb281e2cfa26da8fb9",
     ".gitignore": "9baff1485772ec8ad02c975d0ac90fd191983c33244b9c1fbe052de0e7279b9a",
+    ".pengj-templates/auto-release.toml": "eadcb3d3b00d39a35e9d512da4cf641fc70ee30cd3f356112ecbcf1f22cb2cd6",
     ".pengj-templates/gate.toml": "4db4b3045bd19e38c2940519b110098ce7eae5f2f210d99f1c57425c51d18960",
     ".pengj-templates/just/gate.just": "2a4e876e0c38c2b9624c351f3d5dd126d0e91e3941270af68f990c41d19f8c50",
     ".pengj-templates/just/release.just": "0f4ffb56a7ea9790196926f97eaccfc5093cd504d63c25242313889de2f5dc4e",
