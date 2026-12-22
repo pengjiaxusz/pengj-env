@@ -512,22 +512,13 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             &config,
         );
         let locale = Locale::from_tag(&self.settings_view.state.builtin().language.locale);
-        let decoded = if locale == Locale::EnUs {
-            SettingsActionDecoder::decode(
-                node,
-                &self.settings_view.state,
-                &mut self.settings_view.view_state,
-                &self.settings_view.registry,
-            )
-        } else {
-            SettingsActionDecoder::decode_with_locale(
-                node,
-                &self.settings_view.state,
-                &mut self.settings_view.view_state,
-                &self.settings_view.registry,
-                locale,
-            )
-        };
+        let decoded = SettingsActionDecoder::decode_with_locale(
+            node,
+            &self.settings_view.state,
+            &mut self.settings_view.view_state,
+            &self.settings_view.registry,
+            locale,
+        );
         let Some(event) = decoded else {
             return false;
         };
