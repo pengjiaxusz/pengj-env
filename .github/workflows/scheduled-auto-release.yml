@@ -3,7 +3,7 @@ name: 定时自动发版
 # 调用统一 30 分钟定时自动发版可复用工作流（兼容公开仓直接使用 `github.token` 直跑与私有仓 `ci-worker` 代理）。
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
