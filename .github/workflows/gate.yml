@@ -197,10 +197,6 @@ jobs:
 
       - name: 校验 CI 工作流语言
         run: |
-          if ! pengj-templates-cli gate help 2>&1 | grep -q 'check-ci-lang'; then
-            echo "当前 pengj-templates-cli 尚未包含 gate check-ci-lang 子命令，跳过校验。"
-            exit 0
-          fi
           set +e
           output=$(pengj-templates-cli gate check-ci-lang 2>&1)
           status=$?
@@ -243,7 +239,7 @@ jobs:
           PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           if ! pengj-templates-cli gate --help 2>/dev/null | grep -q 'check-visual'; then
-            echo "[gate] pengj-templates-cli 尚未包含 check-visual 子命令，过渡期跳过防漏检查。"
+            echo "[gate] pengj-templates-cli does not support check-visual yet; skipping anti-omission check during transition."
             exit 0
           fi
           base="${GATE_BASE:-}"
