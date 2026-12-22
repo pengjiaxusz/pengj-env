@@ -21,6 +21,7 @@ use crate::{
 pub struct LoadContext {
     pub platform: PlatformKind,
     pub hostname: String,
+    pub username: String,
     pub env_vars: BTreeMap<String, String>,
     pub extra_profiles: Vec<String>,
     pub config_dir: PathBuf,
@@ -42,6 +43,12 @@ impl LoadContext {
             .or_else(|| env_vars.get("HOSTNAME"))
             .cloned()
             .unwrap_or_else(|| String::from("localhost"));
+        let username = env_vars
+            .get("USERNAME")
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_vars.get("USER").filter(|s| !s.is_empty()))
+            .cloned()
+            .unwrap_or_default();
         let extra_profiles = env_vars
             .get("PENGJ_ENV_PROFILE")
             .map(|raw| {
@@ -56,6 +63,7 @@ impl LoadContext {
         Self {
             platform: current_platform(),
             hostname,
+            username,
             env_vars,
             extra_profiles,
             config_dir,
@@ -185,6 +193,8 @@ struct RawTaskSpec {
     pub os: Vec<PlatformKind>,
     #[serde(default)]
     pub hosts: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
     #[serde(default)]
     pub profiles: Vec<String>,
     #[serde(default)]
@@ -411,7 +421,23 @@ fn matches_filters(
     ctx: &LoadContext,
     active_profiles: &BTreeSet<String>,
 ) -> bool {
-    matches_condition_lists(&spec.os, &spec.hosts, &spec.profiles, ctx, active_profiles)
+    if !matches_condition_lists(&spec.os, &spec.hosts, &spec.profiles, ctx, active_profiles) {
+        return false;
+    }
+    if !spec.users.is_empty() {
+        // Windows 用户名忽略大小写，Unix/Linux 区分大小写
+        let matched = if ctx.platform == PlatformKind::Windows {
+            spec.users
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(&ctx.username))
+        } else {
+            spec.users.iter().any(|u| u == &ctx.username)
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 fn merge_env_config(target: &mut EnvSyncConfig, raw: RawEnvConfig) {
@@ -716,6 +742,7 @@ mod tests {
         LoadContext {
             platform,
             hostname: hostname.to_string(),
+            username: String::from("example-user"),
             env_vars,
             extra_profiles: Vec::new(),
             config_dir: dir.to_path_buf(),
@@ -992,6 +1019,7 @@ roots = ["%GUI%"]
         let ctx = LoadContext {
             platform: PlatformKind::Windows,
             hostname: String::from("pc2"),
+            username: String::from("example-user"),
             env_vars: BTreeMap::new(),
             extra_profiles: Vec::new(),
             config_dir: tmp.path().to_path_buf(),
@@ -1043,6 +1071,7 @@ max_consecutive_failures = 0
         let ctx = LoadContext {
             platform: PlatformKind::Windows,
             hostname: String::from("pc1"),
+            username: String::from("example-user"),
             env_vars: BTreeMap::new(),
             extra_profiles: Vec::new(),
             config_dir: tmp.path().to_path_buf(),
@@ -1060,5 +1089,58 @@ max_consecutive_failures = 0
         let daemon = loaded.find_task("tool-daemon").expect("daemon task");
         assert!(daemon.if_not_running);
         assert_eq!(daemon.restart_policy.max_consecutive_failures, 0);
+    }
+
+    #[test]
+    fn filters_tasks_by_users_with_platform_case_sensitivity() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "all-users"
+command = "echo all"
+
+[[tasks]]
+name = "alice-exact"
+command = "echo alice"
+users = ["Alice"]
+
+[[tasks]]
+name = "bob-only"
+command = "echo bob"
+users = ["bob"]
+"#,
+        )
+        .expect("write config.toml");
+
+        // Windows 下忽略大小写：alice 命中 ["Alice"]，空 users 保留，bob-only 过滤
+        let mut win_ctx = test_ctx(tmp.path(), PlatformKind::Windows, "pc1");
+        win_ctx.username = String::from("alice");
+        let win_loaded = load_from_dir(&win_ctx).expect("load windows config");
+        let win_names: Vec<&str> = win_loaded.tasks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(win_names, vec!["all-users", "alice-exact"]);
+
+        // Unix 下区分大小写：alice 不命中 ["Alice"]
+        let mut unix_lower_ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        unix_lower_ctx.username = String::from("alice");
+        let unix_lower_loaded = load_from_dir(&unix_lower_ctx).expect("load unix lower config");
+        let unix_lower_names: Vec<&str> = unix_lower_loaded
+            .tasks
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(unix_lower_names, vec!["all-users"]);
+
+        // Unix 下区分大小写：Alice 精确命中 ["Alice"]
+        let mut unix_exact_ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        unix_exact_ctx.username = String::from("Alice");
+        let unix_exact_loaded = load_from_dir(&unix_exact_ctx).expect("load unix exact config");
+        let unix_exact_names: Vec<&str> = unix_exact_loaded
+            .tasks
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(unix_exact_names, vec!["all-users", "alice-exact"]);
     }
 }

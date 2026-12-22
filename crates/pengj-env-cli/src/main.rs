@@ -93,6 +93,7 @@ enum Command {
         mode: BootstrapMode,
         root: Option<PathBuf>,
         json: bool,
+        user: Option<String>,
     },
     Uninstall {
         dry_run: bool,
@@ -240,21 +241,22 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
             Ok(Command::LaunchElevated { task, ipc })
         }
         "install" => {
-            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
+            let flags = parse_bootstrap_flags(rest)?;
             Ok(Command::Install {
-                dry_run,
-                mode,
-                root,
-                json,
+                dry_run: flags.dry_run,
+                mode: flags.mode,
+                root: flags.root,
+                json: flags.json,
+                user: flags.user,
             })
         }
         "uninstall" => {
-            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
+            let flags = parse_bootstrap_flags(rest)?;
             Ok(Command::Uninstall {
-                dry_run,
-                mode,
-                root,
-                json,
+                dry_run: flags.dry_run,
+                mode: flags.mode,
+                root: flags.root,
+                json: flags.json,
             })
         }
         "bootstrap" => parse_bootstrap_subcommand(rest),
@@ -668,13 +670,20 @@ fn parse_agent_flags(args: &[&str]) -> Result<AgentFlags, String> {
     Ok((config_dir, state_dir, ipc))
 }
 
-fn parse_bootstrap_flags(
-    args: &[&str],
-) -> Result<(bool, BootstrapMode, Option<PathBuf>, bool), String> {
+struct BootstrapFlags {
+    dry_run: bool,
+    mode: BootstrapMode,
+    root: Option<PathBuf>,
+    json: bool,
+    user: Option<String>,
+}
+
+fn parse_bootstrap_flags(args: &[&str]) -> Result<BootstrapFlags, String> {
     let mut dry_run = false;
     let mut mode = BootstrapMode::User;
     let mut root = None;
     let mut json = false;
+    let mut user = None;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -700,6 +709,13 @@ fn parse_bootstrap_flags(
                 root = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--user" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--user requires a username"))?;
+                user = Some((*val).to_string());
+                i += 2;
+            }
             "--json" => {
                 json = true;
                 i += 1;
@@ -707,7 +723,13 @@ fn parse_bootstrap_flags(
             other => return Err(format!("unknown flag: {other}")),
         }
     }
-    Ok((dry_run, mode, root, json))
+    Ok(BootstrapFlags {
+        dry_run,
+        mode,
+        root,
+        json,
+        user,
+    })
 }
 
 fn parse_bootstrap_subcommand(args: &[&str]) -> Result<Command, String> {
@@ -741,21 +763,21 @@ fn parse_bootstrap_subcommand(args: &[&str]) -> Result<Command, String> {
             Ok(Command::BootstrapStatus { root, json })
         }
         "start" => {
-            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
+            let flags = parse_bootstrap_flags(rest)?;
             Ok(Command::BootstrapStart {
-                dry_run,
-                mode,
-                root,
-                json,
+                dry_run: flags.dry_run,
+                mode: flags.mode,
+                root: flags.root,
+                json: flags.json,
             })
         }
         "stop" => {
-            let (dry_run, mode, root, json) = parse_bootstrap_flags(rest)?;
+            let flags = parse_bootstrap_flags(rest)?;
             Ok(Command::BootstrapStop {
-                dry_run,
-                mode,
-                root,
-                json,
+                dry_run: flags.dry_run,
+                mode: flags.mode,
+                root: flags.root,
+                json: flags.json,
             })
         }
         other => Err(format!(
@@ -1169,7 +1191,7 @@ fn usage() -> &'static str {
        shutdown [--ipc <endpoint>]                   Gracefully stop the running agent\n\
        launch-elevated <task> [--ipc <endpoint>]\n\
                                                      Delegate an allowlisted elevated task to service\n\
-       install [--dry-run] [--system] [--root <dir>] [--json]\n\
+       install [--dry-run] [--system] [--user <name>] [--root <dir>] [--json]\n\
                                                      Install or preview OS service/agent bootstrap\n\
        uninstall [--dry-run] [--system] [--root <dir>] [--json]\n\
                                                      Remove or preview OS service/agent bootstrap\n\
@@ -1501,6 +1523,7 @@ fn execute(command: Command) -> Result<String, String> {
             mode,
             root,
             json,
+            user,
         } => {
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
             let opts = BootstrapOptions {
@@ -1510,6 +1533,7 @@ fn execute(command: Command) -> Result<String, String> {
                 root_override: root,
                 config_dir: None,
                 state_dir: None,
+                target_user: user,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -1530,6 +1554,7 @@ fn execute(command: Command) -> Result<String, String> {
                 root_override: root,
                 config_dir: None,
                 state_dir: None,
+                target_user: None,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -1555,6 +1580,7 @@ fn execute(command: Command) -> Result<String, String> {
                 root_override: root,
                 config_dir: None,
                 state_dir: None,
+                target_user: None,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -1575,6 +1601,7 @@ fn execute(command: Command) -> Result<String, String> {
                 root_override: root,
                 config_dir: None,
                 state_dir: None,
+                target_user: None,
             };
             let executor = SystemCommandExecutor;
             let report =
@@ -2104,6 +2131,7 @@ mod tests {
                 mode: BootstrapMode::System,
                 root: Some(PathBuf::from("/tmp/root")),
                 json: true,
+                user: None,
             })
         );
         assert_eq!(
@@ -2113,8 +2141,27 @@ mod tests {
                 mode: BootstrapMode::Both,
                 root: None,
                 json: false,
+                user: None,
             })
         );
+        assert_eq!(
+            parse_command(&[
+                "install",
+                "--mode",
+                "user",
+                "--user",
+                "Development",
+                "--dry-run"
+            ]),
+            Ok(Command::Install {
+                dry_run: true,
+                mode: BootstrapMode::User,
+                root: None,
+                json: false,
+                user: Some(String::from("Development")),
+            })
+        );
+        assert!(parse_command(&["install", "--user"]).is_err());
         assert_eq!(
             parse_command(&["uninstall", "--dry-run", "--root", "/tmp/root"]),
             Ok(Command::Uninstall {
@@ -2256,6 +2303,7 @@ after = ["example-daemon"]
             mode: BootstrapMode::Both,
             root: Some(bootstrap_root.clone()),
             json: false,
+            user: None,
         })
         .expect("install dry-run succeeds");
         assert!(install_out.contains("install plan (dry-run)"));
@@ -2265,6 +2313,7 @@ after = ["example-daemon"]
             mode: BootstrapMode::User,
             root: Some(bootstrap_root.clone()),
             json: true,
+            user: None,
         })
         .expect("install dry-run json succeeds");
         let parsed: serde_json::Value =

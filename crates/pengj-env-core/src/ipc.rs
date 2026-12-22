@@ -445,6 +445,7 @@ mod tests {
         LoadContext {
             platform: PlatformKind::Linux,
             hostname: String::from("example-host"),
+            username: String::from("example-user"),
             env_vars: BTreeMap::new(),
             extra_profiles: Vec::new(),
             config_dir,

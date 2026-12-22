@@ -169,6 +169,8 @@ pub struct BootstrapOptions {
     pub config_dir: Option<PathBuf>,
     /// 可选系统服务状态目录（传入后显式写入 `--state-dir`）。
     pub state_dir: Option<PathBuf>,
+    /// 可选目标登录用户名（仅在 Windows 用户态 `install` 时生效，传入后通过 PowerShell `Register-ScheduledTask` 注册）。
+    pub target_user: Option<String>,
 }
 
 /// 开机引导安装、卸载或启停完成后返回的确定性执行报告。
@@ -361,6 +363,7 @@ pub fn query_bootstrap_status(
         root_override: root_override.map(Path::to_path_buf),
         config_dir: None,
         state_dir: None,
+        target_user: None,
     };
     match platform {
         PlatformKind::Windows => BootstrapStatusReport {
@@ -633,32 +636,45 @@ fn execute_windows_install(
     let mut commands = Vec::new();
 
     if opts.mode.includes_user() {
-        // 使用 Windows 原生无头宿主 conhost.exe --headless，杜绝登录与后台拉起时弹出控制台黑框
-        let agent_task_run = format!("conhost.exe --headless \"{bin}\" agent");
-        commands.push(CommandInvocation::new(
-            "schtasks.exe",
-            [
-                "/Create",
-                "/TN",
-                WINDOWS_AGENT_TASK_NAME,
-                "/TR",
-                agent_task_run.as_str(),
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
-            ],
-        ));
-        commands.push(CommandInvocation::new(
-            "powershell.exe",
-            [
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                WINDOWS_AGENT_TASK_TUNE_SCRIPT,
-            ],
-        ));
+        if let Some(user) = opts.target_user.as_deref() {
+            let script = build_windows_register_task_script(&opts.binary_path, user);
+            commands.push(CommandInvocation::new(
+                "powershell.exe",
+                [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    script.as_str(),
+                ],
+            ));
+        } else {
+            // 使用 Windows 原生无头宿主 conhost.exe --headless，杜绝登录与后台拉起时弹出控制台黑框
+            let agent_task_run = format!("conhost.exe --headless \"{bin}\" agent");
+            commands.push(CommandInvocation::new(
+                "schtasks.exe",
+                [
+                    "/Create",
+                    "/TN",
+                    WINDOWS_AGENT_TASK_NAME,
+                    "/TR",
+                    agent_task_run.as_str(),
+                    "/SC",
+                    "ONLOGON",
+                    "/RL",
+                    "LIMITED",
+                    "/F",
+                ],
+            ));
+            commands.push(CommandInvocation::new(
+                "powershell.exe",
+                [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    WINDOWS_AGENT_TASK_TUNE_SCRIPT,
+                ],
+            ));
+        }
     }
 
     if opts.mode.includes_system() {
@@ -800,6 +816,32 @@ fn render_linux_system_unit(binary_path: &Path) -> String {
     )
 }
 
+/// 转义 PowerShell 单引号字符串中的单引号字面量。
+fn escape_ps_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// 转义 PowerShell 双引号字符串中的特殊字符。
+fn escape_ps_double_quoted(value: &str) -> String {
+    value
+        .replace('`', "``")
+        .replace('"', "`\"")
+        .replace('$', "`$")
+}
+
+/// 构造在 Windows 上以指定登录用户身份注册 `\pengj-env\Agent` 计划任务的 PowerShell 脚本。
+fn build_windows_register_task_script(binary_path: &Path, user: &str) -> String {
+    let bin = escape_ps_single_quoted(&binary_path.display().to_string());
+    let escaped_user = escape_ps_double_quoted(user);
+    format!(
+        "$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless \"{bin}\" agent'; \
+         $t = New-ScheduledTaskTrigger -AtLogOn -User \"{escaped_user}\"; \
+         $p = New-ScheduledTaskPrincipal -UserId \"{escaped_user}\" -LogonType Interactive -RunLevel Limited; \
+         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); \
+         Register-ScheduledTask -TaskPath '\\pengj-env\\' -TaskName 'Agent' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -856,6 +898,7 @@ mod tests {
             root_override: Some(temp_dir.path().to_path_buf()),
             config_dir: None,
             state_dir: None,
+            target_user: None,
         };
 
         let report = execute_install(PlatformKind::Linux, &opts, &executor)
@@ -891,6 +934,7 @@ mod tests {
             root_override: Some(temp_dir.path().to_path_buf()),
             config_dir: None,
             state_dir: None,
+            target_user: None,
         };
 
         let install_report = execute_install(PlatformKind::Linux, &opts, &install_executor)
@@ -933,6 +977,7 @@ mod tests {
             root_override: None,
             config_dir: None,
             state_dir: None,
+            target_user: None,
         };
 
         let install_report = execute_install(PlatformKind::Windows, &opts, &install_executor)
@@ -1007,6 +1052,7 @@ mod tests {
             root_override: None,
             config_dir: None,
             state_dir: None,
+            target_user: None,
         };
 
         let report = execute_install(PlatformKind::Windows, &opts, &executor)
@@ -1025,6 +1071,7 @@ mod tests {
             root_override: None,
             config_dir: None,
             state_dir: None,
+            target_user: None,
         };
         let start_rep = execute_start(PlatformKind::Windows, &opts, &win_exec).expect("win start");
         assert_eq!(
@@ -1052,6 +1099,7 @@ mod tests {
             root_override: None,
             config_dir: None,
             state_dir: None,
+            target_user: None,
         };
         let l_start =
             execute_start(PlatformKind::Linux, &linux_opts, &linux_exec).expect("linux start");
@@ -1110,6 +1158,7 @@ mod tests {
             root_override: None,
             config_dir: Some(PathBuf::from(r"C:\ProgramData\pengj-env")),
             state_dir: Some(PathBuf::from(r"C:\ProgramData\pengj-env\state")),
+            target_user: None,
         };
         let report = execute_install(PlatformKind::Windows, &opts, &exec).unwrap();
         let bin_arg = report.commands[0]
@@ -1119,5 +1168,38 @@ mod tests {
             .unwrap();
         assert!(bin_arg.contains("--config"));
         assert!(bin_arg.contains("--state-dir"));
+    }
+
+    #[test]
+    fn windows_user_install_with_target_user_uses_register_scheduled_task() {
+        let exec = FakeCommandExecutor::default();
+        let opts = BootstrapOptions {
+            binary_path: PathBuf::from(r"C:\ProgramData\pengj-env\bin\pengj-env.exe"),
+            mode: BootstrapMode::User,
+            dry_run: true,
+            root_override: None,
+            config_dir: None,
+            state_dir: None,
+            target_user: Some(String::from("Development")),
+        };
+
+        let report = execute_install(PlatformKind::Windows, &opts, &exec)
+            .expect("windows user install with target_user should succeed");
+        assert!(report.dry_run);
+        assert!(exec.recorded_commands().is_empty());
+        assert_eq!(report.commands.len(), 1);
+        assert_eq!(report.commands[0].program, "powershell.exe");
+        assert_eq!(
+            &report.commands[0].args[..3],
+            &["-NoProfile", "-NonInteractive", "-Command"]
+        );
+
+        let script = &report.commands[0].args[3];
+        assert!(script.contains("Register-ScheduledTask"));
+        assert!(script.contains(r"-TaskPath '\pengj-env\' -TaskName 'Agent'"));
+        assert!(script.contains(r#"-Execute 'conhost.exe' -Argument '--headless "C:\ProgramData\pengj-env\bin\pengj-env.exe" agent'"#));
+        assert!(script.contains(r#"-AtLogOn -User "Development""#));
+        assert!(script.contains(r#"-UserId "Development" -LogonType Interactive -RunLevel Limited"#));
+        assert!(script.contains("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)"));
     }
 }
