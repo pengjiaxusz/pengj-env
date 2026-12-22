@@ -78,3 +78,4 @@ commit.types = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "bui
 commit.scopes = ["*"]
 project.disabled = ["lang-guard"]
 prepush.commands = []
+fmt.scope = "diff"
