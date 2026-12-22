@@ -2847,6 +2847,7 @@ dependencies = [
  "unbound-headless",
  "unbound-host",
  "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-icons",
  "unbound-input",
  "unbound-layout",
@@ -3205,6 +3206,8 @@ source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=5d4e3f7ccefb
 name = "unbound-updater-ui"
 version = "0.1.0"
 dependencies = [
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-settings",
  "unbound-updater",
  "unbound-updater-core",
