@@ -1585,6 +1585,8 @@ dependencies = [
  "unbound-abi",
  "unbound-app",
  "unbound-headless",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-math",
  "unbound-platform",
  "unbound-settings-core",

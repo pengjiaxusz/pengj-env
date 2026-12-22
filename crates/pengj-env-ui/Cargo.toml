@@ -18,10 +18,14 @@ unbound-ui = { path = "../../submodules/unbound-ui/crates/unbound-ui", features 
 unbound-abi = { path = "../../submodules/unbound-ui/crates/unbound-abi" }
 unbound-app = { path = "../../submodules/unbound-ui/crates/unbound-app" }
 unbound-headless = { path = "../../submodules/unbound-ui/crates/unbound-headless" }
+unbound-i18n = { path = "../../submodules/unbound-ui/crates/unbound-i18n" }
 unbound-math = { path = "../../submodules/unbound-ui/crates/unbound-math" }
 unbound-platform = { path = "../../submodules/unbound-ui/crates/unbound-platform" }
 unbound-settings-core = { path = "../../submodules/unbound-ui/crates/unbound-settings-core" }
 unbound-theme = { path = "../../submodules/unbound-ui/crates/unbound-theme" }
+
+[build-dependencies]
+unbound-i18n-codegen = { path = "../../submodules/unbound-ui/crates/unbound-i18n-codegen" }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

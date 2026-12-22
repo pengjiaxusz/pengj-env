@@ -28,7 +28,7 @@ use unbound_ui::navigation::{
     NavigationViewLayout, NavigationViewMenuItem, NavigationViewPaneDisplayMode,
 };
 use unbound_ui::settings::{
-    Locale, LocalizedText, STANDARD_GENERAL_MODULE_ID, SettingsIconSlot, SettingsItemMeta,
+    Locale, STANDARD_GENERAL_MODULE_ID, SettingsIconSlot, SettingsItemMeta,
     SettingsModuleDescriptor, SettingsModuleId, SettingsPage, SettingsRegistry,
     SettingsRenderHooks, SettingsStore, SettingsViewBuilderExt, SettingsViewConfig,
     SettingsViewState, StandardDesktopCapabilities, settings_page_title,
@@ -259,73 +259,47 @@ const SETTINGS_CUSTOM_CARD_KEY_BASE: u64 = 0x5E77_9E10;
 
 /// 构建 `pengj-env` 模块化设置注册表（基于标准桌面设置预设 + `pengj-env` 环境概览自定义模块）。
 #[must_use]
-fn bilingual(en: &str, zh: &str) -> LocalizedText {
-    LocalizedText::new(en).with_translation("zh-CN", zh)
-}
-
 pub fn build_settings_registry() -> SettingsRegistry {
     let mut registry =
         SettingsRegistry::with_standard_desktop_preset(&StandardDesktopCapabilities::default());
     let module_id = SettingsModuleId::Custom(String::from(SETTINGS_MODULE_PENGJ_ENV));
     let mut desc = SettingsModuleDescriptor::new(
         module_id.clone(),
-        bilingual("Environment", "环境概览"), // lang-ok: localized zh-CN settings copy
-        bilingual(
-            "pengj-env directories, IPC endpoints, and UI settings file",
-            "pengj-env 目录、IPC 端点与 UI 设置文件", // lang-ok: localized zh-CN settings copy
-        ),
+        crate::i18n::localized_text(|s| s.settings_module_title),
+        crate::i18n::localized_text(|s| s.settings_module_desc),
         FluentIcon::EnvVars,
     );
     desc.items = vec![
         SettingsItemMeta::new(
             "pengj_env.config_dir",
             module_id.clone(),
-            bilingual("Configuration Directory", "配置目录"), // lang-ok: localized zh-CN settings copy
-            bilingual(
-                "Directory containing config.toml and ui-settings.json",
-                "存放 config.toml 与 ui-settings.json 的目录", // lang-ok: localized zh-CN settings copy
-            ),
+            crate::i18n::localized_text(|s| s.settings_config_dir_title),
+            crate::i18n::localized_text(|s| s.settings_config_dir_desc),
         )
-        .with_keywords(vec![
-            String::from("config"),
-            String::from("pengj-env"),
-            String::from("directory"),
-            String::from("toml"),
-            String::from("配置"), // lang-ok: localized zh-CN search keyword
-            String::from("目录"), // lang-ok: localized zh-CN search keyword
-        ]),
+        .with_keywords(crate::i18n::localized_keywords(
+            &["pengj-env", "toml"],
+            &[|s| s.kw_config, |s| s.kw_directory],
+        )),
         SettingsItemMeta::new(
             "pengj_env.state_dir",
             module_id.clone(),
-            bilingual("State & Logs Directory", "状态与日志目录"), // lang-ok: localized zh-CN settings copy
-            bilingual(
-                "Directory storing runtime state and task logs",
-                "存放运行态数据与任务日志的目录", // lang-ok: localized zh-CN settings copy
-            ),
+            crate::i18n::localized_text(|s| s.settings_state_dir_title),
+            crate::i18n::localized_text(|s| s.settings_state_dir_desc),
         )
-        .with_keywords(vec![
-            String::from("state"),
-            String::from("logs"),
-            String::from("runtime"),
-            String::from("状态"), // lang-ok: localized zh-CN search keyword
-            String::from("日志"), // lang-ok: localized zh-CN search keyword
-        ]),
+        .with_keywords(crate::i18n::localized_keywords(
+            &["runtime"],
+            &[|s| s.kw_state, |s| s.kw_logs],
+        )),
         SettingsItemMeta::new(
             "pengj_env.ipc",
             module_id,
-            bilingual("Control Plane IPC", "控制面 IPC"), // lang-ok: localized zh-CN settings copy
-            bilingual(
-                "Agent and Service local NDJSON IPC connection status",
-                "Agent 与 Service 本机 NDJSON IPC 连接状态", // lang-ok: localized zh-CN settings copy
-            ),
+            crate::i18n::localized_text(|s| s.settings_ipc_title),
+            crate::i18n::localized_text(|s| s.settings_ipc_desc),
         )
-        .with_keywords(vec![
-            String::from("ipc"),
-            String::from("agent"),
-            String::from("service"),
-            String::from("连接"), // lang-ok: localized zh-CN search keyword
-            String::from("服务"), // lang-ok: localized zh-CN search keyword
-        ]),
+        .with_keywords(crate::i18n::localized_keywords(
+            &["ipc", "agent", "service"],
+            &[|s| s.kw_connection, |s| s.kw_service],
+        )),
     ];
     registry.register_module(desc);
     registry
@@ -482,22 +456,12 @@ impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
         if custom_id != SETTINGS_MODULE_PENGJ_ENV {
             return;
         }
-        let is_zh = matches!(self.locale, Locale::ZhCn | Locale::ZhTw);
+        let s = crate::i18n::PengjEnvStrings::for_locale(self.locale);
         let settings_file = self.settings_path.map_or_else(
-            || {
-                if is_zh {
-                    String::from("<默认配置目录>/ui-settings.json") // lang-ok: localized zh-CN settings copy
-                } else {
-                    String::from("<default config dir>/ui-settings.json")
-                }
-            },
+            || String::from(s.settings_file_default),
             |p| p.display().to_string(),
         );
-        let not_loaded = if is_zh {
-            "<未加载>" // lang-ok: localized zh-CN settings copy
-        } else {
-            "<not loaded>"
-        };
+        let not_loaded = s.value_not_loaded;
         let config_dir = if self.ui_state.config_overview.config_dir.is_empty() {
             not_loaded
         } else {
@@ -509,105 +473,69 @@ impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
             self.ui_state.config_overview.state_dir.as_str()
         };
         let profiles = if self.ui_state.config_overview.active_profiles.is_empty() {
-            if is_zh {
-                String::from("<默认>") // lang-ok: localized zh-CN settings copy
-            } else {
-                String::from("<default>")
-            }
+            String::from(s.value_default)
         } else {
             self.ui_state.config_overview.active_profiles.join(", ")
         };
-        let status_detail = if is_zh {
-            format!(
-                "Agent: {:?} · Service: {:?} · 配置档位: {profiles}", // lang-ok: localized zh-CN settings copy
-                self.ui_state.agent_connection, self.ui_state.service_connection
-            )
-        } else {
-            format!(
-                "Agent: {:?} · Service: {:?} · Profiles: {profiles}",
-                self.ui_state.agent_connection, self.ui_state.service_connection
-            )
-        };
-        let section_title = if is_zh {
-            "环境与控制面概览" // lang-ok: localized zh-CN settings copy
-        } else {
-            "Environment & Control Plane"
-        };
+        let status_detail = s.fmt_control_plane_status_detail(
+            format!("{:?}", self.ui_state.agent_connection),
+            format!("{:?}", self.ui_state.service_connection),
+            &profiles,
+        );
 
-        page.section(SETTINGS_CUSTOM_CARD_KEY_BASE, section_title, |sec| {
-            sec.card(
-                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 1),
-                SettingsIconSlot::fluent(FluentIcon::FileText),
-                if is_zh {
-                    "UI 设置文件" // lang-ok: localized zh-CN settings copy
-                } else {
-                    "UI Settings File"
-                },
-                settings_file,
-                |ui, k| {
-                    ui.text_muted(
-                        k.wrapping_add(1),
-                        if is_zh {
-                            "自动保存" // lang-ok: localized zh-CN settings copy
+        page.section(
+            SETTINGS_CUSTOM_CARD_KEY_BASE,
+            s.section_environment_control_plane,
+            |sec| {
+                sec.card(
+                    mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 1),
+                    SettingsIconSlot::fluent(FluentIcon::FileText),
+                    s.card_ui_settings_file,
+                    settings_file,
+                    |ui, k| {
+                        ui.text_muted(
+                            k.wrapping_add(1),
+                            s.badge_auto_save,
+                            typography::font_size::CAPTION,
+                        );
+                    },
+                );
+                sec.card(
+                    mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 2),
+                    SettingsIconSlot::fluent(FluentIcon::Folder),
+                    s.card_config_dir,
+                    config_dir,
+                    |ui, k| {
+                        ui.text_muted(
+                            k.wrapping_add(1),
+                            s.badge_read_only,
+                            typography::font_size::CAPTION,
+                        );
+                    },
+                );
+                sec.card(
+                    mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 3),
+                    SettingsIconSlot::fluent(FluentIcon::Drive),
+                    s.card_state_dir,
+                    state_dir,
+                    |_, _| {},
+                );
+                sec.card(
+                    mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 4),
+                    SettingsIconSlot::fluent(FluentIcon::EnvVars),
+                    s.card_control_plane_status,
+                    status_detail,
+                    |ui, k| {
+                        let status = if self.ui_state.offline_fallback {
+                            s.status_offline
                         } else {
-                            "Auto-save"
-                        },
-                        typography::font_size::CAPTION,
-                    );
-                },
-            );
-            sec.card(
-                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 2),
-                SettingsIconSlot::fluent(FluentIcon::Folder),
-                if is_zh {
-                    "配置目录" // lang-ok: localized zh-CN settings copy
-                } else {
-                    "Configuration Directory"
-                },
-                config_dir,
-                |ui, k| {
-                    ui.text_muted(
-                        k.wrapping_add(1),
-                        if is_zh {
-                            "只读" // lang-ok: localized zh-CN settings copy
-                        } else {
-                            "Read-only"
-                        },
-                        typography::font_size::CAPTION,
-                    );
-                },
-            );
-            sec.card(
-                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 3),
-                SettingsIconSlot::fluent(FluentIcon::Drive),
-                if is_zh {
-                    "状态与日志目录" // lang-ok: localized zh-CN settings copy
-                } else {
-                    "State & Logs Directory"
-                },
-                state_dir,
-                |_, _| {},
-            );
-            sec.card(
-                mix_key(SETTINGS_CUSTOM_CARD_KEY_BASE, 4),
-                SettingsIconSlot::fluent(FluentIcon::EnvVars),
-                if is_zh {
-                    "控制面状态" // lang-ok: localized zh-CN settings copy
-                } else {
-                    "Control Plane Status"
-                },
-                status_detail,
-                |ui, k| {
-                    let status = match (is_zh, self.ui_state.offline_fallback) {
-                        (true, true) => "离线",  // lang-ok: localized zh-CN settings copy
-                        (true, false) => "在线", // lang-ok: localized zh-CN settings copy
-                        (false, true) => "Offline",
-                        (false, false) => "Online",
-                    };
-                    ui.text_muted(k.wrapping_add(1), status, typography::font_size::CAPTION);
-                },
-            );
-        });
+                            s.status_online
+                        };
+                        ui.text_muted(k.wrapping_add(1), status, typography::font_size::CAPTION);
+                    },
+                );
+            },
+        );
     }
 }
 
