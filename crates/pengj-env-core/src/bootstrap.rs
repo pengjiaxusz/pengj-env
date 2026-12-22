@@ -22,9 +22,9 @@ const LINUX_SYSTEM_UNIT_NAME: &str = "pengj-env.service";
 /// Linux 默认系统态 systemd 单元目录。
 const LINUX_DEFAULT_SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
 /// Windows 用户态计划任务全名。
-const WINDOWS_AGENT_TASK_NAME: &str = r"\pengj-env\Agent";
+pub const WINDOWS_AGENT_TASK_NAME: &str = r"\pengj-env\Agent";
 /// Windows 系统态 SCM 服务名。
-const WINDOWS_SERVICE_NAME: &str = "pengj-env";
+pub const WINDOWS_SERVICE_NAME: &str = "pengj-env";
 /// Windows 用户态计划任务调优脚本（移除默认 72h 限制、允许电池运行并启用崩溃自重启）。
 const WINDOWS_AGENT_TASK_TUNE_SCRIPT: &str = "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Set-ScheduledTask -TaskPath '\\pengj-env\\' -TaskName 'Agent' -Settings $s | Out-Null";
 
