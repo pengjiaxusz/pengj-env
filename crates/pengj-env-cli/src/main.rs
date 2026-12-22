@@ -10,9 +10,11 @@ use std::time::Duration;
 
 mod windows_scm;
 
+use pengj_env_core::PlatformKind;
 use pengj_env_core::bootstrap::{
     BootstrapExecutionReport, BootstrapMode, BootstrapOptions, BootstrapStatusReport,
-    SystemCommandExecutor, execute_install, execute_start, execute_stop, execute_uninstall,
+    CommandExecutor, CommandInvocation, SystemCommandExecutor, WINDOWS_AGENT_TASK_NAME,
+    WINDOWS_SERVICE_NAME, execute_install, execute_start, execute_stop, execute_uninstall,
     query_bootstrap_status,
 };
 use pengj_env_core::broker::{
@@ -807,7 +809,7 @@ fn parse_self_subcommand(args: &[&str]) -> Result<Command, String> {
     let mut version = None;
     let mut force = false;
     let mut dry_run = false;
-    let mut restart = false;
+    let mut restart = true;
     let mut ipc = None;
     let mut i = 1;
     while i < args.len() {
@@ -829,6 +831,10 @@ fn parse_self_subcommand(args: &[&str]) -> Result<Command, String> {
             }
             "--restart" => {
                 restart = true;
+                i += 1;
+            }
+            "--no-restart" => {
+                restart = false;
                 i += 1;
             }
             "--ipc" => {
@@ -1201,8 +1207,8 @@ fn usage() -> &'static str {
                                                      Run user-scoped session agent loop with IPC\n\
        ui                                            Launch desktop UI shell (unbound-ui)\n\
        check-update [--json]                         Check GitHub Releases for a newer version\n\
-       self update [--version <tag>] [--force] [--dry-run] [--restart]\n\
-                                                     Verify SHA-256 and atomically upgrade binaries\n\
+       self update [--version <tag>] [--force] [--dry-run] [--no-restart] [--restart]\n\
+                                                     Upgrade binaries, sync mirror dir, and auto-restart\n\
        env plan [--config <dir>] [--scope user|system|all] [--json]\n\
                                                      Preview declarative [env] changes and PATH cleanup\n\
        env sync [--config <dir>] [--scope user|system|all] [--dry-run] [--json]\n\
@@ -1724,11 +1730,34 @@ fn execute(command: Command) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
             let agent_endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
             let service_endpoint = default_ipc_endpoint("service");
-            Ok(finalize_self_update_output(
+            let platform = if cfg!(target_os = "windows") {
+                PlatformKind::Windows
+            } else if cfg!(target_os = "linux") {
+                PlatformKind::Linux
+            } else {
+                PlatformKind::Other
+            };
+            let mirror_outcome = if platform == PlatformKind::Windows
+                && !report.skipped_up_to_date
+                && !report.dry_run
+            {
+                let local_app_data = env::var("LOCALAPPDATA").ok();
+                match resolve_windows_mirror_bin_dir(&report.install_dir, local_app_data.as_deref())
+                {
+                    Some(mirror_dir) => sync_windows_mirror_dir(&report.install_dir, &mirror_dir),
+                    None => MirrorSyncOutcome::NotApplicable,
+                }
+            } else {
+                MirrorSyncOutcome::NotApplicable
+            };
+            Ok(finalize_self_update_output_with_deps(
                 &report,
                 restart,
                 &agent_endpoint,
                 &service_endpoint,
+                platform,
+                &SystemCommandExecutor,
+                &mirror_outcome,
             ))
         }
         Command::EnvPlan {
@@ -1929,13 +1958,257 @@ fn launch_gui_binary(pass_args: &[String]) -> Result<String, String> {
     }
 }
 
-/// 根据自更新报告与后台运行态生成最终输出；默认不打断运行中的 Agent/Service，
-/// 若传入 `--restart` 则向在线的用户态 Agent 发送优雅关闭信号以便拉起新版本。
+/// Windows 标准系统级可执行文件安装目录。
+const WINDOWS_SYSTEM_BIN_DIR: &str = r"C:\ProgramData\pengj-env\bin";
+/// Windows 通过 PowerShell 触发 UAC 提权重启系统服务的命令脚本。
+const WINDOWS_UAC_RESTART_SERVICE_SCRIPT: &str = "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile -NonInteractive -Command Restart-Service -Name pengj-env -Force'";
+
+/// Windows 双安装目录防漂移同步结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MirrorSyncOutcome {
+    /// 非 Windows 或主安装目录不属于标准双安装目录之一。
+    NotApplicable,
+    /// 镜像目录不存在，或其中未检测到旧的 `pengj-env.exe`。
+    SkippedMissing { mirror_dir: PathBuf },
+    /// 已将更新后的可执行文件同步到镜像目录。
+    Synced {
+        mirror_dir: PathBuf,
+        files: Vec<String>,
+    },
+    /// 镜像同步失败（例如无权限或文件被占用），不影响已完成的主更新。
+    Failed { mirror_dir: PathBuf, reason: String },
+}
+
+/// 系统服务重启结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServiceRestartOutcome {
+    /// 直接重启成功（无需 UAC）。
+    RestartedDirect,
+    /// 直接重启因权限不足失败，已通过 Windows UAC 提权完成重启。
+    RestartedElevated,
+    /// 重启失败（含用户取消 UAC 或其他错误）。
+    Failed {
+        reason: String,
+        elevation_attempted: bool,
+    },
+    /// 当前平台暂不支持自动重启系统服务，需手动提权重启。
+    ManualRequired,
+}
+
+/// 根据当前安装目录与 `%LOCALAPPDATA%` 推导另一处 Windows 标准镜像安装目录。
+fn resolve_windows_mirror_bin_dir(
+    primary_install_dir: &Path,
+    local_app_data: Option<&str>,
+) -> Option<PathBuf> {
+    let normalize = |raw: &str| {
+        raw.trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    let primary_raw = primary_install_dir.to_string_lossy();
+    let primary_norm = normalize(&primary_raw);
+    let system_norm = normalize(WINDOWS_SYSTEM_BIN_DIR);
+
+    let user_dir = local_app_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|base| format!(r"{}\pengj-env\bin", base.trim_end_matches(['\\', '/'])));
+
+    if primary_norm == system_norm {
+        return user_dir.map(PathBuf::from);
+    }
+    if let Some(user_path) = user_dir
+        && primary_norm == normalize(&user_path)
+    {
+        return Some(PathBuf::from(WINDOWS_SYSTEM_BIN_DIR));
+    }
+    None
+}
+
+/// 使用临时文件与 `.old` 备份替换方式将单个二进制写入镜像目录，避免直接截断覆写。
+fn sync_binary_with_old_backup(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("binary");
+    let tmp_path = parent.join(format!("{file_name}.sync.tmp"));
+    let old_path = parent.join(format!("{file_name}.old"));
+
+    std::fs::copy(src, &tmp_path)?;
+
+    let had_existing = dest.exists();
+    if had_existing {
+        let _ = std::fs::remove_file(&old_path);
+        if let Err(err) = std::fs::rename(dest, &old_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if had_existing && !dest.exists() {
+            let _ = std::fs::rename(&old_path, dest);
+        }
+        return Err(err);
+    }
+
+    let _ = std::fs::remove_file(&old_path);
+    Ok(())
+}
+
+/// 在镜像目录已存在且包含旧的 `pengj-env.exe` 时，同步覆写更新后的主/GUI 二进制。
+fn sync_windows_mirror_dir(primary_dir: &Path, mirror_dir: &Path) -> MirrorSyncOutcome {
+    let mirror_cli = mirror_dir.join("pengj-env.exe");
+    if !mirror_dir.is_dir() || !mirror_cli.is_file() {
+        return MirrorSyncOutcome::SkippedMissing {
+            mirror_dir: mirror_dir.to_path_buf(),
+        };
+    }
+
+    let mut synced = Vec::new();
+    for file_name in ["pengj-env.exe", "pengj-env-gui.exe"] {
+        let src = primary_dir.join(file_name);
+        if !src.is_file() {
+            continue;
+        }
+        let dest = mirror_dir.join(file_name);
+        if let Err(err) = sync_binary_with_old_backup(&src, &dest) {
+            return MirrorSyncOutcome::Failed {
+                mirror_dir: mirror_dir.to_path_buf(),
+                reason: format!("failed to overwrite {file_name}: {err}"),
+            };
+        }
+        synced.push(String::from(file_name));
+    }
+
+    if synced.is_empty() {
+        return MirrorSyncOutcome::Failed {
+            mirror_dir: mirror_dir.to_path_buf(),
+            reason: String::from("no updated binaries found in primary install directory"),
+        };
+    }
+
+    MirrorSyncOutcome::Synced {
+        mirror_dir: mirror_dir.to_path_buf(),
+        files: synced,
+    }
+}
+
+/// 判断命令错误文本是否表示权限不足或需要提权。
+fn is_access_denied_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "access is denied",
+        "access denied",
+        "permission denied",
+        "requires elevation",
+        "requires admin",
+        "administrator",
+        "not authorized",
+        "error 5",
+        "code=5",
+        "exit code 5",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Windows 上 IPC 重启失败时，尝试通过 `schtasks.exe /End` 与 `/Run` 兜底重启用户态 Agent。
+fn restart_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
+    // `/End` 在任务未运行时可能返回非零，故忽略其失败并继续执行 `/Run`。
+    let _ = executor.run(&CommandInvocation::new(
+        "schtasks.exe",
+        ["/End", "/TN", WINDOWS_AGENT_TASK_NAME],
+    ));
+    executor
+        .run(&CommandInvocation::new(
+            "schtasks.exe",
+            ["/Run", "/TN", WINDOWS_AGENT_TASK_NAME],
+        ))
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+/// 在 Windows 上重启系统级 Service：先直接尝试，权限不足时自动发起 UAC 提权重启。
+fn restart_windows_service(executor: &dyn CommandExecutor) -> ServiceRestartOutcome {
+    let direct_script = format!("Restart-Service -Name {WINDOWS_SERVICE_NAME} -Force");
+    let direct_cmd = CommandInvocation::new(
+        "powershell.exe",
+        [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            direct_script.as_str(),
+        ],
+    );
+    match executor.run(&direct_cmd) {
+        Ok(_) => ServiceRestartOutcome::RestartedDirect,
+        Err(err) => {
+            let reason = err.to_string();
+            if is_access_denied_error(&reason) {
+                let uac_cmd = CommandInvocation::new(
+                    "powershell.exe",
+                    [
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        WINDOWS_UAC_RESTART_SERVICE_SCRIPT,
+                    ],
+                );
+                match executor.run(&uac_cmd) {
+                    Ok(_) => ServiceRestartOutcome::RestartedElevated,
+                    Err(uac_err) => ServiceRestartOutcome::Failed {
+                        reason: uac_err.to_string(),
+                        elevation_attempted: true,
+                    },
+                }
+            } else {
+                ServiceRestartOutcome::Failed {
+                    reason,
+                    elevation_attempted: false,
+                }
+            }
+        }
+    }
+}
+
+/// 兼容默认宿主依赖的自更新收尾辅助函数。
+#[cfg(test)]
 fn finalize_self_update_output(
     report: &SelfUpdateReport,
     restart: bool,
     agent_endpoint: &str,
     service_endpoint: &str,
+) -> String {
+    let platform = if cfg!(target_os = "windows") {
+        PlatformKind::Windows
+    } else if cfg!(target_os = "linux") {
+        PlatformKind::Linux
+    } else {
+        PlatformKind::Other
+    };
+    finalize_self_update_output_with_deps(
+        report,
+        restart,
+        agent_endpoint,
+        service_endpoint,
+        platform,
+        &SystemCommandExecutor,
+        &MirrorSyncOutcome::NotApplicable,
+    )
+}
+
+/// 根据自更新报告、镜像目录同步结果与后台运行态生成最终输出与重启回执。
+fn finalize_self_update_output_with_deps(
+    report: &SelfUpdateReport,
+    restart: bool,
+    agent_endpoint: &str,
+    service_endpoint: &str,
+    platform: PlatformKind,
+    executor: &dyn CommandExecutor,
+    mirror_outcome: &MirrorSyncOutcome,
 ) -> String {
     if report.skipped_up_to_date {
         return format!(
@@ -1963,36 +2236,102 @@ fn finalize_self_update_output(
         report.sha256.as_deref().unwrap_or("<none>")
     )];
 
+    match mirror_outcome {
+        MirrorSyncOutcome::NotApplicable => {}
+        MirrorSyncOutcome::SkippedMissing { mirror_dir } => lines.push(format!(
+            "mirror sync: skipped ({} does not exist or has no pengj-env.exe)",
+            mirror_dir.display()
+        )),
+        MirrorSyncOutcome::Synced { mirror_dir, files } => lines.push(format!(
+            "mirror sync: updated {} (files={})",
+            mirror_dir.display(),
+            files.join(", ")
+        )),
+        MirrorSyncOutcome::Failed { mirror_dir, reason } => lines.push(format!(
+            "warning: mirror sync failed for {} ({reason}); primary update was kept",
+            mirror_dir.display()
+        )),
+    }
+
     let agent_online = send_ipc_request(agent_endpoint, &IpcRequest::Status).is_ok();
     let service_online = send_ipc_request(service_endpoint, &IpcRequest::Status).is_ok();
 
     if agent_online {
         if restart {
-            match send_ipc_request(agent_endpoint, &IpcRequest::Shutdown) {
-                Ok(IpcResponse::Ack { .. }) => lines.push(String::from(
-                    "restarted running agent (sent graceful shutdown; supervisor/login session will launch the new binary)",
+            let ipc_err = match send_ipc_request(agent_endpoint, &IpcRequest::Shutdown) {
+                Ok(IpcResponse::Ack { .. }) => {
+                    lines.push(String::from(
+                        "agent restart: restarted running agent (sent graceful shutdown via IPC; supervisor/login session will launch the new binary)",
+                    ));
+                    None
+                }
+                Ok(IpcResponse::Error { code, message }) => Some(format!("{code}: {message}")),
+                Ok(_) => Some(String::from("unexpected IPC response")),
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(reason) = ipc_err {
+                if platform == PlatformKind::Windows {
+                    match restart_windows_agent_via_schtasks(executor) {
+                        Ok(()) => lines.push(format!(
+                            "agent restart: IPC failed ({reason}), restarted scheduled task {WINDOWS_AGENT_TASK_NAME} via schtasks.exe"
+                        )),
+                        Err(fallback_err) => lines.push(format!(
+                            "warning: agent restart failed via IPC ({reason}) and schtasks.exe fallback ({fallback_err}); primary update was kept"
+                        )),
+                    }
+                } else {
+                    lines.push(format!(
+                        "warning: failed to restart running agent ({reason})"
+                    ));
+                }
+            }
+        } else {
+            lines.push(String::from(
+                "agent restart: skipped (--no-restart); running user agent still uses the previous binary",
+            ));
+        }
+    } else {
+        lines.push(String::from("agent restart: not running"));
+    }
+
+    if service_online {
+        if restart {
+            let outcome = if platform == PlatformKind::Windows {
+                restart_windows_service(executor)
+            } else {
+                ServiceRestartOutcome::ManualRequired
+            };
+            match outcome {
+                ServiceRestartOutcome::RestartedDirect => lines.push(format!(
+                    "service restart: restarted system service {WINDOWS_SERVICE_NAME}"
                 )),
-                Ok(IpcResponse::Error { code, message }) => lines.push(format!(
-                    "warning: failed to restart running agent ({code}: {message})"
+                ServiceRestartOutcome::RestartedElevated => lines.push(format!(
+                    "service restart: restarted system service {WINDOWS_SERVICE_NAME} via UAC elevation"
                 )),
-                Ok(_) => lines.push(String::from(
-                    "warning: unexpected IPC response while restarting agent",
-                )),
-                Err(err) => lines.push(format!(
-                    "warning: failed to contact running agent for restart: {err}"
+                ServiceRestartOutcome::Failed {
+                    reason,
+                    elevation_attempted,
+                } => {
+                    let prefix = if elevation_attempted {
+                        "UAC elevation was cancelled or failed"
+                    } else {
+                        "restart failed"
+                    };
+                    lines.push(format!(
+                        "warning: service restart failed ({prefix}: {reason}); binary update was kept, please restart service {WINDOWS_SERVICE_NAME} manually as administrator"
+                    ));
+                }
+                ServiceRestartOutcome::ManualRequired => lines.push(String::from(
+                    "note: running system service detected; restart the system service with elevated privileges to activate the new version",
                 )),
             }
         } else {
             lines.push(String::from(
-                "note: running user agent detected; restart it to activate the new version (or re-run with --restart)",
+                "service restart: skipped (--no-restart); running system service still uses the previous binary",
             ));
         }
-    }
-
-    if service_online {
-        lines.push(String::from(
-            "note: running system service detected; restart the system service with elevated privileges to activate the new version",
-        ));
+    } else {
+        lines.push(String::from("service restart: not running"));
     }
 
     lines.join("\n")
@@ -2605,6 +2944,29 @@ privilege = "elevated"
             parse_command(&["check-update", "--json"]),
             Ok(Command::CheckUpdate { json: true })
         );
+        // 默认开启自动重启
+        assert_eq!(
+            parse_command(&["self", "update"]),
+            Ok(Command::SelfUpdate {
+                version: None,
+                force: false,
+                dry_run: false,
+                restart: true,
+                ipc: None,
+            })
+        );
+        // 新增 --no-restart 显式关闭自动重启
+        assert_eq!(
+            parse_command(&["self", "update", "--no-restart"]),
+            Ok(Command::SelfUpdate {
+                version: None,
+                force: false,
+                dry_run: false,
+                restart: false,
+                ipc: None,
+            })
+        );
+        // 兼容旧参数 --restart
         assert_eq!(
             parse_command(&[
                 "self",
@@ -2625,6 +2987,9 @@ privilege = "elevated"
                 ipc: Some(String::from("tcp://127.0.0.1:19999")),
             })
         );
+        // 帮助文本包含 --no-restart 与 --restart
+        assert!(usage().contains("--no-restart"));
+        assert!(usage().contains("--restart"));
         assert!(parse_command(&["self"]).is_err());
         assert!(parse_command(&["self", "unknown"]).is_err());
     }
@@ -2664,18 +3029,263 @@ privilege = "elevated"
             dry_run: false,
         };
 
-        // 默认不打断在线 Agent，仅输出重启提示
+        // 传入 --no-restart 时不打断在线 Agent，并输出明确回执
         let hint_out = finalize_self_update_output(&report, false, &endpoint, "tcp://127.0.0.1:1");
-        assert!(hint_out.contains("running user agent detected"));
+        assert!(hint_out.contains("agent restart: skipped (--no-restart)"));
+        assert!(hint_out.contains("service restart: not running"));
         assert!(!stop.load(Ordering::SeqCst));
 
-        // 传入 --restart 时向在线 Agent 发送优雅关闭信号
+        // 开启自动重启时向在线 Agent 发送优雅关闭信号
         let restart_out =
             finalize_self_update_output(&report, true, &endpoint, "tcp://127.0.0.1:1");
-        assert!(restart_out.contains("restarted running agent"));
+        assert!(restart_out.contains("agent restart: restarted running agent"));
         assert!(stop.load(Ordering::SeqCst));
 
         server.join();
+    }
+
+    struct FakeCommandExecutor {
+        calls: std::sync::Mutex<Vec<CommandInvocation>>,
+        responses: std::sync::Mutex<std::collections::VecDeque<Result<(), String>>>,
+    }
+
+    impl FakeCommandExecutor {
+        fn new(responses: Vec<Result<(), &str>>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                responses: std::sync::Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|r| r.map_err(String::from))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn recorded(&self) -> Vec<CommandInvocation> {
+            self.calls.lock().expect("lock calls").clone()
+        }
+    }
+
+    impl CommandExecutor for FakeCommandExecutor {
+        fn run(
+            &self,
+            cmd: &CommandInvocation,
+        ) -> Result<pengj_env_core::bootstrap::CommandOutput, pengj_env_core::CoreError> {
+            self.calls.lock().expect("lock calls").push(cmd.clone());
+            let next = self
+                .responses
+                .lock()
+                .expect("lock responses")
+                .pop_front()
+                .unwrap_or(Ok(()));
+            match next {
+                Ok(()) => Ok(pengj_env_core::bootstrap::CommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                Err(msg) => Err(pengj_env_core::CoreError::Process(msg)),
+            }
+        }
+    }
+
+    #[test]
+    fn windows_mirror_dir_resolution_and_sync_prevent_drift() {
+        // 标准双安装目录互为镜像
+        assert_eq!(
+            resolve_windows_mirror_bin_dir(
+                Path::new(r"C:\ProgramData\pengj-env\bin"),
+                Some(r"C:\Users\demo\AppData\Local"),
+            ),
+            Some(PathBuf::from(r"C:\Users\demo\AppData\Local\pengj-env\bin"))
+        );
+        assert_eq!(
+            resolve_windows_mirror_bin_dir(
+                Path::new(r"c:\users\demo\appdata\local\pengj-env\bin\"),
+                Some(r"C:\Users\demo\AppData\Local"),
+            ),
+            Some(PathBuf::from(r"C:\ProgramData\pengj-env\bin"))
+        );
+        assert_eq!(
+            resolve_windows_mirror_bin_dir(
+                Path::new(r"D:\custom\bin"),
+                Some(r"C:\Users\demo\AppData\Local"),
+            ),
+            None
+        );
+
+        let tmp = TempDir::new().expect("temp dir");
+        let primary = tmp.path().join("primary");
+        let mirror = tmp.path().join("mirror");
+        fs::create_dir_all(&primary).expect("create primary");
+        fs::write(primary.join("pengj-env.exe"), b"new-cli").expect("write new cli");
+        fs::write(primary.join("pengj-env-gui.exe"), b"new-gui").expect("write new gui");
+
+        // 镜像目录不存在时跳过
+        assert_eq!(
+            sync_windows_mirror_dir(&primary, &mirror),
+            MirrorSyncOutcome::SkippedMissing {
+                mirror_dir: mirror.clone()
+            }
+        );
+
+        // 镜像目录存在但不含旧的 pengj-env.exe 时跳过
+        fs::create_dir_all(&mirror).expect("create mirror");
+        assert_eq!(
+            sync_windows_mirror_dir(&primary, &mirror),
+            MirrorSyncOutcome::SkippedMissing {
+                mirror_dir: mirror.clone()
+            }
+        );
+
+        // 镜像目录存在旧的 pengj-env.exe 时同步主/GUI 两个二进制
+        fs::write(mirror.join("pengj-env.exe"), b"old-cli").expect("write old cli");
+        fs::write(mirror.join("pengj-env-gui.exe"), b"old-gui").expect("write old gui");
+        assert_eq!(
+            sync_windows_mirror_dir(&primary, &mirror),
+            MirrorSyncOutcome::Synced {
+                mirror_dir: mirror.clone(),
+                files: vec![
+                    String::from("pengj-env.exe"),
+                    String::from("pengj-env-gui.exe"),
+                ],
+            }
+        );
+        assert_eq!(
+            fs::read(mirror.join("pengj-env.exe")).expect("read synced cli"),
+            b"new-cli"
+        );
+        assert_eq!(
+            fs::read(mirror.join("pengj-env-gui.exe")).expect("read synced gui"),
+            b"new-gui"
+        );
+    }
+
+    #[test]
+    fn windows_service_restart_handles_direct_and_uac_fallback() {
+        // 直接重启成功时不应发起 UAC
+        let direct_exec = FakeCommandExecutor::new(vec![Ok(())]);
+        assert_eq!(
+            restart_windows_service(&direct_exec),
+            ServiceRestartOutcome::RestartedDirect
+        );
+        assert_eq!(direct_exec.recorded().len(), 1);
+
+        // 权限不足时自动发起 UAC 提权重启并成功
+        let uac_ok_exec = FakeCommandExecutor::new(vec![Err("Access is denied"), Ok(())]);
+        assert_eq!(
+            restart_windows_service(&uac_ok_exec),
+            ServiceRestartOutcome::RestartedElevated
+        );
+        let calls = uac_ok_exec.recorded();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].args.iter().any(|a| a.contains("-Verb RunAs")));
+
+        // 用户取消 UAC 时降级返回失败（标记 elevation_attempted=true）
+        let uac_cancel_exec = FakeCommandExecutor::new(vec![
+            Err("permission denied"),
+            Err("The operation was canceled by the user"),
+        ]);
+        assert_eq!(
+            restart_windows_service(&uac_cancel_exec),
+            ServiceRestartOutcome::Failed {
+                reason: String::from("process error: The operation was canceled by the user"),
+                elevation_attempted: true,
+            }
+        );
+
+        // 非权限类错误直接失败，不弹 UAC
+        let other_err_exec = FakeCommandExecutor::new(vec![Err("service does not exist")]);
+        assert_eq!(
+            restart_windows_service(&other_err_exec),
+            ServiceRestartOutcome::Failed {
+                reason: String::from("process error: service does not exist"),
+                elevation_attempted: false,
+            }
+        );
+        assert_eq!(other_err_exec.recorded().len(), 1);
+    }
+
+    #[test]
+    fn self_update_receipt_covers_windows_agent_fallback_service_uac_and_mirror_sync() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let agent_server = spawn_ipc_server(
+            "tcp://127.0.0.1:0",
+            Arc::new(|req| match req {
+                IpcRequest::Status => IpcResponse::Ack {
+                    message: String::from("online"),
+                },
+                _ => IpcResponse::Error {
+                    code: String::from("busy"),
+                    message: String::from("cannot shutdown"),
+                },
+            }),
+            Arc::clone(&stop),
+        )
+        .expect("spawn fake agent ipc");
+        let service_server = spawn_ipc_server(
+            "tcp://127.0.0.1:0",
+            Arc::new(|_| IpcResponse::Ack {
+                message: String::from("service online"),
+            }),
+            Arc::clone(&stop),
+        )
+        .expect("spawn fake service ipc");
+
+        let report = SelfUpdateReport {
+            current_version: String::from("0.2.0"),
+            target_tag: String::from("v0.3.0"),
+            target_version: String::from("0.3.0"),
+            asset_name: String::from("pengj-env-windows-x86_64.zip"),
+            sha256: Some(String::from("cafebabe")),
+            install_dir: PathBuf::from(r"C:\ProgramData\pengj-env\bin"),
+            replaced_files: vec![
+                String::from("pengj-env.exe"),
+                String::from("pengj-env-gui.exe"),
+            ],
+            skipped_up_to_date: false,
+            dry_run: false,
+        };
+        let mirror = MirrorSyncOutcome::Synced {
+            mirror_dir: PathBuf::from(r"C:\Users\demo\AppData\Local\pengj-env\bin"),
+            files: vec![
+                String::from("pengj-env.exe"),
+                String::from("pengj-env-gui.exe"),
+            ],
+        };
+        // 调用顺序：schtasks /End（失败被忽略）、schtasks /Run（成功）、service 直接重启（拒绝）、service UAC（成功）
+        let exec = FakeCommandExecutor::new(vec![
+            Err("not running"),
+            Ok(()),
+            Err("Access is denied"),
+            Ok(()),
+        ]);
+
+        let out = finalize_self_update_output_with_deps(
+            &report,
+            true,
+            agent_server.bound_endpoint(),
+            service_server.bound_endpoint(),
+            PlatformKind::Windows,
+            &exec,
+            &mirror,
+        );
+
+        assert!(out.contains("mirror sync: updated"));
+        assert!(out.contains("schtasks.exe"));
+        assert!(out.contains("via UAC elevation"));
+
+        let calls = exec.recorded();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].program, "schtasks.exe");
+        assert_eq!(calls[1].program, "schtasks.exe");
+        assert_eq!(calls[2].program, "powershell.exe");
+        assert_eq!(calls[3].program, "powershell.exe");
+
+        stop.store(true, Ordering::SeqCst);
+        agent_server.join();
+        service_server.join();
     }
 
     #[test]
