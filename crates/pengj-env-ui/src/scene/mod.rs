@@ -22,26 +22,28 @@ pub mod tasks;
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
-use unbound_ui::canvas::UiCanvas;
 use unbound_ui::icons::FluentIcon;
 use unbound_ui::math::{Rect, Vec2};
 pub use unbound_ui::navigation::NAVIGATION_VIEW_SETTINGS_ID;
 use unbound_ui::settings::{Locale, settings_page_title};
 use unbound_ui::theme::ThemePreference;
-use unbound_ui::widgets::alert::{AlertDesc, Severity};
-use unbound_ui::widgets::settings_card::{
-    SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT, SettingsCardDesc, SettingsCardState,
-};
+use unbound_ui::widgets::settings_card::{SETTINGS_CARD_COMPACT_HEIGHT, SETTINGS_CARD_MIN_HEIGHT};
 use unbound_ui::widgets::{ControlState, PointerPhase, UpdateBannerAction};
 
 use crate::client::BootstrapOperation;
 use crate::i18n::PengjEnvStrings;
-use crate::state::{ConfirmAction, NavPage, ScopeFilter, StateFilter, UiState};
+use crate::state::{
+    ConfirmAction, NavPage, ScopeFilter, ShimsActionFilter, ShimsViewTab, StateFilter, UiState,
+};
 
 pub use modals::{
     NODE_ALERTS_MODAL, NODE_ALERTS_MODAL_CLOSE, NODE_ALERTS_MODAL_SCRIM, NODE_CONFIRM_CANCEL,
     NODE_CONFIRM_DIALOG, NODE_CONFIRM_OK, NODE_DETAIL_DRAWER, NODE_DETAIL_DRAWER_CLOSE,
-    NODE_DETAIL_DRAWER_SCRIM, build_confirm_alert_dialog, draw_aggregated_alerts_declarative,
+    NODE_DETAIL_DRAWER_SCRIM, NODE_REPO_BIND_MODAL, NODE_REPO_BIND_MODAL_CANCEL,
+    NODE_REPO_BIND_MODAL_SUBMIT, NODE_REPO_PUSH_MODAL, NODE_REPO_PUSH_MODAL_CANCEL,
+    NODE_REPO_PUSH_MODAL_PREVIEW, NODE_REPO_PUSH_MODAL_SUBMIT, NODE_YAML_MODAL,
+    NODE_YAML_MODAL_CANCEL, NODE_YAML_MODAL_CONVERT, NODE_YAML_MODAL_COPY,
+    build_confirm_alert_dialog, draw_aggregated_alerts_declarative,
     draw_confirm_dialog_declarative, draw_page_modals_slot,
 };
 pub use settings_view::{
@@ -151,14 +153,26 @@ pub enum HitAction {
     RefreshRepoStatus,
     PreviewRepoPull,
     SetBootstrapMode(BootstrapMode),
+    SetBootstrapPreviewOp(BootstrapOperation),
     PreviewBootstrap { op: BootstrapOperation },
     CheckUpdate,
     OpenUpdateSettings,
     UpdateBanner(UpdateBannerAction),
     SetEnvScope(EnvScope),
     PreviewEnv,
+    ToggleEnvExpanded(String),
     ScanShims,
     PreviewShims,
+    SetShimsViewTab(ShimsViewTab),
+    SetShimsActionFilter(ShimsActionFilter),
+    ToggleShimsExpanded(String),
+    OpenLegacyYamlModal,
+    OpenRepoBindModal,
+    OpenRepoPushModal,
+    CopyText { text: String, feedback: String },
+    OpenDirectory(String),
+    CopyDiagnostics,
+    ClearLogQuery,
 }
 
 /// 逻辑像素空间下的单个可点击热区。
@@ -324,107 +338,6 @@ pub(crate) fn control_state_for(
         disabled,
         selected,
     }
-}
-
-/// 跨业务页共享的标准信息卡片行描述符。
-pub(crate) struct InfoCardRow {
-    pub title: String,
-    pub description: String,
-    pub action_label: String,
-    pub icon: FluentIcon,
-    pub warning: bool,
-}
-
-impl InfoCardRow {
-    pub fn card(
-        title: impl Into<String>,
-        description: impl Into<String>,
-        action_label: impl Into<String>,
-        icon: FluentIcon,
-    ) -> Self {
-        Self {
-            title: title.into(),
-            description: description.into(),
-            action_label: action_label.into(),
-            icon,
-            warning: false,
-        }
-    }
-
-    pub fn warning(title: impl Into<String>, description: impl Into<String>) -> Self {
-        Self {
-            title: title.into(),
-            description: description.into(),
-            action_label: String::new(),
-            icon: FluentIcon::Warning,
-            warning: true,
-        }
-    }
-}
-
-/// 绘制带垂直滚动裁剪的标准信息卡片列表（支持 120+ 条目顺滑滚动，避免硬截断）。
-pub(crate) fn draw_info_cards(
-    rows: &[InfoCardRow],
-    body_rect: Rect,
-    scroll_y: f32,
-    canvas: &mut UiCanvas<'_>,
-) {
-    let mut y = body_rect.origin.y - scroll_y.max(0.0);
-    let top = body_rect.origin.y;
-    let bottom = body_rect.origin.y + body_rect.size.y;
-    let width = body_rect.size.x.max(160.0);
-
-    canvas.push_clip(body_rect);
-    for (idx, row) in rows.iter().enumerate() {
-        let row_h = if row.warning {
-            if row.description.is_empty() {
-                BANNER_HEIGHT
-            } else {
-                64.0
-            }
-        } else {
-            INFO_ROW_HEIGHT
-        };
-        let row_bottom = y + row_h;
-        if row_bottom < top {
-            y += row_h + ROW_GAP;
-            continue;
-        }
-        if y > bottom {
-            break;
-        }
-        let row_rect = Rect::new(body_rect.origin.x, y, width, row_h);
-        let node_id = NODE_INFO_ROW_BASE + idx as u64;
-
-        if row.warning {
-            let mut alert = AlertDesc::new(row_rect, Severity::Warning, &row.title);
-            if !row.description.is_empty() {
-                alert = alert.with_message(&row.description);
-            }
-            canvas.emit_widget(
-                node_id,
-                &alert,
-                row_rect,
-                ControlState::default(),
-                &Default::default(),
-            );
-        } else {
-            let card = SettingsCardDesc::new(row_rect, &row.title)
-                .with_description(&row.description)
-                .with_icon(row.icon)
-                .with_action_label(&row.action_label);
-            canvas.emit_widget(
-                node_id,
-                &card,
-                row_rect,
-                ControlState::default(),
-                &SettingsCardState::default(),
-            );
-        }
-
-        y += row_h + ROW_GAP;
-    }
-    canvas.pop_clip();
 }
 
 #[cfg(test)]

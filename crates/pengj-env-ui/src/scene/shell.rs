@@ -44,13 +44,16 @@ use crate::scene::{
     BANNER_GAP, BANNER_HEIGHT, ContentRegionLayout, FEEDBACK_GAP, FEEDBACK_HEIGHT, HitAction,
     HitTarget, NAV_ID_BOOTSTRAP, NAV_ID_CONFIG, NAV_ID_ENV, NAV_ID_LOGS, NAV_ID_SHIMS,
     NAV_ID_SYSTEM, NAV_ID_TASKS, NAV_ID_THEME, NODE_AGGREGATED_ALERT, NODE_DIVIDER,
-    NODE_FEEDBACK_ALERT, NODE_OFFLINE_ALERT, NODE_RELOAD, NODE_SEGMENT_BASE, NODE_TOOLBAR_BASE,
-    NODE_UPDATE_BADGE, NODE_UPDATE_BANNER, OFFLINE_BANNER_TEXT, RELOAD_HEIGHT, RELOAD_WIDTH,
-    ROW_GAP, TASK_ROW_HEIGHT, TOOLBAR_GAP, TOOLBAR_HEIGHT, ToolbarButton, control_state_for,
-    localized_page_header_title, nav_page_to_id, strings_for, theme_footer_icon,
-    theme_footer_label,
+    NODE_FEEDBACK_ALERT, NODE_LOG_HEADER, NODE_LOG_SEARCH, NODE_OFFLINE_ALERT, NODE_RELOAD,
+    NODE_SEGMENT_BASE, NODE_TOOLBAR_BASE, NODE_UPDATE_BADGE, NODE_UPDATE_BANNER,
+    OFFLINE_BANNER_TEXT, RELOAD_HEIGHT, RELOAD_WIDTH, ROW_GAP, TASK_ROW_HEIGHT, TOOLBAR_GAP,
+    TOOLBAR_HEIGHT, ToolbarButton, control_state_for, localized_page_header_title, nav_page_to_id,
+    strings_for, theme_footer_icon, theme_footer_label,
 };
-use crate::state::{ConfirmAction, FeedbackBanner, NavPage, ScopeFilter, StateFilter, UiState};
+use crate::state::{
+    ConfirmAction, FeedbackBanner, NavPage, PENDING_OP_RELOAD, ScopeFilter, ShimsViewTab,
+    StateFilter, UiState,
+};
 use crate::updater::localized_banner_labels;
 
 /// 构造 `pengj-env` Variant A 分组 [`NavigationShell`]（分组间插入 `opacity: 0.0` 纯留白分隔项）。
@@ -493,7 +496,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 buttons.push(ToolbarButton {
                     rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
                     label: String::from(s.action_refresh),
-                    active: true,
+                    active: false,
                     danger: false,
                     icon: Some(FluentIcon::Refresh),
                     is_toggle: false,
@@ -539,6 +542,17 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 false,
                 HitAction::PreviewEnv,
             );
+            push_left(
+                &mut buttons,
+                &mut x,
+                s.env_import_yaml,
+                138.0,
+                false,
+                false,
+                Some(FluentIcon::FileText),
+                false,
+                HitAction::OpenLegacyYamlModal,
+            );
             let sync_action = ConfirmAction::ApplyEnvSync {
                 scope: state.env_scope,
             };
@@ -552,7 +566,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     } else {
                         String::from(s.env_sync_button)
                     },
-                    active: true,
+                    active: false,
                     danger: confirm,
                     icon: Some(FluentIcon::Sync),
                     is_toggle: false,
@@ -562,6 +576,25 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             }
         }
         NavPage::Shims => {
+            push_segment(
+                &mut buttons,
+                &mut x,
+                6,
+                &[
+                    (
+                        s.shims_tab_scan,
+                        92.0,
+                        state.shims_view_tab == ShimsViewTab::ScanScores,
+                        HitAction::SetShimsViewTab(ShimsViewTab::ScanScores),
+                    ),
+                    (
+                        s.shims_tab_diff,
+                        88.0,
+                        state.shims_view_tab == ShimsViewTab::SyncDiff,
+                        HitAction::SetShimsViewTab(ShimsViewTab::SyncDiff),
+                    ),
+                ],
+            );
             push_left(
                 &mut buttons,
                 &mut x,
@@ -594,7 +627,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     } else {
                         String::from(s.shims_apply_sync)
                     },
-                    active: true,
+                    active: false,
                     danger: confirm,
                     icon: Some(FluentIcon::Sync),
                     is_toggle: false,
@@ -609,7 +642,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut x,
                 s.config_validate,
                 134.0,
-                true,
+                false,
                 false,
                 Some(FluentIcon::Check),
                 false,
@@ -618,13 +651,24 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                "Repo Status",
+                s.repo_title,
                 112.0,
                 false,
                 false,
                 Some(FluentIcon::Refresh),
                 false,
                 HitAction::RefreshRepoStatus,
+            );
+            push_left(
+                &mut buttons,
+                &mut x,
+                s.repo_bind,
+                104.0,
+                false,
+                false,
+                Some(FluentIcon::Cloud),
+                false,
+                HitAction::OpenRepoBindModal,
             );
             push_left(
                 &mut buttons,
@@ -638,15 +682,6 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::PreviewRepoPull,
             );
 
-            let push_action = ConfirmAction::PushRepo {
-                commit_message: state
-                    .repo_push_modal
-                    .as_ref()
-                    .map_or_else(
-                        || String::from(pengj_env_core::repo_sync::DEFAULT_PUSH_COMMIT_MESSAGE),
-                        |m| m.commit_message.clone(),
-                    ),
-            };
             let push_confirm = matches!(state.pending_confirm, Some(ConfirmAction::PushRepo { .. }));
             let pull_confirm = state.pending_confirm == Some(ConfirmAction::PullRepo);
             let mut rx = right_edge;
@@ -656,12 +691,12 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, push_w, TOOLBAR_HEIGHT),
                     label: String::from(s.repo_push),
-                    active: push_confirm,
+                    active: false,
                     danger: push_confirm,
                     icon: Some(FluentIcon::Upload),
                     is_toggle: false,
                     segment_group: None,
-                    action: HitAction::RequestConfirm(push_action),
+                    action: HitAction::OpenRepoPushModal,
                 });
                 rx -= gap;
             }
@@ -671,7 +706,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, pull_w, TOOLBAR_HEIGHT),
                     label: String::from(s.repo_pull),
-                    active: true,
+                    active: false,
                     danger: pull_confirm,
                     icon: Some(FluentIcon::Download),
                     is_toggle: false,
@@ -706,6 +741,37 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     ),
                 ],
             );
+            push_segment(
+                &mut buttons,
+                &mut x,
+                7,
+                &[
+                    (
+                        s.bootstrap_install,
+                        60.0,
+                        state.bootstrap_preview_op == BootstrapOperation::Install,
+                        HitAction::SetBootstrapPreviewOp(BootstrapOperation::Install),
+                    ),
+                    (
+                        s.bootstrap_uninstall,
+                        72.0,
+                        state.bootstrap_preview_op == BootstrapOperation::Uninstall,
+                        HitAction::SetBootstrapPreviewOp(BootstrapOperation::Uninstall),
+                    ),
+                    (
+                        s.bootstrap_start,
+                        54.0,
+                        state.bootstrap_preview_op == BootstrapOperation::Start,
+                        HitAction::SetBootstrapPreviewOp(BootstrapOperation::Start),
+                    ),
+                    (
+                        s.bootstrap_stop,
+                        52.0,
+                        state.bootstrap_preview_op == BootstrapOperation::Stop,
+                        HitAction::SetBootstrapPreviewOp(BootstrapOperation::Stop),
+                    ),
+                ],
+            );
             push_left(
                 &mut buttons,
                 &mut x,
@@ -716,7 +782,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 Some(FluentIcon::Eye),
                 false,
                 HitAction::PreviewBootstrap {
-                    op: BootstrapOperation::Install,
+                    op: state.bootstrap_preview_op,
                 },
             );
 
@@ -745,7 +811,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, stop_w, TOOLBAR_HEIGHT),
                     label: String::from(s.bootstrap_stop),
-                    active: state.pending_confirm == Some(stop_action.clone()),
+                    active: false,
                     danger: true,
                     icon: None,
                     is_toggle: false,
@@ -760,7 +826,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, un_w, TOOLBAR_HEIGHT),
                     label: String::from(s.bootstrap_uninstall),
-                    active: state.pending_confirm == Some(uninstall_action.clone()),
+                    active: false,
                     danger: true,
                     icon: None,
                     is_toggle: false,
@@ -775,7 +841,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, start_w, TOOLBAR_HEIGHT),
                     label: String::from(s.bootstrap_start),
-                    active: true,
+                    active: false,
                     danger: false,
                     icon: None,
                     is_toggle: false,
@@ -790,7 +856,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 buttons.push(ToolbarButton {
                     rect: Rect::new(rx, y, in_w, TOOLBAR_HEIGHT),
                     label: String::from(s.bootstrap_install),
-                    active: state.pending_confirm == Some(install_action.clone()),
+                    active: false,
                     danger: false,
                     icon: None,
                     is_toggle: false,
@@ -803,9 +869,9 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                s.system_check_update,
+                "Check Updates",
                 130.0,
-                true,
+                false,
                 false,
                 Some(FluentIcon::Refresh),
                 false,
@@ -984,63 +1050,169 @@ pub fn compute_content_hit_targets_with_scroll(
         });
     }
 
-    if state.page == NavPage::Tasks {
-        let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
-        let top = list_rect.origin.y;
-        let bottom = list_rect.origin.y + list_rect.size.y;
-        for (idx, task) in state.visible_tasks().iter().enumerate() {
-            let row_y =
-                list_rect.origin.y - scroll_y.max(0.0) + (idx as f32) * (TASK_ROW_HEIGHT + ROW_GAP);
-            let row_rect = Rect::new(
-                list_rect.origin.x,
-                row_y,
-                list_rect.size.x.max(240.0),
-                TASK_ROW_HEIGHT,
-            );
-            if row_rect.origin.y + row_rect.size.y < top {
-                continue;
-            }
-            if row_rect.origin.y > bottom {
-                break;
-            }
-            targets.push(HitTarget {
-                rect: row_rect,
-                action: HitAction::SelectTask(task.name.clone()),
-            });
-
-            let show_elevated = task.privilege == PrivilegeLevel::Elevated && state.service_online();
-            let action_rects = compute_task_row_action_rects(row_rect, show_elevated);
-            targets.push(HitTarget {
-                rect: action_rects.details_rect,
-                action: HitAction::OpenTaskDetail {
-                    name: task.name.clone(),
-                    scope: task.scope,
-                },
-            });
-
-            if state.controls_enabled() {
-                if let Some(elev_rect) = action_rects.elevated_rect {
-                    targets.push(HitTarget {
-                        rect: elev_rect,
-                        action: HitAction::LaunchElevated(task.name.clone()),
-                    });
+    match state.page {
+        NavPage::Tasks => {
+            let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
+            let top = list_rect.origin.y;
+            let bottom = list_rect.origin.y + list_rect.size.y;
+            for (idx, task) in state.visible_tasks().iter().enumerate() {
+                let row_y = list_rect.origin.y - scroll_y.max(0.0)
+                    + (idx as f32) * (TASK_ROW_HEIGHT + ROW_GAP);
+                let row_rect = Rect::new(
+                    list_rect.origin.x,
+                    row_y,
+                    list_rect.size.x.max(240.0),
+                    TASK_ROW_HEIGHT,
+                );
+                if row_rect.origin.y + row_rect.size.y < top {
+                    continue;
+                }
+                if row_rect.origin.y > bottom {
+                    break;
                 }
                 targets.push(HitTarget {
-                    rect: action_rects.primary_rect,
-                    action: HitAction::RestartTask {
+                    rect: row_rect,
+                    action: HitAction::SelectTask(task.name.clone()),
+                });
+
+                let show_elevated =
+                    task.privilege == PrivilegeLevel::Elevated && state.service_online();
+                let action_rects = compute_task_row_action_rects(row_rect, show_elevated);
+                targets.push(HitTarget {
+                    rect: action_rects.details_rect,
+                    action: HitAction::OpenTaskDetail {
                         name: task.name.clone(),
                         scope: task.scope,
                     },
                 });
+
+                if state.controls_enabled() {
+                    if let Some(elev_rect) = action_rects.elevated_rect {
+                        targets.push(HitTarget {
+                            rect: elev_rect,
+                            action: HitAction::LaunchElevated(task.name.clone()),
+                        });
+                    }
+                    targets.push(HitTarget {
+                        rect: action_rects.primary_rect,
+                        action: HitAction::RestartTask {
+                            name: task.name.clone(),
+                            scope: task.scope,
+                        },
+                    });
+                    targets.push(HitTarget {
+                        rect: action_rects.stop_rect,
+                        action: HitAction::RequestConfirm(ConfirmAction::StopTask {
+                            task: task.name.clone(),
+                            scope: task.scope,
+                        }),
+                    });
+                }
+            }
+        }
+        NavPage::Logs => {
+            let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
+            let header_rect = Rect::new(
+                list_rect.origin.x,
+                list_rect.origin.y,
+                list_rect.size.x.max(240.0),
+                44.0,
+            );
+            targets.push(HitTarget {
+                rect: header_rect,
+                action: HitAction::CycleTask(1),
+            });
+            if !state.log_query.is_empty() {
+                let search_rect = Rect::new(
+                    list_rect.origin.x,
+                    header_rect.origin.y + header_rect.size.y + 8.0,
+                    list_rect.size.x.max(240.0),
+                    40.0,
+                );
                 targets.push(HitTarget {
-                    rect: action_rects.stop_rect,
-                    action: HitAction::RequestConfirm(ConfirmAction::StopTask {
-                        task: task.name.clone(),
-                        scope: task.scope,
-                    }),
+                    rect: search_rect,
+                    action: HitAction::ClearLogQuery,
                 });
             }
         }
+        NavPage::Env => {
+            let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
+            let top_card = Rect::new(
+                list_rect.origin.x,
+                list_rect.origin.y - scroll_y.max(0.0),
+                list_rect.size.x.max(240.0),
+                48.0,
+            );
+            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
+                targets.push(HitTarget {
+                    rect: top_card,
+                    action: HitAction::OpenLegacyYamlModal,
+                });
+            }
+        }
+        NavPage::Shims => {
+            let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
+            let top_card = Rect::new(
+                list_rect.origin.x,
+                list_rect.origin.y - scroll_y.max(0.0),
+                list_rect.size.x.max(240.0),
+                48.0,
+            );
+            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
+                targets.push(HitTarget {
+                    rect: top_card,
+                    action: HitAction::ScanShims,
+                });
+            }
+        }
+        NavPage::Config => {
+            let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
+            let top_card = Rect::new(
+                list_rect.origin.x,
+                list_rect.origin.y - scroll_y.max(0.0),
+                list_rect.size.x.max(240.0),
+                48.0,
+            );
+            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
+                targets.push(HitTarget {
+                    rect: top_card,
+                    action: HitAction::OpenRepoBindModal,
+                });
+            }
+        }
+        NavPage::Bootstrap => {
+            let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
+            let top_card = Rect::new(
+                list_rect.origin.x,
+                list_rect.origin.y - scroll_y.max(0.0),
+                list_rect.size.x.max(240.0),
+                48.0,
+            );
+            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
+                targets.push(HitTarget {
+                    rect: top_card,
+                    action: HitAction::PreviewBootstrap {
+                        op: state.bootstrap_preview_op,
+                    },
+                });
+            }
+        }
+        NavPage::System => {
+            let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
+            let top_card = Rect::new(
+                list_rect.origin.x,
+                list_rect.origin.y - scroll_y.max(0.0),
+                list_rect.size.x.max(240.0),
+                48.0,
+            );
+            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
+                targets.push(HitTarget {
+                    rect: top_card,
+                    action: HitAction::CopyDiagnostics,
+                });
+            }
+        }
+        NavPage::Settings => {}
     }
 
     targets
@@ -1150,7 +1322,7 @@ pub fn draw_with_navigation_and_scroll(
     );
 
     if let Some(reload_rect) = content_layout.reload_rect {
-        let busy = state.is_op_pending("reload");
+        let busy = state.is_op_pending(PENDING_OP_RELOAD);
         let reload_btn = ButtonDesc::label(s.tasks_action_reload)
             .variant(ButtonVariant::Primary)
             .size(ButtonSize::Md)
@@ -1357,9 +1529,8 @@ fn draw_toolbar_buttons(
         let btn = &buttons[idx];
         let node_id = NODE_TOOLBAR_BASE + idx as u64;
         if btn.is_toggle {
-            let toggle = ToggleButtonDesc::new(btn.rect, &btn.label);
-            let mut st = ToggleButtonState::new();
-            st.toggled = btn.active;
+            let toggle = ToggleButtonDesc::new(btn.rect, &btn.label, btn.active);
+            let st = ToggleButtonState::new(btn.active);
             canvas.emit_widget(
                 node_id,
                 &toggle,
@@ -1410,15 +1581,11 @@ fn draw_segmented_group(
         (last.origin.x + last.size.x - first.origin.x).max(60.0),
         first.size.y,
     );
-    let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+    let label_refs: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
     let selected = items.iter().position(|i| i.active).unwrap_or(0);
-    let seg = SegmentedDesc::new(group_rect, labels);
+    let seg = SegmentedDesc::new(group_rect, &label_refs);
     let st = SegmentedState::new(selected);
-    let mut ctrl = control_state_for(group_rect, cursor_pos, false, false);
-    if let Some(pos) = cursor_pos {
-        ctrl.focused = false;
-        let _ = pos;
-    }
+    let ctrl = control_state_for(group_rect, cursor_pos, false, false);
     canvas.emit_widget(
         NODE_SEGMENT_BASE + u64::from(group_id),
         &seg,

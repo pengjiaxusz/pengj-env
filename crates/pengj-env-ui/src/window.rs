@@ -18,6 +18,7 @@ use unbound_app::{
     AppContext as RuntimeAppContext, AppEvent, AppKey, Application, DirtyFlags, EventOutcome,
     LayoutQuery, ScaleOsdFrame, ViewBuilder,
 };
+use unbound_platform::clipboard::{ClipboardProvider, SystemClipboard};
 use unbound_platform::window::WindowConfig;
 use unbound_ui::app::{AppIcon, MotionPolicy, StartupHandle, WakeHandle};
 use unbound_ui::canvas::UiCanvas;
@@ -40,20 +41,31 @@ use crate::client::{
     AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
     EnvSyncPreviewView, RepoStatusView, RepoSyncView, ScopeConnectionState, ShimsPreviewView,
 };
+use crate::i18n::strings_for;
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
     HitAction, NAV_ID_THEME, NODE_ALERTS_MODAL_CLOSE, NODE_ALERTS_MODAL_SCRIM,
     NODE_CONFIRM_CANCEL, NODE_CONFIRM_OK, NODE_DETAIL_DRAWER_CLOSE, NODE_DETAIL_DRAWER_SCRIM,
-    PengjEnvSettingsView, build_navigation_shell, build_settings_canvas_view,
-    compute_content_layout, draw_aggregated_alerts_declarative, draw_confirm_dialog_declarative,
-    draw_page_modals_slot, draw_task_detail_drawer_declarative, draw_with_navigation_and_scroll,
-    id_to_nav_page, sync_navigation_shell,
+    NODE_REPO_BIND_MODAL_CANCEL, NODE_REPO_BIND_MODAL_SUBMIT, NODE_REPO_PUSH_MODAL_CANCEL,
+    NODE_REPO_PUSH_MODAL_PREVIEW, NODE_REPO_PUSH_MODAL_SUBMIT, NODE_YAML_MODAL_CANCEL,
+    NODE_YAML_MODAL_CONVERT, NODE_YAML_MODAL_COPY, PengjEnvSettingsView, build_navigation_shell,
+    build_settings_canvas_view, compute_content_layout, draw_aggregated_alerts_declarative,
+    draw_confirm_dialog_declarative, draw_page_modals_slot, draw_task_detail_drawer_declarative,
+    draw_with_navigation_and_scroll, id_to_nav_page, sync_navigation_shell,
 };
 use crate::state::{
-    ConfirmAction, FeedbackBanner, NavPage, UiAction, UiState, clone_settings_store, reduce,
+    ConfirmAction, FeedbackBanner, NavPage, PENDING_OP_RELOAD, UiAction, UiState,
+    clone_settings_store, pending_op_bootstrap_key, pending_op_elevated_key,
+    pending_op_restart_key, pending_op_shutdown_key, pending_op_stop_key, reduce,
     set_store_theme_preference, store_backdrop_preference,
 };
 use crate::updater::{BannerActionOutcome, PengjEnvUpdater, open_external_url};
+
+/// 将文本写入操作系统剪贴板。
+fn copy_to_system_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard = SystemClipboard::new();
+    clipboard.write_text(text).map_err(|err| err.to_string())
+}
 
 /// 桌面端模块化设置持久化文件名（位于 `pengj-env` 配置目录下）。
 pub const UI_SETTINGS_FILE_NAME: &str = "ui-settings.json";
@@ -110,6 +122,9 @@ enum WorkerUpdate {
     RepoStatus(RepoStatusView),
     RepoPreview(RepoSyncView),
     Feedback(FeedbackBanner),
+    EndPendingOp(String),
+    ServiceFeedback(String),
+    LegacyYamlPreview(Result<String, String>),
 }
 
 /// UI 线程发往后台工作线程的异步指令。
@@ -171,7 +186,16 @@ enum WorkerCommand {
     },
     PushRepo {
         dry_run: bool,
+        commit_message: String,
         log_limit: usize,
+    },
+    ImportLegacyYaml {
+        yaml: String,
+    },
+    BindRepo {
+        target: String,
+        branch: Option<String>,
+        dry_run: bool,
     },
 }
 
@@ -663,7 +687,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     }
 
     fn execute_confirmed_action(&mut self, action: ConfirmAction) {
-        let op_key = action.target_label();
+        let op_key = action.pending_op_key();
         reduce(&mut self.state, UiAction::BeginPendingOp(op_key));
         reduce(&mut self.state, UiAction::SetPendingConfirm(None));
         match action {
@@ -706,16 +730,17 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     log_limit: self.state.log_limit,
                 });
             }
-            ConfirmAction::PushRepo { .. } => {
+            ConfirmAction::PushRepo { commit_message } => {
                 self.dispatch_worker_command(WorkerCommand::PushRepo {
                     dry_run: false,
+                    commit_message,
                     log_limit: self.state.log_limit,
                 });
             }
         }
     }
 
-    /// 处理声明式模态确认框、任务详情抽屉与聚合告警弹窗上的按钮/遮罩点击事件。
+    /// 处理声明式模态确认框、任务详情抽屉、聚合告警弹窗与业务弹窗上的按钮/遮罩点击事件。
     pub fn handle_declarative_node_click(&mut self, node: u64) -> bool {
         match node {
             NODE_CONFIRM_CANCEL => {
@@ -735,6 +760,96 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             NODE_ALERTS_MODAL_CLOSE | NODE_ALERTS_MODAL_SCRIM => {
                 if self.state.aggregated_alerts_open {
                     reduce(&mut self.state, UiAction::ToggleAggregatedAlerts);
+                }
+                true
+            }
+            NODE_YAML_MODAL_CANCEL => {
+                reduce(&mut self.state, UiAction::CloseLegacyYamlModal);
+                true
+            }
+            NODE_YAML_MODAL_CONVERT => {
+                if let Some(modal) = &self.state.legacy_yaml_modal {
+                    let yaml = modal.yaml_input.clone();
+                    self.dispatch_worker_command(WorkerCommand::ImportLegacyYaml { yaml });
+                }
+                true
+            }
+            NODE_YAML_MODAL_COPY => {
+                if let Some(modal) = &self.state.legacy_yaml_modal
+                    && let Some(toml) = modal.preview_toml.clone()
+                {
+                    let copied_label = strings_for(&self.state).action_copied;
+                    match copy_to_system_clipboard(&toml) {
+                        Ok(()) => reduce(
+                            &mut self.state,
+                            UiAction::SetFeedback(FeedbackBanner::Info(String::from(copied_label))),
+                        ),
+                        Err(err) => reduce(
+                            &mut self.state,
+                            UiAction::SetFeedback(FeedbackBanner::Error(err)),
+                        ),
+                    }
+                }
+                true
+            }
+            NODE_REPO_BIND_MODAL_CANCEL => {
+                reduce(&mut self.state, UiAction::CloseRepoBindModal);
+                true
+            }
+            NODE_REPO_BIND_MODAL_SUBMIT => {
+                if let Some(modal) = self.state.repo_bind_modal.clone() {
+                    let target = modal.target.trim().to_string();
+                    if target.is_empty() {
+                        reduce(
+                            &mut self.state,
+                            UiAction::SetRepoBindError(Some(String::from(
+                                "Repository target is required",
+                            ))),
+                        );
+                    } else {
+                        let branch = {
+                            let trimmed = modal.branch.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            }
+                        };
+                        reduce(&mut self.state, UiAction::SetRepoBindError(None));
+                        self.dispatch_worker_command(WorkerCommand::BindRepo {
+                            target,
+                            branch,
+                            dry_run: modal.dry_run,
+                        });
+                    }
+                }
+                true
+            }
+            NODE_REPO_PUSH_MODAL_CANCEL => {
+                reduce(&mut self.state, UiAction::CloseRepoPushModal);
+                true
+            }
+            NODE_REPO_PUSH_MODAL_PREVIEW => {
+                if let Some(modal) = self.state.repo_push_modal.clone() {
+                    reduce(&mut self.state, UiAction::SetRepoPushError(None));
+                    self.dispatch_worker_command(WorkerCommand::PushRepo {
+                        dry_run: true,
+                        commit_message: modal.commit_message,
+                        log_limit: self.state.log_limit,
+                    });
+                }
+                true
+            }
+            NODE_REPO_PUSH_MODAL_SUBMIT => {
+                if let Some(modal) = self.state.repo_push_modal.clone() {
+                    let msg = modal.commit_message.trim().to_string();
+                    reduce(&mut self.state, UiAction::CloseRepoPushModal);
+                    reduce(
+                        &mut self.state,
+                        UiAction::SetPendingConfirm(Some(ConfirmAction::PushRepo {
+                            commit_message: msg,
+                        })),
+                    );
                 }
                 true
             }
@@ -766,6 +881,91 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
         if self.state.repo_push_modal.is_some() {
             reduce(&mut self.state, UiAction::CloseRepoPushModal);
+            return true;
+        }
+        false
+    }
+
+    /// 将字符输入路由至当前激活的业务弹窗文本字段（旧 YAML 导入 / Repo Bind / Repo Push）。
+    pub fn handle_modal_text_input(&mut self, text: &str) -> bool {
+        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        if let Some(modal) = self.state.legacy_yaml_modal.clone() {
+            let mut next = modal.yaml_input;
+            next.push_str(&filtered);
+            reduce(&mut self.state, UiAction::UpdateLegacyYamlInput(next));
+            return true;
+        }
+        if let Some(modal) = self.state.repo_bind_modal.clone() {
+            let mut target = modal.target;
+            target.push_str(&filtered);
+            reduce(
+                &mut self.state,
+                UiAction::UpdateRepoBindModal {
+                    target,
+                    branch: modal.branch,
+                    dry_run: modal.dry_run,
+                },
+            );
+            return true;
+        }
+        if let Some(modal) = self.state.repo_push_modal.clone() {
+            let mut commit_message = modal.commit_message;
+            commit_message.push_str(&filtered);
+            reduce(
+                &mut self.state,
+                UiAction::UpdateRepoPushModal {
+                    commit_message,
+                    dry_run: modal.dry_run,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    /// 将退格键路由至当前激活的业务弹窗文本字段。
+    pub fn handle_modal_backspace(&mut self) -> bool {
+        if let Some(modal) = self.state.legacy_yaml_modal.clone() {
+            if modal.yaml_input.is_empty() {
+                return false;
+            }
+            let mut next = modal.yaml_input;
+            next.pop();
+            reduce(&mut self.state, UiAction::UpdateLegacyYamlInput(next));
+            return true;
+        }
+        if let Some(modal) = self.state.repo_bind_modal.clone() {
+            if modal.target.is_empty() {
+                return false;
+            }
+            let mut target = modal.target;
+            target.pop();
+            reduce(
+                &mut self.state,
+                UiAction::UpdateRepoBindModal {
+                    target,
+                    branch: modal.branch,
+                    dry_run: modal.dry_run,
+                },
+            );
+            return true;
+        }
+        if let Some(modal) = self.state.repo_push_modal.clone() {
+            if modal.commit_message.is_empty() {
+                return false;
+            }
+            let mut commit_message = modal.commit_message;
+            commit_message.pop();
+            reduce(
+                &mut self.state,
+                UiAction::UpdateRepoPushModal {
+                    commit_message,
+                    dry_run: modal.dry_run,
+                },
+            );
             return true;
         }
         false
@@ -815,7 +1015,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         {
             return false;
         }
-        let next = (self.content_scroll_y - delta_y * 40.0).max(0.0);
+        let next = (self.content_scroll_y + delta_y * 40.0).max(0.0);
         if (next - self.content_scroll_y).abs() > f32::EPSILON {
             self.content_scroll_y = next;
             true
@@ -850,6 +1050,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 self.sync_settings_to_state_and_ctx(true, ctx);
             }
             HitAction::ReloadAll => {
+                reduce(
+                    &mut self.state,
+                    UiAction::BeginPendingOp(String::from(PENDING_OP_RELOAD)),
+                );
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::Reload {
                     agent_online: self.state.agent_connection == ScopeConnectionState::Online,
@@ -882,12 +1086,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 if self.state.pending_confirm.as_ref() == Some(&confirm) {
                     self.execute_confirmed_action(confirm);
                 } else {
-                    let prompt = confirm.prompt_label();
                     reduce(&mut self.state, UiAction::SetPendingConfirm(Some(confirm)));
-                    reduce(
-                        &mut self.state,
-                        UiAction::SetFeedback(FeedbackBanner::Info(prompt)),
-                    );
                 }
                 if let Some(c) = ctx {
                     c.invalidate();
@@ -932,14 +1131,20 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     c.invalidate();
                 }
             }
+            HitAction::ClearLogQuery => {
+                reduce(&mut self.state, UiAction::SetLogQuery(String::new()));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
             HitAction::CopyVisibleLogs => {
-                let count = self.state.filtered_logs().len();
-                reduce(
-                    &mut self.state,
-                    UiAction::SetFeedback(FeedbackBanner::Info(format!(
-                        "Copied {count} visible log line(s)"
-                    ))),
-                );
+                let text = self.state.filtered_logs().join("\n");
+                let copied_label = strings_for(&self.state).action_copied;
+                let banner = match copy_to_system_clipboard(&text) {
+                    Ok(()) => FeedbackBanner::Info(String::from(copied_label)),
+                    Err(err) => FeedbackBanner::Error(err),
+                };
+                reduce(&mut self.state, UiAction::SetFeedback(banner));
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
@@ -976,6 +1181,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 self.fetch_selected_task_logs();
             }
             HitAction::RestartTask { name, scope } => {
+                reduce(
+                    &mut self.state,
+                    UiAction::BeginPendingOp(pending_op_restart_key(&name, scope)),
+                );
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::RestartTask {
                     name,
@@ -984,6 +1193,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 });
             }
             HitAction::StopTask { name, scope } => {
+                reduce(
+                    &mut self.state,
+                    UiAction::BeginPendingOp(pending_op_stop_key(&name, scope)),
+                );
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::StopTask {
                     name,
@@ -992,6 +1205,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 });
             }
             HitAction::LaunchElevated(name) => {
+                reduce(
+                    &mut self.state,
+                    UiAction::BeginPendingOp(pending_op_elevated_key(&name)),
+                );
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::LaunchElevated {
                     name,
@@ -1014,6 +1231,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             }
             HitAction::SetBootstrapMode(mode) => {
                 reduce(&mut self.state, UiAction::SetBootstrapMode(mode));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::SetBootstrapPreviewOp(op) => {
+                reduce(&mut self.state, UiAction::SetBootstrapPreviewOp(op));
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
@@ -1093,6 +1316,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     scope: self.state.env_scope,
                 });
             }
+            HitAction::ToggleEnvExpanded(key) => {
+                reduce(&mut self.state, UiAction::ToggleEnvExpanded(key));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
             HitAction::ScanShims => {
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::ScanShims);
@@ -1100,6 +1329,67 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             HitAction::PreviewShims => {
                 reduce(&mut self.state, UiAction::SetPendingConfirm(None));
                 self.dispatch_worker_command(WorkerCommand::SyncShims { dry_run: true });
+            }
+            HitAction::SetShimsViewTab(tab) => {
+                reduce(&mut self.state, UiAction::SetShimsViewTab(tab));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::SetShimsActionFilter(filter) => {
+                reduce(&mut self.state, UiAction::SetShimsActionFilter(filter));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::ToggleShimsExpanded(key) => {
+                reduce(&mut self.state, UiAction::ToggleShimsExpanded(key));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::OpenLegacyYamlModal => {
+                reduce(&mut self.state, UiAction::OpenLegacyYamlModal);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::OpenRepoBindModal => {
+                reduce(&mut self.state, UiAction::OpenRepoBindModal);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::OpenRepoPushModal => {
+                reduce(&mut self.state, UiAction::OpenRepoPushModal);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::CopyText { text, feedback } => {
+                let banner = match copy_to_system_clipboard(&text) {
+                    Ok(()) => FeedbackBanner::Info(feedback),
+                    Err(err) => FeedbackBanner::Error(err),
+                };
+                reduce(&mut self.state, UiAction::SetFeedback(banner));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::OpenDirectory(path) => {
+                open_external_url(&path);
+            }
+            HitAction::CopyDiagnostics => {
+                let summary = self.state.build_diagnostic_summary();
+                let copied_label = strings_for(&self.state).action_copied;
+                let banner = match copy_to_system_clipboard(&summary) {
+                    Ok(()) => FeedbackBanner::Info(String::from(copied_label)),
+                    Err(err) => FeedbackBanner::Error(err),
+                };
+                reduce(&mut self.state, UiAction::SetFeedback(banner));
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
             }
         }
     }
@@ -1138,6 +1428,15 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
                 WorkerUpdate::Feedback(banner) => {
                     reduce(&mut self.state, UiAction::SetFeedback(banner));
+                }
+                WorkerUpdate::EndPendingOp(op_key) => {
+                    reduce(&mut self.state, UiAction::EndPendingOp(op_key));
+                }
+                WorkerUpdate::ServiceFeedback(msg) => {
+                    reduce(&mut self.state, UiAction::RecordServiceFeedback(msg));
+                }
+                WorkerUpdate::LegacyYamlPreview(result) => {
+                    reduce(&mut self.state, UiAction::SetLegacyYamlPreview(result));
                 }
             }
         }
@@ -1232,9 +1531,24 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         log_limit,
                     }) => {
                         let banner = match client.restart_task(&name, scope) {
-                            Ok(msg) => FeedbackBanner::Info(msg),
-                            Err(err) => FeedbackBanner::Error(err),
+                            Ok(msg) => {
+                                if scope == RuntimeScope::System {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                }
+                                FeedbackBanner::Info(msg)
+                            }
+                            Err(err) => {
+                                if scope == RuntimeScope::System {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                }
+                                FeedbackBanner::Error(err)
+                            }
                         };
+                        let _ = updates_tx.send(WorkerUpdate::EndPendingOp(
+                            pending_op_restart_key(&name, scope),
+                        ));
                         let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
                         push_refresh(Some(name), log_limit);
                     }
@@ -1244,17 +1558,42 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         log_limit,
                     }) => {
                         let banner = match client.stop_task(&name, scope) {
-                            Ok(msg) => FeedbackBanner::Info(msg),
-                            Err(err) => FeedbackBanner::Error(err),
+                            Ok(msg) => {
+                                if scope == RuntimeScope::System {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                }
+                                FeedbackBanner::Info(msg)
+                            }
+                            Err(err) => {
+                                if scope == RuntimeScope::System {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                }
+                                FeedbackBanner::Error(err)
+                            }
                         };
+                        let _ = updates_tx.send(WorkerUpdate::EndPendingOp(pending_op_stop_key(
+                            &name, scope,
+                        )));
                         let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
                         push_refresh(Some(name), log_limit);
                     }
                     Ok(WorkerCommand::LaunchElevated { name, log_limit }) => {
                         let banner = match client.launch_elevated(&name) {
-                            Ok(msg) => FeedbackBanner::Info(msg),
-                            Err(err) => FeedbackBanner::Error(err),
+                            Ok(msg) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                FeedbackBanner::Info(msg)
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                FeedbackBanner::Error(err)
+                            }
                         };
+                        let _ = updates_tx
+                            .send(WorkerUpdate::EndPendingOp(pending_op_elevated_key(&name)));
                         let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
                         push_refresh(Some(name), log_limit);
                     }
@@ -1274,10 +1613,20 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         }
                         if failed.is_none() && service_online {
                             match client.reload(RuntimeScope::System) {
-                                Ok(msg) => messages.push(msg),
-                                Err(err) => failed = Some(err),
+                                Ok(msg) => {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                    messages.push(msg);
+                                }
+                                Err(err) => {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                    failed = Some(err);
+                                }
                             }
                         }
+                        let _ = updates_tx
+                            .send(WorkerUpdate::EndPendingOp(String::from(PENDING_OP_RELOAD)));
                         if let Some(err) = failed {
                             let _ =
                                 updates_tx.send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
@@ -1302,9 +1651,23 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                     }
                     Ok(WorkerCommand::Shutdown { scope, log_limit }) => {
                         let banner = match client.shutdown(scope) {
-                            Ok(msg) => FeedbackBanner::Info(msg),
-                            Err(err) => FeedbackBanner::Error(err),
+                            Ok(msg) => {
+                                if scope == RuntimeScope::System {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                }
+                                FeedbackBanner::Info(msg)
+                            }
+                            Err(err) => {
+                                if scope == RuntimeScope::System {
+                                    let _ = updates_tx
+                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                }
+                                FeedbackBanner::Error(err)
+                            }
                         };
+                        let _ = updates_tx
+                            .send(WorkerUpdate::EndPendingOp(pending_op_shutdown_key(scope)));
                         let _ = updates_tx.send(WorkerUpdate::Feedback(banner));
                         push_refresh(None, log_limit);
                     }
@@ -1329,7 +1692,13 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         dry_run,
                         log_limit,
                     }) => {
-                        match client.run_bootstrap(op, mode, dry_run) {
+                        let result = client.run_bootstrap(op, mode, dry_run);
+                        if !dry_run {
+                            let _ = updates_tx.send(WorkerUpdate::EndPendingOp(
+                                pending_op_bootstrap_key(op, mode),
+                            ));
+                        }
+                        match result {
                             Ok(preview) => {
                                 let suffix = if dry_run { "preview" } else { "completed" };
                                 let label = format!(
@@ -1367,7 +1736,10 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         wake.wake();
                     }
                     Ok(WorkerCommand::ApplyEnv { scope }) => {
-                        match client.apply_env_sync(scope) {
+                        let result = client.apply_env_sync(scope);
+                        let _ = updates_tx
+                            .send(WorkerUpdate::EndPendingOp(format!("env_apply:{scope:?}")));
+                        match result {
                             Ok(preview) => {
                                 let msg = preview.summary.clone();
                                 let _ = updates_tx.send(WorkerUpdate::EnvPreview(preview));
@@ -1397,7 +1769,12 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         wake.wake();
                     }
                     Ok(WorkerCommand::SyncShims { dry_run }) => {
-                        match client.sync_shims(dry_run) {
+                        let result = client.sync_shims(dry_run);
+                        if !dry_run {
+                            let _ = updates_tx
+                                .send(WorkerUpdate::EndPendingOp(String::from("shims_apply")));
+                        }
+                        match result {
                             Ok(preview) => {
                                 let msg = preview.summary.clone();
                                 let _ = updates_tx.send(WorkerUpdate::ShimsPreview(preview));
@@ -1419,7 +1796,12 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         wake.wake();
                     }
                     Ok(WorkerCommand::PullRepo { dry_run, log_limit }) => {
-                        match client.pull_repo(dry_run) {
+                        let result = client.pull_repo(dry_run);
+                        if !dry_run {
+                            let _ = updates_tx
+                                .send(WorkerUpdate::EndPendingOp(String::from("repo_pull")));
+                        }
+                        match result {
                             Ok(preview) => {
                                 let msg = preview.summary.clone();
                                 let _ = updates_tx.send(WorkerUpdate::RepoPreview(preview));
@@ -1436,8 +1818,17 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         }
                         wake.wake();
                     }
-                    Ok(WorkerCommand::PushRepo { dry_run, log_limit }) => {
-                        match client.push_repo(dry_run) {
+                    Ok(WorkerCommand::PushRepo {
+                        dry_run,
+                        commit_message,
+                        log_limit,
+                    }) => {
+                        let result = client.push_repo_with_message(dry_run, &commit_message);
+                        if !dry_run {
+                            let _ = updates_tx
+                                .send(WorkerUpdate::EndPendingOp(String::from("repo_push")));
+                        }
+                        match result {
                             Ok(preview) => {
                                 let msg = preview.summary.clone();
                                 let _ = updates_tx.send(WorkerUpdate::RepoPreview(preview));
@@ -1446,6 +1837,30 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                                 if !dry_run {
                                     push_refresh(None, log_limit);
                                 }
+                            }
+                            Err(err) => {
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Error(err)));
+                            }
+                        }
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::ImportLegacyYaml { yaml }) => {
+                        let result = client.import_legacy_yaml(&yaml);
+                        let _ = updates_tx.send(WorkerUpdate::LegacyYamlPreview(result));
+                        wake.wake();
+                    }
+                    Ok(WorkerCommand::BindRepo {
+                        target,
+                        branch,
+                        dry_run,
+                    }) => {
+                        match client.bind_repo(&target, branch.as_deref(), dry_run) {
+                            Ok(preview) => {
+                                let msg = preview.summary.clone();
+                                let _ = updates_tx.send(WorkerUpdate::RepoPreview(preview));
+                                let _ = updates_tx
+                                    .send(WorkerUpdate::Feedback(FeedbackBanner::Info(msg)));
                             }
                             Err(err) => {
                                 let _ = updates_tx
@@ -1711,15 +2126,19 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
                 key: AppKey::Backspace,
                 pressed: true,
                 ..
-            } if !on_settings && self.facade.app().state().page == NavPage::Logs => {
-                if self.facade.app_mut().handle_logs_backspace() {
+            } if !on_settings => {
+                if self.facade.app_mut().handle_modal_backspace()
+                    || (self.facade.app().state().page == NavPage::Logs
+                        && self.facade.app_mut().handle_logs_backspace())
+                {
                     return EventOutcome::stopping(DirtyFlags::ALL);
                 }
             }
-            AppEvent::Text { text }
-                if !on_settings && self.facade.app().state().page == NavPage::Logs =>
-            {
-                if self.facade.app_mut().handle_logs_text_input(text) {
+            AppEvent::Text { text } if !on_settings => {
+                if self.facade.app_mut().handle_modal_text_input(text)
+                    || (self.facade.app().state().page == NavPage::Logs
+                        && self.facade.app_mut().handle_logs_text_input(text))
+                {
                     return EventOutcome::stopping(DirtyFlags::ALL);
                 }
             }

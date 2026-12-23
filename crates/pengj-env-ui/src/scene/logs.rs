@@ -23,7 +23,7 @@ use crate::state::UiState;
 pub fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
     let s = strings_for(state);
     let lines = state.filtered_logs();
-    let selected = state.selected_task.as_deref().unwrap_or("<none>");
+    let selected = state.selected_task.as_deref().unwrap_or(s.value_not_loaded);
 
     let header_rect = Rect::new(
         body_rect.origin.x,
@@ -59,7 +59,7 @@ pub fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_
     let search_text = if state.log_query.is_empty() {
         String::from(s.logs_search_placeholder)
     } else {
-        format!("Filter: {}", state.log_query)
+        format!("{}: {}", s.logs_search_placeholder, state.log_query)
     };
     let search_card = SettingsCardDesc::new(search_rect, search_text)
         .with_icon(FluentIcon::Search)

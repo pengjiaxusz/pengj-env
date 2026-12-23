@@ -212,7 +212,55 @@ pub enum ConfirmAction {
     },
 }
 
+/// 异步忙碌锁（`pending_ops`）全局重载键。
+pub const PENDING_OP_RELOAD: &str = "reload";
+
+/// 构造任务重启/启动/恢复操作的统一忙碌锁键。
+#[must_use]
+pub fn pending_op_restart_key(name: &str, scope: RuntimeScope) -> String {
+    format!("restart:{name}:{scope:?}")
+}
+
+/// 构造任务停止操作的统一忙碌锁键。
+#[must_use]
+pub fn pending_op_stop_key(name: &str, scope: RuntimeScope) -> String {
+    format!("stop:{name}:{scope:?}")
+}
+
+/// 构造提权启动操作的统一忙碌锁键。
+#[must_use]
+pub fn pending_op_elevated_key(name: &str) -> String {
+    format!("elevated:{name}")
+}
+
+/// 构造控制面停止操作的统一忙碌锁键。
+#[must_use]
+pub fn pending_op_shutdown_key(scope: RuntimeScope) -> String {
+    format!("shutdown:{scope:?}")
+}
+
+/// 构造开机引导操作的统一忙碌锁键。
+#[must_use]
+pub fn pending_op_bootstrap_key(op: BootstrapOperation, mode: BootstrapMode) -> String {
+    format!("bootstrap:{}:{}", op.as_str(), mode.as_str())
+}
+
 impl ConfirmAction {
+    /// 返回与 `pending_ops` 读写完全一致的统一异步操作锁键。
+    #[must_use]
+    pub fn pending_op_key(&self) -> String {
+        match self {
+            Self::StopTask { task, scope } => pending_op_stop_key(task, *scope),
+            Self::ShutdownAgent => pending_op_shutdown_key(RuntimeScope::User),
+            Self::ShutdownService => pending_op_shutdown_key(RuntimeScope::System),
+            Self::ApplyEnvSync { scope } => format!("env_apply:{scope:?}"),
+            Self::ApplyShimsSync => String::from("shims_apply"),
+            Self::PullRepo => String::from("repo_pull"),
+            Self::PushRepo { .. } => String::from("repo_push"),
+            Self::Bootstrap { op, mode } => pending_op_bootstrap_key(*op, *mode),
+        }
+    }
+
     /// 返回受操作影响的对象名称，供模态确认框显式展示。
     #[must_use]
     pub fn target_label(&self) -> String {
@@ -329,6 +377,8 @@ pub struct UiState {
     pub bootstrap_steps: Vec<BootstrapStepView>,
     pub bootstrap_step_count: usize,
     pub bootstrap_mode: BootstrapMode,
+    /// 当前选中用于 Dry-Run 预览的 Bootstrap 操作类型（Install/Uninstall/Start/Stop）。
+    pub bootstrap_preview_op: BootstrapOperation,
     pub bootstrap_status: Option<BootstrapStatusReport>,
     pub bootstrap_preview: Option<BootstrapPreviewView>,
     pub doctor: DoctorSummary,
@@ -397,6 +447,7 @@ impl Clone for UiState {
             bootstrap_steps: self.bootstrap_steps.clone(),
             bootstrap_step_count: self.bootstrap_step_count,
             bootstrap_mode: self.bootstrap_mode,
+            bootstrap_preview_op: self.bootstrap_preview_op,
             bootstrap_status: self.bootstrap_status.clone(),
             bootstrap_preview: self.bootstrap_preview.clone(),
             doctor: self.doctor.clone(),
@@ -455,6 +506,7 @@ impl Default for UiState {
             bootstrap_steps: Vec::new(),
             bootstrap_step_count: 0,
             bootstrap_mode: BootstrapMode::User,
+            bootstrap_preview_op: BootstrapOperation::Install,
             bootstrap_status: None,
             bootstrap_preview: None,
             doctor: DoctorSummary {
@@ -509,6 +561,7 @@ pub enum UiAction {
     SetLogsErrorsOnly(bool),
     SetLogLimit(usize),
     SetBootstrapMode(BootstrapMode),
+    SetBootstrapPreviewOp(BootstrapOperation),
     ApplyStatus(Box<AggregatedStatus>),
     ApplyLogs {
         task: String,
@@ -631,6 +684,9 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         UiAction::SetBootstrapMode(mode) => {
             state.bootstrap_mode = mode;
             state.pending_confirm = None;
+        }
+        UiAction::SetBootstrapPreviewOp(op) => {
+            state.bootstrap_preview_op = op;
         }
         UiAction::ApplyStatus(status) => {
             let status = *status;

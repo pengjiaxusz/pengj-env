@@ -55,7 +55,7 @@ pub fn build_confirm_alert_dialog(state: &UiState, confirm: &ConfirmAction) -> S
         confirm.prompt_label(),
         s.confirm_dialog_hint
     );
-    let op_key = confirm.target_label();
+    let op_key = confirm.pending_op_key();
     let busy = state.is_op_pending(&op_key);
     let confirm_label = if busy { s.action_busy } else { s.action_confirm };
 
@@ -85,12 +85,12 @@ pub fn draw_confirm_dialog_declarative(view: &mut ViewBuilder<'_>, state: &UiSta
 /// 汇总当前需要关注的全局告警条目（供顶部聚合条与详情弹窗共享）。
 #[must_use]
 pub fn collect_aggregated_alerts(state: &UiState) -> Vec<String> {
+    let s = strings_for(state);
     let mut alerts = Vec::new();
     if let Some(err) = state.config_overview.validation_error.as_deref() {
-        alerts.push(format!("Config validation: {err}"));
+        alerts.push(format!("{}: {err}", s.config_validate));
     }
     if state.repo_status.local_toml_exists && !state.repo_status.local_toml_ignored {
-        let s = strings_for(state);
         alerts.push(String::from(s.repo_local_toml_risk));
     }
     for task in &state.tasks {
@@ -99,7 +99,7 @@ pub fn collect_aggregated_alerts(state: &UiState) -> Vec<String> {
             pengj_env_core::supervisor::TaskState::CircuitOpen
                 | pengj_env_core::supervisor::TaskState::Failed
         ) {
-            alerts.push(format!("Task `{}`: {:?}", task.name, task.state));
+            alerts.push(format!("{} `{}`: {:?}", s.nav_tasks, task.name, task.state));
         }
     }
     alerts
@@ -112,13 +112,13 @@ pub fn draw_aggregated_alerts_declarative(view: &mut ViewBuilder<'_>, state: &Ui
     }
     let s = strings_for(state);
     let alerts = collect_aggregated_alerts(state);
-    let modal = StandardModal::new(NODE_ALERTS_MODAL, ModalSizePreset::Medium)
+    let modal = StandardModal::new(NODE_ALERTS_MODAL, ModalSizePreset::Md)
         .escape_dismissible(true);
     let _ = view.modal(modal, |m| {
         let body_desc = RawNodeDesc::container()
             .column()
             .gap(10.0)
-            .width(Dim::fill());
+            .width(Dim::percent(100.0));
         m.container(mix_key(NODE_ALERTS_MODAL, 1), body_desc, |col| {
             col.text_primary(
                 mix_key(NODE_ALERTS_MODAL, 2),
@@ -185,13 +185,13 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
     let mut rendered = false;
 
     if let Some(yaml_state) = state.legacy_yaml_modal.as_ref() {
-        let modal = StandardModal::new(NODE_YAML_MODAL, ModalSizePreset::Large)
+        let modal = StandardModal::new(NODE_YAML_MODAL, ModalSizePreset::Lg)
             .escape_dismissible(true);
         let _ = view.modal(modal, |m| {
             let body_desc = RawNodeDesc::container()
                 .column()
                 .gap(10.0)
-                .width(Dim::fill());
+                .width(Dim::percent(100.0));
             m.container(mix_key(NODE_YAML_MODAL, 1), body_desc, |col| {
                 col.text_primary(
                     mix_key(NODE_YAML_MODAL, 2),
@@ -200,7 +200,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     600,
                 );
                 let input = TextInputDesc::new(Rect::ZERO)
-                    .with_label(s.env_import_yaml)
+                    .with_accessible_name(s.env_import_yaml)
                     .with_value(&yaml_state.input)
                     .with_validation(if yaml_state.error.is_some() {
                         ValidationState::Error
@@ -214,7 +214,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     col.alert(mix_key(NODE_YAML_MODAL, 4), alert);
                 }
                 if let Some(toml_out) = yaml_state.preview_toml.as_deref() {
-                    col.text_primary_wrap(
+                    col.text_primary(
                         mix_key(NODE_YAML_MODAL, 5),
                         toml_out,
                         typography::font_size::BODY,
@@ -222,7 +222,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     );
                 }
 
-                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::fill());
+                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::percent(100.0));
                 col.container(mix_key(NODE_YAML_MODAL, 6), row_desc, |row| {
                     row.button(
                         NODE_YAML_MODAL_CANCEL,
@@ -251,13 +251,13 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
     }
 
     if let Some(bind_state) = state.repo_bind_modal.as_ref() {
-        let modal = StandardModal::new(NODE_REPO_BIND_MODAL, ModalSizePreset::Medium)
+        let modal = StandardModal::new(NODE_REPO_BIND_MODAL, ModalSizePreset::Md)
             .escape_dismissible(true);
         let _ = view.modal(modal, |m| {
             let body_desc = RawNodeDesc::container()
                 .column()
                 .gap(10.0)
-                .width(Dim::fill());
+                .width(Dim::percent(100.0));
             m.container(mix_key(NODE_REPO_BIND_MODAL, 1), body_desc, |col| {
                 col.text_primary(
                     mix_key(NODE_REPO_BIND_MODAL, 2),
@@ -266,7 +266,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     600,
                 );
                 let target_input = TextInputDesc::new(Rect::ZERO)
-                    .with_label(s.repo_title)
+                    .with_accessible_name(s.repo_title)
                     .with_placeholder(s.repo_bind_url_placeholder)
                     .with_value(&bind_state.target)
                     .with_validation(if bind_state.error.is_some() {
@@ -277,7 +277,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                 col.text_input_fill(mix_key(NODE_REPO_BIND_MODAL, 3), target_input);
 
                 let branch_input = TextInputDesc::new(Rect::ZERO)
-                    .with_label(s.repo_bind_branch_label)
+                    .with_accessible_name(s.repo_bind_branch_label)
                     .with_value(&bind_state.branch);
                 col.text_input_fill(mix_key(NODE_REPO_BIND_MODAL, 4), branch_input);
 
@@ -291,7 +291,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     col.alert(mix_key(NODE_REPO_BIND_MODAL, 5), alert);
                 }
 
-                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::fill());
+                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::percent(100.0));
                 col.container(mix_key(NODE_REPO_BIND_MODAL, 6), row_desc, |row| {
                     row.button(
                         NODE_REPO_BIND_MODAL_CANCEL,
@@ -316,13 +316,13 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
     }
 
     if let Some(push_state) = state.repo_push_modal.as_ref() {
-        let modal = StandardModal::new(NODE_REPO_PUSH_MODAL, ModalSizePreset::Medium)
+        let modal = StandardModal::new(NODE_REPO_PUSH_MODAL, ModalSizePreset::Md)
             .escape_dismissible(true);
         let _ = view.modal(modal, |m| {
             let body_desc = RawNodeDesc::container()
                 .column()
                 .gap(10.0)
-                .width(Dim::fill());
+                .width(Dim::percent(100.0));
             m.container(mix_key(NODE_REPO_PUSH_MODAL, 1), body_desc, |col| {
                 col.text_primary(
                     mix_key(NODE_REPO_PUSH_MODAL, 2),
@@ -347,7 +347,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     );
                 }
                 let msg_input = TextInputDesc::new(Rect::ZERO)
-                    .with_label(s.repo_push_message_label)
+                    .with_accessible_name(s.repo_push_message_label)
                     .with_value(&push_state.commit_message)
                     .with_validation(if push_state.error.is_some() {
                         ValidationState::Error
@@ -361,7 +361,7 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     col.alert(mix_key(NODE_REPO_PUSH_MODAL, 6), alert);
                 }
 
-                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::fill());
+                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::percent(100.0));
                 col.container(mix_key(NODE_REPO_PUSH_MODAL, 7), row_desc, |row| {
                     row.button(
                         NODE_REPO_PUSH_MODAL_CANCEL,

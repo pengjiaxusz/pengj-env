@@ -27,7 +27,7 @@ use crate::scene::{
     NODE_TASK_ACTION_BASE, NODE_TASK_BADGE_BASE, NODE_TASK_CARD_BASE, ROW_GAP, TASK_ROW_HEIGHT,
     control_state_for, strings_for,
 };
-use crate::state::UiState;
+use crate::state::{UiState, pending_op_restart_key, pending_op_stop_key};
 
 /// 构造单个受管任务的行内操作按钮槽位矩形（供绘制与命中检测共享）。
 #[derive(Debug, Clone, Copy)]
@@ -207,8 +207,8 @@ pub fn draw_tasks_page(
         }
 
         let action_base = NODE_TASK_ACTION_BASE + (idx as u64) * 4;
-        let busy_restart = state.is_op_pending(&format!("restart:{}:{:?}", task.name, task.scope));
-        let busy_stop = state.is_op_pending(&format!("stop:{}:{:?}", task.name, task.scope));
+        let busy_restart = state.is_op_pending(&pending_op_restart_key(&task.name, task.scope));
+        let busy_stop = state.is_op_pending(&pending_op_stop_key(&task.name, task.scope));
 
         // 详情按钮（只读，离线亦可打开）
         let details_btn = ButtonDesc::label(s.action_details)
@@ -224,7 +224,7 @@ pub fn draw_tasks_page(
 
         // 提权启动按钮（仅限 Elevated 任务且 Service 在线）
         if let Some(elev_rect) = action_rects.elevated_rect {
-            let elev_btn = ButtonDesc::label("Elevated")
+            let elev_btn = ButtonDesc::label(s.tasks_action_elevated)
                 .variant(ButtonVariant::Secondary)
                 .size(ButtonSize::Sm)
                 .shell_icon(FluentIcon::Shield);
@@ -344,7 +344,7 @@ pub fn draw_task_detail_drawer_declarative(view: &mut ViewBuilder<'_>, state: &U
             let root_desc = RawNodeDesc::container()
                 .column()
                 .gap(12.0)
-                .width(Dim::fill());
+                .width(Dim::percent(100.0));
             drawer.container(mix_key(NODE_DETAIL_DRAWER, 1), root_desc, |col| {
                 col.text_primary(
                     mix_key(NODE_DETAIL_DRAWER, 2),
@@ -364,7 +364,7 @@ pub fn draw_task_detail_drawer_declarative(view: &mut ViewBuilder<'_>, state: &U
                     let row_desc = RawNodeDesc::container()
                         .column()
                         .gap(2.0)
-                        .width(Dim::fill());
+                        .width(Dim::percent(100.0));
                     col.container(
                         mix_key(NODE_DETAIL_DRAWER, 10 + idx as u64),
                         row_desc,
