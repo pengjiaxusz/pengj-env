@@ -149,15 +149,13 @@ pub fn draw_tasks_page(
         } else {
             format!(" · {}", s.tasks_offline_hint)
         };
+        let privilege_suffix = match task.privilege {
+            PrivilegeLevel::Elevated => " · Elevated",
+            PrivilegeLevel::User => "",
+        };
         let description = format!(
-            "{:?} · {:?} · {:?} · PID {} · Restarts {} · {}{}",
-            task.kind,
-            task.scope,
-            task.privilege,
-            pid_str,
-            task.restart_count,
-            task.source_label,
-            offline_suffix
+            "{:?} · {:?}{privilege_suffix} · PID {} · Restarts {} · {}{}",
+            task.kind, task.scope, pid_str, task.restart_count, task.source_label, offline_suffix
         );
 
         let show_elevated = task.privilege == PrivilegeLevel::Elevated && state.service_online();
@@ -269,21 +267,22 @@ pub fn draw_tasks_page(
             &SpinnerState::default(),
         );
 
-        // 停止按钮（触发统一模态二次确认）
+        // 停止按钮（触发统一模态二次确认；离线或已停止时置灰降权，避免无意义的红框强调）
+        let stop_disabled = !online || busy_stop || task.state == TaskState::Stopped;
+        let stop_variant = if stop_disabled {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Danger
+        };
         let stop_btn = ButtonDesc::label(s.tasks_action_stop)
-            .variant(ButtonVariant::Danger)
+            .variant(stop_variant)
             .size(ButtonSize::Sm)
             .with_loading(busy_stop);
         canvas.emit_widget(
             action_base + 3,
             &stop_btn,
             action_rects.stop_rect,
-            control_state_for(
-                action_rects.stop_rect,
-                cursor_pos,
-                false,
-                !online || busy_stop,
-            ),
+            control_state_for(action_rects.stop_rect, cursor_pos, false, stop_disabled),
             &SpinnerState::default(),
         );
     }

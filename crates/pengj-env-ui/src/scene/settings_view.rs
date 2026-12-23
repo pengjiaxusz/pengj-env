@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use unbound_abi::{Dim, Edges, Position, RawNodeDesc};
+use unbound_abi::{Dim, Edges, RawNodeDesc};
 use unbound_app::{ViewBuilder, mix_key};
 use unbound_math::Color;
 use unbound_theme::{ThemeKind, typography};
@@ -178,17 +178,16 @@ impl PengjEnvSettingsView {
             locale: active_locale,
         };
 
-        let mut host_desc = RawNodeDesc::container()
+        // 使用绝对定位铺满视口，并通过左/上 padding 让出外层收折导航轨空间，确保零像素重叠。
+        let offset_left = body_rect.origin.x.max(0.0);
+        let offset_top = body_rect.origin.y.max(0.0);
+        let host_desc = RawNodeDesc::container()
             .row()
-            .width(Dim::px(body_rect.size.x.max(0.0)))
-            .height(Dim::px(body_rect.size.y.max(0.0)));
-        host_desc.position = Position::Absolute as u8;
-        host_desc.inset = Edges {
-            left: body_rect.origin.x,
-            top: body_rect.origin.y,
-            right: 0.0,
-            bottom: 0.0,
-        };
+            .width(Dim::percent(100.0))
+            .height(Dim::percent(100.0))
+            .absolute()
+            .inset(Edges::all(0.0))
+            .padding(Edges::ltrb(offset_left, offset_top, 0.0, 0.0));
 
         view.container(SETTINGS_VIEW_HOST_KEY, host_desc, |host| {
             let _ = host.settings_system(

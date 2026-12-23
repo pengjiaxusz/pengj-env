@@ -190,10 +190,12 @@ pub fn draw_config_page(
     // 6. 配置目录与状态目录（提供复制与打开标签，Gap #12）
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
+        let dir_action = format!("{} · {}", s.action_copy, s.action_open_dir);
         let card = SettingsCardDesc::new(rect, s.card_config_dir)
             .with_description(&state.config_overview.config_dir)
             .with_icon(FluentIcon::Folder)
-            .with_action_label(format!("{} · {}", s.action_copy, s.action_open_dir));
+            .with_trailing_width(180.0)
+            .with_action_label(dir_action);
         canvas.emit_widget(
             NODE_INFO_ROW_BASE + node_idx,
             &card,
@@ -207,10 +209,12 @@ pub fn draw_config_page(
 
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
+        let dir_action = format!("{} · {}", s.action_copy, s.action_open_dir);
         let card = SettingsCardDesc::new(rect, s.card_state_dir)
             .with_description(&state.config_overview.state_dir)
             .with_icon(FluentIcon::Drive)
-            .with_action_label(format!("{} · {}", s.action_copy, s.action_open_dir));
+            .with_trailing_width(180.0)
+            .with_action_label(dir_action);
         canvas.emit_widget(
             NODE_INFO_ROW_BASE + node_idx,
             &card,
@@ -250,14 +254,20 @@ pub fn draw_config_page(
                 } else {
                     item.source_label.clone()
                 };
+                let badge_label = if source != "-" {
+                    source.as_str()
+                } else {
+                    s.badge_read_only
+                };
                 let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
                 let card = SettingsCardDesc::new(rect, format!("#{} · {}", i + 1, item.name))
                     .with_description(format!(
-                        "{:?} · {:?} · {}: {deps} · {}: {source}",
-                        item.kind, item.scope, s.plan_header_after, s.plan_header_source
+                        "{:?} · {:?} · {}: {deps}",
+                        item.kind, item.scope, s.plan_header_after
                     ))
                     .with_icon(FluentIcon::Layers)
-                    .with_action_label(&item.fingerprint);
+                    .with_trailing_width(140.0)
+                    .with_action_label(badge_label);
                 canvas.emit_widget(
                     NODE_INFO_ROW_BASE + node_idx,
                     &card,

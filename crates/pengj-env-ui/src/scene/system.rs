@@ -96,8 +96,8 @@ pub fn draw_system_page(
     node_idx += 1;
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 2. Service 离线态排查引导（Gap #17）
-    if !state.service_online() {
+    // 2. Service 独离线态排查引导（当全局离线横幅已显示时不再重复发声，遵循单一发声层原则）
+    if !state.service_online() && !state.offline_fallback {
         let h = BANNER_HEIGHT + 12.0;
         if y + h >= top && y <= bottom {
             let rect = Rect::new(rest_rect.origin.x, y, width, h);
@@ -294,8 +294,8 @@ pub fn compute_system_hit_targets(
     }
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 2. Service 离线态排查引导
-    if !state.service_online() {
+    // 2. Service 独离线态排查引导（与绘制保持同源偏移）
+    if !state.service_online() && !state.offline_fallback {
         y += BANNER_HEIGHT + 12.0 + ROW_GAP;
     }
 

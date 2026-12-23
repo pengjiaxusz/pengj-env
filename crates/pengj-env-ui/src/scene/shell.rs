@@ -244,6 +244,26 @@ pub fn compute_content_layout(
     }
 }
 
+/// 按字符类型估算控件文案所需像素宽度（ASCII 约 7.6px，CJK/全角约 14px）。
+fn estimate_label_width(label: &str) -> f32 {
+    label
+        .chars()
+        .map(|ch| if ch.is_ascii() { 7.6 } else { 14.0 })
+        .sum::<f32>()
+        .ceil()
+}
+
+/// 按文案与可选图标计算按钮最小完整显示宽度，避免 `1120x720` 下截断为 `...`。
+fn button_width_for(label: &str, has_icon: bool, min_w: f32) -> f32 {
+    let icon_pad = if has_icon { 26.0 } else { 0.0 };
+    (estimate_label_width(label) + icon_pad + 28.0).max(min_w)
+}
+
+/// 按分段文案计算单个分段项最小完整显示宽度。
+fn segment_width_for(label: &str, min_w: f32) -> f32 {
+    (estimate_label_width(label) + 24.0).max(min_w)
+}
+
 /// 计算当前页面顶部工具栏的同源控件列表（全量适配 `#218` 的 `ConfirmAction` 枚举）。
 #[must_use]
 pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<ToolbarButton> {
@@ -312,19 +332,19 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &[
                     (
                         s.filter_all,
-                        52.0,
+                        segment_width_for(s.filter_all, 52.0),
                         state.scope_filter == ScopeFilter::All,
                         HitAction::SetScopeFilter(ScopeFilter::All),
                     ),
                     (
                         s.filter_user,
-                        56.0,
+                        segment_width_for(s.filter_user, 58.0),
                         state.scope_filter == ScopeFilter::User,
                         HitAction::SetScopeFilter(ScopeFilter::User),
                     ),
                     (
                         s.filter_system,
-                        68.0,
+                        segment_width_for(s.filter_system, 76.0),
                         state.scope_filter == ScopeFilter::System,
                         HitAction::SetScopeFilter(ScopeFilter::System),
                     ),
@@ -337,19 +357,19 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &[
                     (
                         s.filter_all,
-                        52.0,
+                        segment_width_for(s.filter_all, 52.0),
                         state.state_filter == StateFilter::All,
                         HitAction::SetStateFilter(StateFilter::All),
                     ),
                     (
                         s.filter_running,
-                        60.0,
+                        segment_width_for(s.filter_running, 78.0),
                         state.state_filter == StateFilter::Running,
                         HitAction::SetStateFilter(StateFilter::Running),
                     ),
                     (
                         s.filter_attention,
-                        68.0,
+                        segment_width_for(s.filter_attention, 92.0),
                         state.state_filter == StateFilter::Attention,
                         HitAction::SetStateFilter(StateFilter::Attention),
                     ),
@@ -358,7 +378,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
 
             let mut rx = right_edge;
             if state.service_online() {
-                let w = 118.0;
+                let w = button_width_for(s.action_stop_service, true, 128.0);
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
@@ -375,7 +395,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 }
             }
             if state.agent_online() {
-                let w = 114.0;
+                let w = button_width_for(s.action_stop_agent, true, 124.0);
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
@@ -389,14 +409,15 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                         action: HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
                     });
                 }
-            } else {
-                let w = 132.0;
+            } else if !state.offline_fallback {
+                // 仅在顶部全局离线横幅未显示时展示工具栏启动按钮，严守单屏 Primary <= 1
+                let w = button_width_for(s.alert_start_agent, true, 168.0);
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
                         rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
                         label: String::from(s.alert_start_agent),
-                        active: true,
+                        active: false,
                         danger: false,
                         icon: Some(FluentIcon::Play),
                         is_toggle: false,
@@ -411,7 +432,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.action_prev,
-                68.0,
+                button_width_for(s.action_prev, true, 76.0),
                 false,
                 false,
                 Some(FluentIcon::ChevronLeft),
@@ -422,7 +443,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.action_next,
-                68.0,
+                button_width_for(s.action_next, true, 76.0),
                 false,
                 false,
                 Some(FluentIcon::ChevronRight),
@@ -454,15 +475,16 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     ),
                 ],
             );
+            let toggle_label = if state.logs_errors_only {
+                s.logs_errors_only
+            } else {
+                s.filter_all
+            };
             push_left(
                 &mut buttons,
                 &mut x,
-                if state.logs_errors_only {
-                    s.logs_errors_only
-                } else {
-                    s.filter_all
-                },
-                96.0,
+                toggle_label,
+                button_width_for(toggle_label, false, 64.0),
                 state.logs_errors_only,
                 false,
                 None,
@@ -473,7 +495,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.logs_copy_visible,
-                96.0,
+                button_width_for(s.logs_copy_visible, true, 110.0),
                 false,
                 false,
                 Some(FluentIcon::Copy),
@@ -484,14 +506,14 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.logs_clear_view,
-                92.0,
+                button_width_for(s.logs_clear_view, true, 116.0),
                 false,
                 false,
                 Some(FluentIcon::Delete),
                 false,
                 HitAction::ClearLogView,
             );
-            let w = 96.0;
+            let w = button_width_for(s.action_refresh, true, 102.0);
             if right_edge - w >= x + 8.0 {
                 buttons.push(ToolbarButton {
                     rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
@@ -513,19 +535,19 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &[
                     (
                         s.filter_all,
-                        52.0,
+                        segment_width_for(s.filter_all, 52.0),
                         state.env_scope == EnvScope::All,
                         HitAction::SetEnvScope(EnvScope::All),
                     ),
                     (
                         s.filter_user,
-                        58.0,
+                        segment_width_for(s.filter_user, 58.0),
                         state.env_scope == EnvScope::User,
                         HitAction::SetEnvScope(EnvScope::User),
                     ),
                     (
                         s.filter_system,
-                        70.0,
+                        segment_width_for(s.filter_system, 76.0),
                         state.env_scope == EnvScope::System,
                         HitAction::SetEnvScope(EnvScope::System),
                     ),
@@ -535,7 +557,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.env_preview_button,
-                118.0,
+                button_width_for(s.env_preview_button, true, 134.0),
                 false,
                 false,
                 Some(FluentIcon::Search),
@@ -546,7 +568,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.env_import_yaml,
-                138.0,
+                button_width_for(s.env_import_yaml, true, 182.0),
                 false,
                 false,
                 Some(FluentIcon::FileText),
@@ -557,15 +579,16 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 scope: state.env_scope,
             };
             let confirm = state.pending_confirm == Some(sync_action.clone());
-            let w = if confirm { 142.0 } else { 108.0 };
+            let sync_label = if confirm {
+                s.action_confirm
+            } else {
+                s.env_sync_button
+            };
+            let w = button_width_for(sync_label, true, if confirm { 142.0 } else { 122.0 });
             if right_edge - w >= x + 8.0 {
                 buttons.push(ToolbarButton {
                     rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
-                    label: if confirm {
-                        String::from(s.action_confirm)
-                    } else {
-                        String::from(s.env_sync_button)
-                    },
+                    label: String::from(sync_label),
                     active: false,
                     danger: confirm,
                     icon: Some(FluentIcon::Sync),
@@ -583,13 +606,13 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &[
                     (
                         s.shims_tab_scan,
-                        92.0,
+                        segment_width_for(s.shims_tab_scan, 102.0),
                         state.shims_view_tab == ShimsViewTab::ScanScores,
                         HitAction::SetShimsViewTab(ShimsViewTab::ScanScores),
                     ),
                     (
                         s.shims_tab_diff,
-                        88.0,
+                        segment_width_for(s.shims_tab_diff, 94.0),
                         state.shims_view_tab == ShimsViewTab::SyncDiff,
                         HitAction::SetShimsViewTab(ShimsViewTab::SyncDiff),
                     ),
@@ -599,7 +622,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.shims_scan_button,
-                108.0,
+                button_width_for(s.shims_scan_button, true, 114.0),
                 false,
                 false,
                 Some(FluentIcon::Search),
@@ -610,7 +633,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.shims_preview_sync,
-                122.0,
+                button_width_for(s.shims_preview_sync, true, 134.0),
                 false,
                 false,
                 Some(FluentIcon::Eye),
@@ -618,15 +641,16 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::PreviewShims,
             );
             let confirm = state.pending_confirm == Some(ConfirmAction::ApplyShimsSync);
-            let w = if confirm { 140.0 } else { 114.0 };
+            let sync_label = if confirm {
+                s.action_confirm
+            } else {
+                s.shims_apply_sync
+            };
+            let w = button_width_for(sync_label, true, if confirm { 140.0 } else { 122.0 });
             if right_edge - w >= x + 8.0 {
                 buttons.push(ToolbarButton {
                     rect: Rect::new(right_edge - w, y, w, TOOLBAR_HEIGHT),
-                    label: if confirm {
-                        String::from(s.action_confirm)
-                    } else {
-                        String::from(s.shims_apply_sync)
-                    },
+                    label: String::from(sync_label),
                     active: false,
                     danger: confirm,
                     icon: Some(FluentIcon::Sync),
@@ -641,7 +665,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.config_validate,
-                134.0,
+                button_width_for(s.config_validate, true, 146.0),
                 false,
                 false,
                 Some(FluentIcon::Check),
@@ -651,8 +675,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                s.repo_title,
-                112.0,
+                s.action_refresh,
+                button_width_for(s.action_refresh, true, 102.0),
                 false,
                 false,
                 Some(FluentIcon::Refresh),
@@ -663,7 +687,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.repo_bind,
-                104.0,
+                button_width_for(s.repo_bind, true, 114.0),
                 false,
                 false,
                 Some(FluentIcon::Cloud),
@@ -674,7 +698,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.repo_preview_pull,
-                118.0,
+                button_width_for(s.repo_preview_pull, true, 130.0),
                 false,
                 false,
                 Some(FluentIcon::Eye),
@@ -686,7 +710,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 matches!(state.pending_confirm, Some(ConfirmAction::PushRepo { .. }));
             let pull_confirm = state.pending_confirm == Some(ConfirmAction::PullRepo);
             let mut rx = right_edge;
-            let push_w = if push_confirm { 126.0 } else { 114.0 };
+            let push_w = button_width_for(s.repo_push, true, 140.0);
             if rx - push_w >= x + 8.0 {
                 rx -= push_w;
                 buttons.push(ToolbarButton {
@@ -701,7 +725,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 });
                 rx -= gap;
             }
-            let pull_w = if pull_confirm { 124.0 } else { 112.0 };
+            let pull_w = button_width_for(s.repo_pull, true, 138.0);
             if rx - pull_w >= x + 8.0 {
                 rx -= pull_w;
                 buttons.push(ToolbarButton {
@@ -724,19 +748,19 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &[
                     (
                         s.filter_user,
-                        54.0,
+                        segment_width_for(s.filter_user, 56.0),
                         state.bootstrap_mode == BootstrapMode::User,
                         HitAction::SetBootstrapMode(BootstrapMode::User),
                     ),
                     (
                         s.filter_system,
-                        66.0,
+                        segment_width_for(s.filter_system, 76.0),
                         state.bootstrap_mode == BootstrapMode::System,
                         HitAction::SetBootstrapMode(BootstrapMode::System),
                     ),
                     (
                         s.filter_both,
-                        54.0,
+                        segment_width_for(s.filter_both, 56.0),
                         state.bootstrap_mode == BootstrapMode::Both,
                         HitAction::SetBootstrapMode(BootstrapMode::Both),
                     ),
@@ -749,25 +773,25 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &[
                     (
                         s.bootstrap_install,
-                        60.0,
+                        segment_width_for(s.bootstrap_install, 68.0),
                         state.bootstrap_preview_op == BootstrapOperation::Install,
                         HitAction::SetBootstrapPreviewOp(BootstrapOperation::Install),
                     ),
                     (
                         s.bootstrap_uninstall,
-                        72.0,
+                        segment_width_for(s.bootstrap_uninstall, 88.0),
                         state.bootstrap_preview_op == BootstrapOperation::Uninstall,
                         HitAction::SetBootstrapPreviewOp(BootstrapOperation::Uninstall),
                     ),
                     (
                         s.bootstrap_start,
-                        54.0,
+                        segment_width_for(s.bootstrap_start, 60.0),
                         state.bootstrap_preview_op == BootstrapOperation::Start,
                         HitAction::SetBootstrapPreviewOp(BootstrapOperation::Start),
                     ),
                     (
                         s.bootstrap_stop,
-                        52.0,
+                        segment_width_for(s.bootstrap_stop, 58.0),
                         state.bootstrap_preview_op == BootstrapOperation::Stop,
                         HitAction::SetBootstrapPreviewOp(BootstrapOperation::Stop),
                     ),
@@ -777,7 +801,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.action_preview,
-                84.0,
+                button_width_for(s.action_preview, true, 96.0),
                 false,
                 false,
                 Some(FluentIcon::Eye),
@@ -791,52 +815,14 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 op: BootstrapOperation::Install,
                 mode: state.bootstrap_mode,
             };
-            let uninstall_action = ConfirmAction::Bootstrap {
-                op: BootstrapOperation::Uninstall,
-                mode: state.bootstrap_mode,
-            };
             let start_action = ConfirmAction::Bootstrap {
                 op: BootstrapOperation::Start,
                 mode: state.bootstrap_mode,
             };
-            let stop_action = ConfirmAction::Bootstrap {
-                op: BootstrapOperation::Stop,
-                mode: state.bootstrap_mode,
-            };
 
-            // 右侧物理隔离：高危组（Stop / Uninstall）与正向组（Start / Install）留出 20px 间距
+            // 顶部工具栏仅保留正向标准操作（Install / Start）；高危 Uninstall / Stop 已物理隔离至底部 Danger Zone。
             let mut rx = right_edge;
-            let stop_w = 68.0;
-            if rx - stop_w >= x + 6.0 {
-                rx -= stop_w;
-                buttons.push(ToolbarButton {
-                    rect: Rect::new(rx, y, stop_w, TOOLBAR_HEIGHT),
-                    label: String::from(s.bootstrap_stop),
-                    active: false,
-                    danger: true,
-                    icon: None,
-                    is_toggle: false,
-                    segment_group: None,
-                    action: HitAction::RequestConfirm(stop_action),
-                });
-                rx -= gap;
-            }
-            let un_w = 88.0;
-            if rx - un_w >= x + 6.0 {
-                rx -= un_w;
-                buttons.push(ToolbarButton {
-                    rect: Rect::new(rx, y, un_w, TOOLBAR_HEIGHT),
-                    label: String::from(s.bootstrap_uninstall),
-                    active: false,
-                    danger: true,
-                    icon: None,
-                    is_toggle: false,
-                    segment_group: None,
-                    action: HitAction::RequestConfirm(uninstall_action),
-                });
-                rx -= 20.0;
-            }
-            let start_w = 68.0;
+            let start_w = button_width_for(s.bootstrap_start, false, 68.0);
             if rx - start_w >= x + 6.0 {
                 rx -= start_w;
                 buttons.push(ToolbarButton {
@@ -851,7 +837,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 });
                 rx -= gap;
             }
-            let in_w = 74.0;
+            let in_w = button_width_for(s.bootstrap_install, false, 78.0);
             if rx - in_w >= x + 6.0 {
                 rx -= in_w;
                 buttons.push(ToolbarButton {
@@ -871,7 +857,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.system_check_update,
-                130.0,
+                button_width_for(s.system_check_update, true, 146.0),
                 false,
                 false,
                 Some(FluentIcon::Refresh),
@@ -882,7 +868,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 &mut buttons,
                 &mut x,
                 s.system_update_settings,
-                142.0,
+                button_width_for(s.system_update_settings, true, 152.0),
                 false,
                 false,
                 Some(FluentIcon::Settings),
@@ -892,7 +878,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
 
             let mut rx = right_edge;
             if state.service_online() {
-                let w = 122.0;
+                let w = button_width_for(s.action_stop_service, true, 128.0);
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
@@ -909,7 +895,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 }
             }
             if state.agent_online() {
-                let stop_w = 116.0;
+                let stop_w = button_width_for(s.action_stop_agent, true, 124.0);
                 if rx - stop_w >= x + 8.0 {
                     rx -= stop_w;
                     buttons.push(ToolbarButton {
@@ -924,7 +910,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     });
                     rx -= gap;
                 }
-                let reload_w = 132.0;
+                let reload_w = button_width_for(s.action_graceful_reload, true, 148.0);
                 if rx - reload_w >= x + 8.0 {
                     rx -= reload_w;
                     buttons.push(ToolbarButton {
@@ -938,14 +924,15 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                         action: HitAction::ReloadAll,
                     });
                 }
-            } else {
-                let w = 132.0;
+            } else if !state.offline_fallback {
+                // 仅在顶部全局离线横幅未显示时展示工具栏启动按钮，严守单屏 Primary <= 1
+                let w = button_width_for(s.alert_start_agent, true, 168.0);
                 if rx - w >= x + 8.0 {
                     rx -= w;
                     buttons.push(ToolbarButton {
                         rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
                         label: String::from(s.alert_start_agent),
-                        active: true,
+                        active: false,
                         danger: false,
                         icon: Some(FluentIcon::Play),
                         is_toggle: false,
@@ -995,6 +982,24 @@ pub fn compute_content_hit_targets_with_scroll(
         targets.push(HitTarget {
             rect: reload_rect,
             action: HitAction::ReloadAll,
+        });
+    }
+
+    // 单源离线告警横幅上的 Primary `Start local Agent` 按钮热区
+    if let Some(offline_rect) = content_layout.offline_banner_rect {
+        let copy_reserve = 36.0;
+        let btn_w = 136.0_f32.min((offline_rect.size.x * 0.4).max(96.0));
+        let btn_h = 30.0_f32.min((offline_rect.size.y - 8.0).max(20.0));
+        let btn_rect = Rect::new(
+            (offline_rect.origin.x + offline_rect.size.x - copy_reserve - btn_w)
+                .max(offline_rect.origin.x + 8.0),
+            offline_rect.origin.y + (offline_rect.size.y - btn_h) * 0.5,
+            btn_w,
+            btn_h,
+        );
+        targets.push(HitTarget {
+            rect: btn_rect,
+            action: HitAction::StartAgent,
         });
     }
 

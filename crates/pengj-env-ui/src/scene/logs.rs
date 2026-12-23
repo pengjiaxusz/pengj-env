@@ -142,7 +142,8 @@ pub fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_
         .with_buffer(Arc::clone(&state.log_buffer))
         .with_filter(filter)
         .with_search_query(state.log_query.clone())
-        .with_placeholder(s.logs_empty_message);
+        .with_placeholder(s.logs_empty_message)
+        .with_font_size(12.0);
     canvas.emit_widget(
         NODE_LOG_TERMINAL,
         &terminal,
