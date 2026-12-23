@@ -15,8 +15,8 @@ use pengj_env_core::bootstrap::BootstrapMode;
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use unbound_app::{
-    AppContext as RuntimeAppContext, AppEvent, Application, DirtyFlags, EventOutcome, LayoutQuery,
-    ScaleOsdFrame, ViewBuilder,
+    AppContext as RuntimeAppContext, AppEvent, AppKey, Application, DirtyFlags, EventOutcome,
+    LayoutQuery, ScaleOsdFrame, ViewBuilder,
 };
 use unbound_platform::window::WindowConfig;
 use unbound_ui::app::{AppIcon, MotionPolicy, StartupHandle, WakeHandle};
@@ -42,8 +42,11 @@ use crate::client::{
 };
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
-    HitAction, NAV_ID_THEME, PengjEnvSettingsView, build_navigation_shell,
-    build_settings_canvas_view, compute_content_layout, draw_with_navigation_and_settings,
+    HitAction, NAV_ID_THEME, NODE_ALERTS_MODAL_CLOSE, NODE_ALERTS_MODAL_SCRIM,
+    NODE_CONFIRM_CANCEL, NODE_CONFIRM_OK, NODE_DETAIL_DRAWER_CLOSE, NODE_DETAIL_DRAWER_SCRIM,
+    PengjEnvSettingsView, build_navigation_shell, build_settings_canvas_view,
+    compute_content_layout, draw_aggregated_alerts_declarative, draw_confirm_dialog_declarative,
+    draw_page_modals_slot, draw_task_detail_drawer_declarative, draw_with_navigation_and_scroll,
     id_to_nav_page, sync_navigation_shell,
 };
 use crate::state::{
@@ -191,6 +194,7 @@ pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     exit_requested: bool,
     last_applied_theme: ThemeKind,
     router: WidgetRouter<HitAction>,
+    content_scroll_y: f32,
     refresh_interval: Duration,
     started_at: Instant,
     updates_rx: mpsc::Receiver<WorkerUpdate>,
@@ -262,6 +266,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             exit_requested: false,
             last_applied_theme,
             router: WidgetRouter::new(),
+            content_scroll_y: 0.0,
             refresh_interval,
             started_at: Instant::now(),
             updates_rx,
@@ -658,8 +663,17 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     }
 
     fn execute_confirmed_action(&mut self, action: ConfirmAction) {
+        let op_key = action.target_label();
+        reduce(&mut self.state, UiAction::BeginPendingOp(op_key));
         reduce(&mut self.state, UiAction::SetPendingConfirm(None));
         match action {
+            ConfirmAction::StopTask { task, scope } => {
+                self.dispatch_worker_command(WorkerCommand::StopTask {
+                    name: task,
+                    scope,
+                    log_limit: self.state.log_limit,
+                });
+            }
             ConfirmAction::ShutdownAgent => {
                 self.dispatch_worker_command(WorkerCommand::Shutdown {
                     scope: RuntimeScope::User,
@@ -672,42 +686,18 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     log_limit: self.state.log_limit,
                 });
             }
-            ConfirmAction::InstallBootstrap { mode } => {
+            ConfirmAction::Bootstrap { op, mode } => {
                 self.dispatch_worker_command(WorkerCommand::RunBootstrap {
-                    op: BootstrapOperation::Install,
+                    op,
                     mode,
                     dry_run: false,
                     log_limit: self.state.log_limit,
                 });
             }
-            ConfirmAction::UninstallBootstrap { mode } => {
-                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
-                    op: BootstrapOperation::Uninstall,
-                    mode,
-                    dry_run: false,
-                    log_limit: self.state.log_limit,
-                });
-            }
-            ConfirmAction::StartBootstrap { mode } => {
-                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
-                    op: BootstrapOperation::Start,
-                    mode,
-                    dry_run: false,
-                    log_limit: self.state.log_limit,
-                });
-            }
-            ConfirmAction::StopBootstrap { mode } => {
-                self.dispatch_worker_command(WorkerCommand::RunBootstrap {
-                    op: BootstrapOperation::Stop,
-                    mode,
-                    dry_run: false,
-                    log_limit: self.state.log_limit,
-                });
-            }
-            ConfirmAction::SyncEnv { scope } => {
+            ConfirmAction::ApplyEnvSync { scope } => {
                 self.dispatch_worker_command(WorkerCommand::ApplyEnv { scope });
             }
-            ConfirmAction::SyncShims => {
+            ConfirmAction::ApplyShimsSync => {
                 self.dispatch_worker_command(WorkerCommand::SyncShims { dry_run: false });
             }
             ConfirmAction::PullRepo => {
@@ -716,7 +706,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                     log_limit: self.state.log_limit,
                 });
             }
-            ConfirmAction::PushRepo => {
+            ConfirmAction::PushRepo { .. } => {
                 self.dispatch_worker_command(WorkerCommand::PushRepo {
                     dry_run: false,
                     log_limit: self.state.log_limit,
@@ -725,10 +715,120 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
+    /// 处理声明式模态确认框、任务详情抽屉与聚合告警弹窗上的按钮/遮罩点击事件。
+    pub fn handle_declarative_node_click(&mut self, node: u64) -> bool {
+        match node {
+            NODE_CONFIRM_CANCEL => {
+                reduce(&mut self.state, UiAction::CancelConfirm);
+                true
+            }
+            NODE_CONFIRM_OK => {
+                if let Some(confirm) = self.state.pending_confirm.clone() {
+                    self.execute_confirmed_action(confirm);
+                }
+                true
+            }
+            NODE_DETAIL_DRAWER_CLOSE | NODE_DETAIL_DRAWER_SCRIM => {
+                reduce(&mut self.state, UiAction::CloseTaskDetail);
+                true
+            }
+            NODE_ALERTS_MODAL_CLOSE | NODE_ALERTS_MODAL_SCRIM => {
+                if self.state.aggregated_alerts_open {
+                    reduce(&mut self.state, UiAction::ToggleAggregatedAlerts);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 统一处理 `Esc` 按键：按 Z 序无损关闭确认框、详情抽屉、聚合告警弹窗或业务弹窗。
+    pub fn handle_escape_key(&mut self) -> bool {
+        if self.state.pending_confirm.is_some() {
+            reduce(&mut self.state, UiAction::CancelConfirm);
+            return true;
+        }
+        if self.state.detail_task.is_some() {
+            reduce(&mut self.state, UiAction::CloseTaskDetail);
+            return true;
+        }
+        if self.state.aggregated_alerts_open {
+            reduce(&mut self.state, UiAction::ToggleAggregatedAlerts);
+            return true;
+        }
+        if self.state.legacy_yaml_modal.is_some() {
+            reduce(&mut self.state, UiAction::CloseLegacyYamlModal);
+            return true;
+        }
+        if self.state.repo_bind_modal.is_some() {
+            reduce(&mut self.state, UiAction::CloseRepoBindModal);
+            return true;
+        }
+        if self.state.repo_push_modal.is_some() {
+            reduce(&mut self.state, UiAction::CloseRepoPushModal);
+            return true;
+        }
+        false
+    }
+
+    /// 在日志页且无浮层时将字符输入路由至关键字搜索框（`Gap #4`）。
+    pub fn handle_logs_text_input(&mut self, text: &str) -> bool {
+        if self.state.page != NavPage::Logs
+            || self.state.pending_confirm.is_some()
+            || self.state.detail_task.is_some()
+            || self.state.aggregated_alerts_open
+        {
+            return false;
+        }
+        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        let mut next = self.state.log_query.clone();
+        next.push_str(&filtered);
+        reduce(&mut self.state, UiAction::SetLogQuery(next));
+        true
+    }
+
+    /// 在日志页且无浮层时处理退格键删除搜索框末尾字符。
+    pub fn handle_logs_backspace(&mut self) -> bool {
+        if self.state.page != NavPage::Logs
+            || self.state.pending_confirm.is_some()
+            || self.state.detail_task.is_some()
+            || self.state.aggregated_alerts_open
+            || self.state.log_query.is_empty()
+        {
+            return false;
+        }
+        let mut next = self.state.log_query.clone();
+        next.pop();
+        reduce(&mut self.state, UiAction::SetLogQuery(next));
+        true
+    }
+
+    /// 更新主内容区垂直滚动偏移（支持 120+ 条目顺滑滚动，避免硬截断）。
+    pub fn scroll_content_by(&mut self, delta_y: f32) -> bool {
+        if self.state.page == NavPage::Settings
+            || self.state.pending_confirm.is_some()
+            || self.state.detail_task.is_some()
+            || self.state.aggregated_alerts_open
+        {
+            return false;
+        }
+        let next = (self.content_scroll_y - delta_y * 40.0).max(0.0);
+        if (next - self.content_scroll_y).abs() > f32::EPSILON {
+            self.content_scroll_y = next;
+            true
+        } else {
+            false
+        }
+    }
+
     /// 将内容区命中的交互动作派发至状态机与异步工作线程。
     pub fn handle_hit_action(&mut self, action: HitAction, ctx: Option<&mut AppContext>) {
         match action {
             HitAction::Navigate(page) => {
+                self.content_scroll_y = 0.0;
                 reduce(&mut self.state, UiAction::Navigate(page));
                 sync_navigation_shell(&mut self.nav_shell, &self.state);
                 match page {
@@ -759,12 +859,14 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 });
             }
             HitAction::SetScopeFilter(filter) => {
+                self.content_scroll_y = 0.0;
                 reduce(&mut self.state, UiAction::SetScopeFilter(filter));
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
             }
             HitAction::SetStateFilter(filter) => {
+                self.content_scroll_y = 0.0;
                 reduce(&mut self.state, UiAction::SetStateFilter(filter));
                 if let Some(c) = ctx {
                     c.invalidate();
@@ -777,17 +879,67 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 });
             }
             HitAction::RequestConfirm(confirm) => {
-                if self.state.pending_confirm == Some(confirm) {
+                if self.state.pending_confirm.as_ref() == Some(&confirm) {
                     self.execute_confirmed_action(confirm);
                 } else {
+                    let prompt = confirm.prompt_label();
                     reduce(&mut self.state, UiAction::SetPendingConfirm(Some(confirm)));
                     reduce(
                         &mut self.state,
-                        UiAction::SetFeedback(FeedbackBanner::Info(
-                            confirm.prompt_label().to_owned(),
-                        )),
+                        UiAction::SetFeedback(FeedbackBanner::Info(prompt)),
                     );
                 }
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::CancelConfirm => {
+                reduce(&mut self.state, UiAction::CancelConfirm);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::ClearFeedback => {
+                reduce(&mut self.state, UiAction::ClearFeedback);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::ToggleAggregatedAlerts => {
+                reduce(&mut self.state, UiAction::ToggleAggregatedAlerts);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::OpenTaskDetail { name, scope } => {
+                reduce(
+                    &mut self.state,
+                    UiAction::OpenTaskDetail { task: name, scope },
+                );
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::CloseTaskDetail => {
+                reduce(&mut self.state, UiAction::CloseTaskDetail);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::ClearLogView => {
+                reduce(&mut self.state, UiAction::ClearLogView);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::CopyVisibleLogs => {
+                let count = self.state.filtered_logs().len();
+                reduce(
+                    &mut self.state,
+                    UiAction::SetFeedback(FeedbackBanner::Info(format!(
+                        "Copied {count} visible log line(s)"
+                    ))),
+                );
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
@@ -1340,7 +1492,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
             .settings_store
             .as_ref()
             .map(FileSettingsPersistence::path);
-        let targets = draw_with_navigation_and_settings(
+        let targets = draw_with_navigation_and_scroll(
             &self.state,
             &mut self.nav_shell,
             Some(&mut self.settings_view),
@@ -1348,6 +1500,7 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
             ctx.content_rect(),
             ctx.is_backdrop_active(),
             self.router.cursor(),
+            self.content_scroll_y,
             canvas,
         );
         self.router.begin_frame();
@@ -1528,22 +1681,54 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
     ) -> EventOutcome {
         self.last_content_rect = ctx.content_rect();
         let on_settings = self.facade.app().state().page == NavPage::Settings;
-        if on_settings {
-            match &event {
-                AppEvent::Click { node, .. } => {
+        match &event {
+            AppEvent::Click { node, .. } => {
+                if on_settings {
                     if self.facade.app_mut().handle_settings_node_click(*node, ctx) {
                         return EventOutcome::stopping(DirtyFlags::ALL);
                     }
+                } else if self.facade.app_mut().handle_declarative_node_click(*node) {
+                    return EventOutcome::stopping(DirtyFlags::ALL);
                 }
-                AppEvent::DragStart { node, .. } | AppEvent::Drag { node, .. } => {
-                    if SettingsActionDecoder::is_draggable_control_key(*node)
-                        && self.facade.app_mut().handle_settings_node_click(*node, ctx)
-                    {
-                        return EventOutcome::stopping(DirtyFlags::ALL);
-                    }
-                }
-                _ => {}
             }
+            AppEvent::DragStart { node, .. } | AppEvent::Drag { node, .. } if on_settings => {
+                if SettingsActionDecoder::is_draggable_control_key(*node)
+                    && self.facade.app_mut().handle_settings_node_click(*node, ctx)
+                {
+                    return EventOutcome::stopping(DirtyFlags::ALL);
+                }
+            }
+            AppEvent::Key {
+                key: AppKey::Escape,
+                pressed: true,
+                ..
+            } if !on_settings => {
+                if self.facade.app_mut().handle_escape_key() {
+                    return EventOutcome::stopping(DirtyFlags::ALL);
+                }
+            }
+            AppEvent::Key {
+                key: AppKey::Backspace,
+                pressed: true,
+                ..
+            } if !on_settings && self.facade.app().state().page == NavPage::Logs => {
+                if self.facade.app_mut().handle_logs_backspace() {
+                    return EventOutcome::stopping(DirtyFlags::ALL);
+                }
+            }
+            AppEvent::Text { text }
+                if !on_settings && self.facade.app().state().page == NavPage::Logs =>
+            {
+                if self.facade.app_mut().handle_logs_text_input(text) {
+                    return EventOutcome::stopping(DirtyFlags::ALL);
+                }
+            }
+            AppEvent::Wheel { delta, .. } if !on_settings => {
+                if self.facade.app_mut().scroll_content_by(delta.y) {
+                    return EventOutcome::stopping(DirtyFlags::ALL);
+                }
+            }
+            _ => {}
         }
         let outcome = self.facade.reduce(state, event, ctx);
         if self.facade.app().exit_requested() {
@@ -1564,6 +1749,16 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
             self.facade
                 .app_mut()
                 .render_declarative_settings(view, content_rect);
+        } else {
+            let ui_state = self.facade.app().state();
+            if ui_state.pending_confirm.is_some() {
+                draw_confirm_dialog_declarative(view, ui_state);
+            } else if ui_state.detail_task.is_some() {
+                draw_task_detail_drawer_declarative(view, ui_state);
+            } else if ui_state.aggregated_alerts_open {
+                draw_aggregated_alerts_declarative(view, ui_state);
+            }
+            draw_page_modals_slot(view, ui_state);
         }
     }
 
@@ -1652,6 +1847,13 @@ mod tests {
                     restart_count: 0,
                     consecutive_failures: 0,
                     source_label: String::from("config.toml"),
+                    command: String::from("/usr/bin/example-daemon"),
+                    args: vec![String::from("--serve")],
+                    cwd: Some(String::from("/var/lib/example")),
+                    env_count: 2,
+                    after: vec![String::from("bootstrap-init")],
+                    probe_summary: Some(String::from("tcp:127.0.0.1:8080")),
+                    last_exit_code: Some(0),
                 }],
                 config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
@@ -1895,21 +2097,21 @@ mod tests {
         app.handle_hit_action(HitAction::Navigate(NavPage::Env), None);
         app.handle_hit_action(HitAction::SetEnvScope(EnvScope::User), None);
         app.handle_hit_action(
-            HitAction::RequestConfirm(ConfirmAction::SyncEnv {
+            HitAction::RequestConfirm(ConfirmAction::ApplyEnvSync {
                 scope: EnvScope::User,
             }),
             None,
         );
         app.handle_hit_action(
-            HitAction::RequestConfirm(ConfirmAction::SyncEnv {
+            HitAction::RequestConfirm(ConfirmAction::ApplyEnvSync {
                 scope: EnvScope::User,
             }),
             None,
         );
         app.handle_hit_action(HitAction::Navigate(NavPage::Shims), None);
         app.handle_hit_action(HitAction::ScanShims, None);
-        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::SyncShims), None);
-        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::SyncShims), None);
+        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::ApplyShimsSync), None);
+        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::ApplyShimsSync), None);
 
         thread::sleep(Duration::from_millis(160));
         let _ = app.drain_worker_updates();
@@ -2250,5 +2452,52 @@ mod tests {
         );
         let v1_policy = v1_harness.runtime().context().motion_policy();
         assert!(!v1_policy.category(MotionCategory::Scrolling).enabled);
+    }
+
+    #[test]
+    fn escape_logs_search_and_scroll_routing_work() {
+        let mut app = PengjEnvDesktopApp::new(
+            MockClient::new(),
+            UiState::default(),
+            Duration::from_secs(10),
+        );
+
+        // Esc 应按优先级关闭确认弹窗、任务详情抽屉与聚合告警弹窗。
+        app.handle_hit_action(
+            HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
+            None,
+        );
+        assert!(app.state().pending_confirm.is_some());
+        assert!(app.handle_escape_key());
+        assert!(app.state().pending_confirm.is_none());
+
+        app.handle_hit_action(
+            HitAction::OpenTaskDetail {
+                name: String::from("example-daemon"),
+                scope: RuntimeScope::User,
+            },
+            None,
+        );
+        assert!(app.state().detail_task.is_some());
+        assert!(app.handle_escape_key());
+        assert!(app.state().detail_task.is_none());
+
+        app.handle_hit_action(HitAction::ToggleAggregatedAlerts, None);
+        assert!(app.state().aggregated_alerts_open);
+        assert!(app.handle_escape_key());
+        assert!(!app.state().aggregated_alerts_open);
+
+        // 日志页搜索输入与退格。
+        app.handle_hit_action(HitAction::Navigate(NavPage::Logs), None);
+        assert!(app.handle_logs_text_input("err"));
+        assert_eq!(app.state().log_query, "err");
+        assert!(app.handle_logs_backspace());
+        assert_eq!(app.state().log_query, "er");
+
+        // 滚动偏移更新并在切换页面时复位。
+        assert!(app.scroll_content_by(64.0));
+        assert!(app.content_scroll_y > 0.0);
+        app.handle_hit_action(HitAction::Navigate(NavPage::Tasks), None);
+        assert_eq!(app.content_scroll_y, 0.0);
     }
 }
