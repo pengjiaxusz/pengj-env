@@ -1026,4 +1026,49 @@ privilege = "elevated"
             IpcResponse::Error { ref code, .. } if code == "elevation_denied"
         ));
     }
+
+    #[test]
+    fn task_snapshot_ndjson_roundtrips_last_exit_code_and_defaults_legacy_json() {
+        use crate::{RuntimeScope, TaskFingerprint, TaskKind};
+
+        // 带 last_exit_code 的新快照应完整往返
+        let fp: TaskFingerprint = serde_json::from_str("\"fp-test\"").expect("parse fingerprint");
+        let resp = IpcResponse::Status {
+            tasks: vec![TaskSnapshot {
+                name: String::from("example-daemon"),
+                kind: TaskKind::Daemon,
+                scope: RuntimeScope::User,
+                state: TaskState::Failed,
+                pid: None,
+                consecutive_failures: 2,
+                restart_count: 1,
+                next_restart_at_ms: None,
+                fingerprint: fp,
+                last_exit_code: Some(42),
+            }],
+        };
+        let mut buf = Vec::new();
+        write_ndjson(&mut buf, &resp).expect("write status with exit code");
+        let mut reader = BufReader::new(Cursor::new(buf));
+        let decoded: IpcResponse = read_ndjson(&mut reader)
+            .expect("read status")
+            .expect("some status");
+        assert_eq!(decoded, resp);
+
+        // 缺少 last_exit_code 字段的旧版 JSON 应向后兼容反序列化为 None
+        let legacy_line = r#"{"status":"status","tasks":[{"name":"legacy-task","kind":"daemon","scope":"user","state":"running","pid":99,"consecutive_failures":0,"restart_count":0,"next_restart_at_ms":null,"fingerprint":"fp-legacy"}]}"#;
+        let mut legacy_reader =
+            BufReader::new(Cursor::new(format!("{legacy_line}\n").into_bytes()));
+        let legacy_decoded: IpcResponse = read_ndjson(&mut legacy_reader)
+            .expect("read legacy status")
+            .expect("some legacy status");
+        match legacy_decoded {
+            IpcResponse::Status { tasks } => {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].name, "legacy-task");
+                assert_eq!(tasks[0].last_exit_code, None);
+            }
+            other => panic!("expected Status response, got: {other:?}"),
+        }
+    }
 }

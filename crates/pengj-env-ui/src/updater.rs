@@ -426,6 +426,25 @@ pub fn localized_banner_labels(locale: Locale, managed_readonly: bool) -> Update
     }
 }
 
+/// 构造系统页与设置页共用的统一更新状态摘要文案（含受管只读指引，Gap #18）。
+#[must_use]
+pub fn unified_update_status_summary(
+    version: &str,
+    channel: &str,
+    auto_check: bool,
+    apply_on_exit: bool,
+    managed_readonly: bool,
+    managed_hint: &str,
+) -> String {
+    let base =
+        format!("v{version} · {channel} · auto-check={auto_check} · apply-on-exit={apply_on_exit}");
+    if managed_readonly {
+        format!("{base} · {managed_hint}")
+    } else {
+        base
+    }
+}
+
 /// 使用当前平台默认浏览器打开经过协议校验的 HTTPS/HTTP 链接（静默忽略不可用环境）。
 pub fn open_external_url(url: &str) {
     let trimmed = url.trim();

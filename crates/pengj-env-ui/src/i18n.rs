@@ -217,4 +217,72 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ui_refactor_keys_cover_all_seven_locales_and_format_alert_summary() {
+        type CatalogField = (&'static str, fn(&PengjEnvStrings) -> &'static str);
+        let fields: [CatalogField; 24] = [
+            ("nav_group_monitor", |s| s.nav_group_monitor),
+            ("nav_group_sync", |s| s.nav_group_sync),
+            ("nav_group_system", |s| s.nav_group_system),
+            ("nav_tasks", |s| s.nav_tasks),
+            ("nav_logs", |s| s.nav_logs),
+            ("nav_env", |s| s.nav_env),
+            ("nav_shims", |s| s.nav_shims),
+            ("nav_config", |s| s.nav_config),
+            ("nav_bootstrap", |s| s.nav_bootstrap),
+            ("nav_system", |s| s.nav_system),
+            ("alert_offline_title", |s| s.alert_offline_title),
+            ("alert_start_agent", |s| s.alert_start_agent),
+            ("drawer_task_details", |s| s.drawer_task_details),
+            ("drawer_exit_code", |s| s.drawer_exit_code),
+            ("logs_search_placeholder", |s| s.logs_search_placeholder),
+            ("env_import_yaml", |s| s.env_import_yaml),
+            ("shims_tab_scan", |s| s.shims_tab_scan),
+            ("shims_tab_diff", |s| s.shims_tab_diff),
+            ("repo_bind", |s| s.repo_bind),
+            ("repo_local_toml_risk", |s| s.repo_local_toml_risk),
+            ("repo_credentials_rejected", |s| s.repo_credentials_rejected),
+            ("bootstrap_section_danger", |s| s.bootstrap_section_danger),
+            ("system_copy_diagnostics", |s| s.system_copy_diagnostics),
+            ("confirm_dialog_danger_title", |s| {
+                s.confirm_dialog_danger_title
+            }),
+        ];
+
+        let zh_cn = PengjEnvStrings::for_locale(Locale::ZhCn);
+        let zh_tw = PengjEnvStrings::for_locale(Locale::ZhTw);
+        let en = PengjEnvStrings::for_locale(Locale::EnUs);
+
+        for (key, getter) in fields {
+            for locale in Locale::ALL {
+                let s = PengjEnvStrings::for_locale(locale);
+                assert!(
+                    !getter(&s).trim().is_empty(),
+                    "empty `{key}` for {locale:?}"
+                );
+            }
+            assert_ne!(
+                getter(&zh_tw),
+                getter(&zh_cn),
+                "zh-TW `{key}` must be script-isolated from zh-CN"
+            );
+        }
+
+        let summary_en = en.fmt_alert_aggregated_summary("3");
+        let summary_cn = zh_cn.fmt_alert_aggregated_summary("3");
+        let summary_tw = zh_tw.fmt_alert_aggregated_summary("3");
+        assert!(summary_en.contains('3'));
+        assert!(summary_cn.contains('3'));
+        assert!(summary_tw.contains('3'));
+        assert_ne!(summary_cn, summary_tw);
+        for locale in [Locale::JaJp, Locale::KoKr, Locale::DeDe, Locale::FrFr] {
+            let formatted = PengjEnvStrings::for_locale(locale).fmt_alert_aggregated_summary("3");
+            assert!(formatted.contains('3'));
+            assert_ne!(
+                formatted, summary_en,
+                "{locale:?} alert summary fell back to en-US"
+            );
+        }
+    }
 }
