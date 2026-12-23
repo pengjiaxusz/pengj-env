@@ -54,6 +54,7 @@ pub use shell::{
     compute_page_toolbar_buttons, draw_content, draw_with_navigation,
     draw_with_navigation_and_cursor, draw_with_navigation_and_scroll,
     draw_with_navigation_and_settings, page_content_below_toolbar, sync_navigation_shell,
+    sync_navigation_shell_for_width,
 };
 pub use tasks::{build_task_detail_rows, draw_task_detail_drawer_declarative};
 

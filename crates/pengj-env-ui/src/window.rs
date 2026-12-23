@@ -51,7 +51,7 @@ use crate::scene::{
     NODE_YAML_MODAL_COPY, PengjEnvSettingsView, build_navigation_shell, build_settings_canvas_view,
     compute_content_layout, draw_aggregated_alerts_declarative, draw_confirm_dialog_declarative,
     draw_page_modals_slot, draw_task_detail_drawer_declarative, draw_with_navigation_and_scroll,
-    id_to_nav_page, strings_for, sync_navigation_shell,
+    id_to_nav_page, strings_for, sync_navigation_shell, sync_navigation_shell_for_width,
 };
 use crate::state::{
     ConfirmAction, FeedbackBanner, NavPage, PENDING_OP_RELOAD, RepoBindField, UiAction, UiState,
@@ -653,7 +653,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         if self.state.page != NavPage::Settings {
             return;
         }
-        sync_navigation_shell(&mut self.nav_shell, &self.state);
+        sync_navigation_shell_for_width(&mut self.nav_shell, &self.state, content_rect.size.x);
         let _ = self.nav_shell.sync_bounds(content_rect);
         let content_layout = compute_content_layout(&self.state, self.nav_shell.layout());
         let settings_path = self
@@ -2201,13 +2201,41 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
             }
             _ => {}
         }
+        let prev_view_state = {
+            let s = self.facade.app().state();
+            (
+                s.page,
+                s.detail_task.clone(),
+                s.pending_confirm.is_some(),
+                s.aggregated_alerts_open,
+                s.legacy_yaml_modal.is_some(),
+                s.repo_bind_modal.is_some(),
+                s.repo_push_modal.is_some(),
+            )
+        };
         let outcome = self.facade.reduce(state, event, ctx);
         if self.facade.app().exit_requested() {
             ctx.exit_app();
         }
+        let next_view_state = {
+            let s = self.facade.app().state();
+            (
+                s.page,
+                s.detail_task.clone(),
+                s.pending_confirm.is_some(),
+                s.aggregated_alerts_open,
+                s.legacy_yaml_modal.is_some(),
+                s.repo_bind_modal.is_some(),
+                s.repo_push_modal.is_some(),
+            )
+        };
+        let view_changed = prev_view_state != next_view_state;
         if self.facade.app().state().page == NavPage::Settings
             && self.facade.app_mut().sync_settings_text_inputs(ctx)
         {
+            return EventOutcome::new(outcome.dirty | DirtyFlags::ALL);
+        }
+        if view_changed {
             return EventOutcome::new(outcome.dirty | DirtyFlags::ALL);
         }
         outcome
@@ -2977,5 +3005,92 @@ mod tests {
         assert!(app.content_scroll_y > 0.0);
         app.handle_hit_action(HitAction::Navigate(NavPage::Tasks), None);
         assert_eq!(app.content_scroll_y, 0.0);
+    }
+
+    #[test]
+    fn details_click_opens_drawer_escape_closes_and_narrow_settings_collapse() {
+        use crate::scene::compute_content_layout;
+        use crate::scene::shell::compute_content_hit_targets_with_scroll;
+        use crate::scene::sync_navigation_shell_for_width;
+        use unbound_ui::math::{Rect, Vec2};
+
+        let mut state = UiState::default();
+        state.tasks.push(crate::client::TaskViewItem {
+            name: String::from("syncthing-daemon"),
+            scope: RuntimeScope::User,
+            kind: pengj_env_core::TaskKind::Daemon,
+            privilege: pengj_env_core::PrivilegeLevel::User,
+            state: pengj_env_core::supervisor::TaskState::Stopped,
+            pid: None,
+            restart_count: 0,
+            consecutive_failures: 0,
+            last_exit_code: None,
+            command: String::from("syncthing"),
+            args: Vec::new(),
+            cwd: None,
+            env_count: 0,
+            after: Vec::new(),
+            probe_summary: None,
+            source_label: String::from("config.toml"),
+        });
+
+        let mut app = PengjEnvDesktopApp::new(MockClient::new(), state, Duration::from_secs(10));
+
+        // 1. 窄窗 780x720 下左侧导航栏应自动收折至紧凑轨（<= 48px）。
+        let narrow_rect = Rect::new(0.0, 0.0, 780.0, 720.0);
+        sync_navigation_shell_for_width(&mut app.nav_shell, &app.state, narrow_rect.size.x);
+        let narrow_layout = app.nav_shell.sync_bounds(narrow_rect);
+        assert!(
+            narrow_layout.pane_rect.size.x <= 48.5,
+            "expected narrow rail <= 48px, got {}",
+            narrow_layout.pane_rect.size.x
+        );
+        assert!(!app.nav_shell.is_pane_open());
+
+        // 2. Settings 页外层导航栏收折且 content_rect.origin.x 留出紧凑轨宽度。
+        let wide_rect = Rect::new(0.0, 0.0, 1120.0, 720.0);
+        app.handle_hit_action(HitAction::Navigate(NavPage::Settings), None);
+        sync_navigation_shell_for_width(&mut app.nav_shell, &app.state, wide_rect.size.x);
+        let settings_layout = app.nav_shell.sync_bounds(wide_rect);
+        assert!(
+            settings_layout.content_rect.origin.x >= 47.5,
+            "expected settings content offset >= 48px, got {}",
+            settings_layout.content_rect.origin.x
+        );
+
+        // 3. 切回 Tasks 并模拟点击 Details 按钮热区 -> 打开右侧详情抽屉 -> 按 Esc 关闭。
+        app.handle_hit_action(HitAction::Navigate(NavPage::Tasks), None);
+        sync_navigation_shell_for_width(&mut app.nav_shell, &app.state, wide_rect.size.x);
+        let tasks_nav = app.nav_shell.sync_bounds(wide_rect);
+        let content_layout = compute_content_layout(&app.state, tasks_nav);
+        let targets = compute_content_hit_targets_with_scroll(&app.state, &content_layout, 0.0);
+        app.router.begin_frame();
+        for t in targets {
+            app.router.register(t.rect, t.action);
+        }
+        let details_target = app
+            .router
+            .hit_test(Vec2::new(
+                content_layout.page_body_rect.origin.x + content_layout.page_body_rect.size.x
+                    - 16.0
+                    - 64.0
+                    - 6.0
+                    - 78.0
+                    - 6.0
+                    - 34.0,
+                crate::scene::page_content_below_toolbar(content_layout.page_body_rect)
+                    .origin
+                    .y
+                    + 30.0,
+            ))
+            .expect("details button hit target should be resolved");
+        assert!(
+            matches!(details_target, HitAction::OpenTaskDetail { .. }),
+            "expected OpenTaskDetail hit action, got {details_target:?}"
+        );
+        app.handle_hit_action(details_target, None);
+        assert!(app.state().detail_task.is_some());
+        assert!(app.handle_escape_key());
+        assert!(app.state().detail_task.is_none());
     }
 }

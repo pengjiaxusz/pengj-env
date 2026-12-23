@@ -83,7 +83,7 @@ fn emit_detail_card_or_expander(canvas: &mut UiCanvas<'_>, spec: DetailRowSpec<'
     .with_description(spec.badge.unwrap_or(""))
     .with_icon(spec.icon)
     .with_items(items.clone())
-    .expanded(true);
+    .expanded(false);
     let row_h = probe.total_height().max(INFO_ROW_HEIGHT);
 
     if spec.y + row_h >= spec.top && spec.y <= spec.bottom {
@@ -92,13 +92,13 @@ fn emit_detail_card_or_expander(canvas: &mut UiCanvas<'_>, spec: DetailRowSpec<'
             .with_description(spec.badge.unwrap_or(""))
             .with_icon(spec.icon)
             .with_items(items)
-            .expanded(true);
+            .expanded(false);
         canvas.emit_widget(
             spec.node_id,
             &expander,
             rect,
             ControlState::default(),
-            &SettingsExpanderState::new(true),
+            &SettingsExpanderState::new(false),
         );
     }
     row_h
@@ -113,7 +113,7 @@ fn measure_detail_row_height(x: f32, y: f32, width: f32, title: &str, detail: &s
         lines.into_iter().map(SettingsExpanderItem::new).collect();
     SettingsExpanderDesc::new(Rect::new(x, y, width, INFO_ROW_HEIGHT), title)
         .with_items(items)
-        .expanded(true)
+        .expanded(false)
         .total_height()
         .max(INFO_ROW_HEIGHT)
 }

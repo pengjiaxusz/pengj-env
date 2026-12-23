@@ -112,18 +112,45 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
         .with_motion_policy(motion_policy)
 }
 
+/// 窄窗自动收折左侧导航栏的视口宽度阈值（像素）。
+pub(crate) const NARROW_VIEWPORT_COLLAPSE_WIDTH: f32 = 920.0;
+
 /// 将最新 [`UiState`] 同步至 [`NavigationShell`]（选中项、页头标题、主题标签与图标、动效策略）。
 pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
+    let width = shell.desc_mut().rect.size.x;
+    sync_navigation_shell_for_width(shell, state, width);
+}
+
+/// 按当前视口宽度同步 [`NavigationShell`]（Settings 或 `< 920px` 窄窗自动收折左侧栏）。
+pub fn sync_navigation_shell_for_width(
+    shell: &mut NavigationShell,
+    state: &UiState,
+    viewport_width: f32,
+) {
     let target_id = nav_page_to_id(state.page);
     if shell.selected_id() != Some(target_id) {
         shell.select(target_id);
     }
+    let force_compact = state.page == NavPage::Settings
+        || (viewport_width > 0.0 && viewport_width < NARROW_VIEWPORT_COLLAPSE_WIDTH);
     if state.page == NavPage::Settings {
         shell.desc_mut().pane_display_mode = NavigationViewPaneDisplayMode::LeftCompact;
         shell.desc_mut().header = None;
+    } else if force_compact {
+        shell.desc_mut().pane_display_mode = NavigationViewPaneDisplayMode::LeftCompact;
+        shell.desc_mut().header = Some(localized_page_header_title(state, state.page).to_owned());
     } else {
         shell.desc_mut().pane_display_mode = NavigationViewPaneDisplayMode::Auto;
         shell.desc_mut().header = Some(localized_page_header_title(state, state.page).to_owned());
+    }
+    if force_compact {
+        let desc = shell.desc().clone();
+        let target_w = desc.compact_pane_length;
+        let state_mut = shell.state_mut();
+        if state_mut.is_pane_open {
+            state_mut.set_pane_open(false, &desc);
+        }
+        state_mut.pane_width_spring.snap_to(target_w);
     }
     if let Some(NavigationViewMenuItem::Item(theme_item)) =
         shell.desc_mut().footer_menu_items.first_mut()
@@ -1236,7 +1263,7 @@ pub fn draw_with_navigation_and_scroll(
         canvas.rect(content, 0.0, Token::SURFACE);
     }
 
-    sync_navigation_shell(shell, state);
+    sync_navigation_shell_for_width(shell, state, content.size.x);
     let nav_layout = shell.draw(content, canvas);
     if state.page == NavPage::Settings {
         draw_shell_update_badge(state, &nav_layout, cursor_pos, canvas);

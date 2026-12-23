@@ -178,16 +178,17 @@ impl PengjEnvSettingsView {
             locale: active_locale,
         };
 
-        // 使用绝对定位铺满视口，并通过左/上 padding 让出外层收折导航轨空间，确保零像素重叠。
+        // 使用绝对定位精确锚定在外层收折导航轨右侧区域，避免 padding/percent 布局穿透至 x=0..48px。
         let offset_left = body_rect.origin.x.max(0.0);
         let offset_top = body_rect.origin.y.max(0.0);
+        let host_w = body_rect.size.x.max(0.0);
+        let host_h = body_rect.size.y.max(0.0);
         let host_desc = RawNodeDesc::container()
             .row()
-            .width(Dim::percent(100.0))
-            .height(Dim::percent(100.0))
             .absolute()
-            .inset(Edges::all(0.0))
-            .padding(Edges::ltrb(offset_left, offset_top, 0.0, 0.0));
+            .inset(Edges::ltrb(offset_left, offset_top, 0.0, 0.0))
+            .width(Dim::px(host_w))
+            .height(Dim::px(host_h));
 
         view.container(SETTINGS_VIEW_HOST_KEY, host_desc, |host| {
             let _ = host.settings_system(
