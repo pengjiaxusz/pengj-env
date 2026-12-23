@@ -10,7 +10,10 @@ use unbound_app::{
     AlertFocus, ModalSizePreset, StandardAlertDialog, StandardModal, ViewBuilder, mix_key,
 };
 use unbound_theme::typography;
+use unbound_ui::math::Rect;
+use unbound_ui::widgets::alert::{AlertDesc, Severity};
 use unbound_ui::widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
+use unbound_ui::widgets::text_input::{TextInputDesc, ValidationState};
 
 use crate::scene::strings_for;
 use crate::state::{ConfirmAction, UiState};
@@ -148,10 +151,241 @@ pub fn draw_aggregated_alerts_declarative(view: &mut ViewBuilder<'_>, state: &Ui
     true
 }
 
-/// 为 `#220` 预留的业务弹窗声明式渲染槽位（旧 YAML 导入 / 仓库绑定 / 自定义提交推送）。
+/// 旧版 YAML 导入预览弹窗根键。
+pub const NODE_YAML_MODAL: u64 = 0x7A31_0001;
+/// 旧版 YAML 导入预览弹窗取消按钮键。
+pub const NODE_YAML_MODAL_CANCEL: u64 = 0x7A31_0002;
+/// 旧版 YAML 导入预览弹窗转换按钮键。
+pub const NODE_YAML_MODAL_CONVERT: u64 = 0x7A31_0003;
+/// 旧版 YAML 导入预览弹窗复制 TOML 按钮键。
+pub const NODE_YAML_MODAL_COPY: u64 = 0x7A31_0004;
+
+/// 配置仓库绑定弹窗根键。
+pub const NODE_REPO_BIND_MODAL: u64 = 0xB14D_0001;
+/// 配置仓库绑定弹窗取消按钮键。
+pub const NODE_REPO_BIND_MODAL_CANCEL: u64 = 0xB14D_0002;
+/// 配置仓库绑定弹窗提交按钮键。
+pub const NODE_REPO_BIND_MODAL_SUBMIT: u64 = 0xB14D_0003;
+
+/// 配置仓库推送提交消息弹窗根键。
+pub const NODE_REPO_PUSH_MODAL: u64 = 0x9054_0001;
+/// 配置仓库推送弹窗取消按钮键。
+pub const NODE_REPO_PUSH_MODAL_CANCEL: u64 = 0x9054_0002;
+/// 配置仓库推送弹窗预览按钮键。
+pub const NODE_REPO_PUSH_MODAL_PREVIEW: u64 = 0x9054_0003;
+/// 配置仓库推送弹窗确认推送按钮键。
+pub const NODE_REPO_PUSH_MODAL_SUBMIT: u64 = 0x9054_0004;
+
+/// 渲染 `#220` 页面专属业务弹窗槽位（旧 YAML 导入 / 仓库绑定 / 自定义提交推送）。
 ///
-/// `#220` 可直接填充本函数内部渲染逻辑而无需修改 `window.rs`。
+/// 全部弹窗采用标准 `StandardModal`、`escape_dismissible(true)` 与显式「取消」按钮，
+/// 校验失败时原样保留用户输入并在内联 `AlertDesc` 提示原因。
 pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> bool {
-    let _ = (view, state);
-    false
+    let s = strings_for(state);
+    let mut rendered = false;
+
+    if let Some(yaml_state) = state.legacy_yaml_modal.as_ref() {
+        let modal = StandardModal::new(NODE_YAML_MODAL, ModalSizePreset::Large)
+            .escape_dismissible(true);
+        let _ = view.modal(modal, |m| {
+            let body_desc = RawNodeDesc::container()
+                .column()
+                .gap(10.0)
+                .width(Dim::fill());
+            m.container(mix_key(NODE_YAML_MODAL, 1), body_desc, |col| {
+                col.text_primary(
+                    mix_key(NODE_YAML_MODAL, 2),
+                    s.yaml_modal_title,
+                    typography::font_size::TITLE,
+                    600,
+                );
+                let input = TextInputDesc::new(Rect::ZERO)
+                    .with_label(s.env_import_yaml)
+                    .with_value(&yaml_state.input)
+                    .with_validation(if yaml_state.error.is_some() {
+                        ValidationState::Error
+                    } else {
+                        ValidationState::None
+                    });
+                col.text_input_fill(mix_key(NODE_YAML_MODAL, 3), input);
+
+                if let Some(err) = yaml_state.error.as_deref() {
+                    let alert = AlertDesc::new(Rect::ZERO, Severity::Error, err);
+                    col.alert(mix_key(NODE_YAML_MODAL, 4), alert);
+                }
+                if let Some(toml_out) = yaml_state.preview_toml.as_deref() {
+                    col.text_primary_wrap(
+                        mix_key(NODE_YAML_MODAL, 5),
+                        toml_out,
+                        typography::font_size::BODY,
+                        400,
+                    );
+                }
+
+                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::fill());
+                col.container(mix_key(NODE_YAML_MODAL, 6), row_desc, |row| {
+                    row.button(
+                        NODE_YAML_MODAL_CANCEL,
+                        ButtonDesc::label(s.banner_action_cancel)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Md),
+                    );
+                    if yaml_state.preview_toml.is_some() {
+                        row.button(
+                            NODE_YAML_MODAL_COPY,
+                            ButtonDesc::label(s.yaml_modal_copy_toml)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Md),
+                        );
+                    }
+                    row.button(
+                        NODE_YAML_MODAL_CONVERT,
+                        ButtonDesc::label(s.yaml_modal_convert)
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Md),
+                    );
+                });
+            });
+        });
+        rendered = true;
+    }
+
+    if let Some(bind_state) = state.repo_bind_modal.as_ref() {
+        let modal = StandardModal::new(NODE_REPO_BIND_MODAL, ModalSizePreset::Medium)
+            .escape_dismissible(true);
+        let _ = view.modal(modal, |m| {
+            let body_desc = RawNodeDesc::container()
+                .column()
+                .gap(10.0)
+                .width(Dim::fill());
+            m.container(mix_key(NODE_REPO_BIND_MODAL, 1), body_desc, |col| {
+                col.text_primary(
+                    mix_key(NODE_REPO_BIND_MODAL, 2),
+                    s.repo_bind,
+                    typography::font_size::TITLE,
+                    600,
+                );
+                let target_input = TextInputDesc::new(Rect::ZERO)
+                    .with_label(s.repo_title)
+                    .with_placeholder(s.repo_bind_url_placeholder)
+                    .with_value(&bind_state.target)
+                    .with_validation(if bind_state.error.is_some() {
+                        ValidationState::Error
+                    } else {
+                        ValidationState::None
+                    });
+                col.text_input_fill(mix_key(NODE_REPO_BIND_MODAL, 3), target_input);
+
+                let branch_input = TextInputDesc::new(Rect::ZERO)
+                    .with_label(s.repo_bind_branch_label)
+                    .with_value(&bind_state.branch);
+                col.text_input_fill(mix_key(NODE_REPO_BIND_MODAL, 4), branch_input);
+
+                if let Some(err) = bind_state.error.as_deref() {
+                    let display_err = if err.to_ascii_lowercase().contains("credential") {
+                        s.repo_credentials_rejected
+                    } else {
+                        err
+                    };
+                    let alert = AlertDesc::new(Rect::ZERO, Severity::Error, display_err);
+                    col.alert(mix_key(NODE_REPO_BIND_MODAL, 5), alert);
+                }
+
+                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::fill());
+                col.container(mix_key(NODE_REPO_BIND_MODAL, 6), row_desc, |row| {
+                    row.button(
+                        NODE_REPO_BIND_MODAL_CANCEL,
+                        ButtonDesc::label(s.banner_action_cancel)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Md),
+                    );
+                    row.button(
+                        NODE_REPO_BIND_MODAL_SUBMIT,
+                        ButtonDesc::label(if bind_state.dry_run {
+                            s.action_preview
+                        } else {
+                            s.repo_bind
+                        })
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Md),
+                    );
+                });
+            });
+        });
+        rendered = true;
+    }
+
+    if let Some(push_state) = state.repo_push_modal.as_ref() {
+        let modal = StandardModal::new(NODE_REPO_PUSH_MODAL, ModalSizePreset::Medium)
+            .escape_dismissible(true);
+        let _ = view.modal(modal, |m| {
+            let body_desc = RawNodeDesc::container()
+                .column()
+                .gap(10.0)
+                .width(Dim::fill());
+            m.container(mix_key(NODE_REPO_PUSH_MODAL, 1), body_desc, |col| {
+                col.text_primary(
+                    mix_key(NODE_REPO_PUSH_MODAL, 2),
+                    s.repo_push,
+                    typography::font_size::TITLE,
+                    600,
+                );
+                if state.repo_status.local_toml_exists && !state.repo_status.local_toml_ignored {
+                    let risk_alert =
+                        AlertDesc::new(Rect::ZERO, Severity::Error, s.repo_local_toml_risk);
+                    col.alert(mix_key(NODE_REPO_PUSH_MODAL, 3), risk_alert);
+                }
+                if !state.repo_status.dirty_files.is_empty() {
+                    col.text_muted(
+                        mix_key(NODE_REPO_PUSH_MODAL, 4),
+                        format!(
+                            "{}: {}",
+                            s.repo_dirty_files,
+                            state.repo_status.dirty_files.join(", ")
+                        ),
+                        typography::font_size::CAPTION,
+                    );
+                }
+                let msg_input = TextInputDesc::new(Rect::ZERO)
+                    .with_label(s.repo_push_message_label)
+                    .with_value(&push_state.commit_message)
+                    .with_validation(if push_state.error.is_some() {
+                        ValidationState::Error
+                    } else {
+                        ValidationState::None
+                    });
+                col.text_input_fill(mix_key(NODE_REPO_PUSH_MODAL, 5), msg_input);
+
+                if let Some(err) = push_state.error.as_deref() {
+                    let alert = AlertDesc::new(Rect::ZERO, Severity::Error, err);
+                    col.alert(mix_key(NODE_REPO_PUSH_MODAL, 6), alert);
+                }
+
+                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::fill());
+                col.container(mix_key(NODE_REPO_PUSH_MODAL, 7), row_desc, |row| {
+                    row.button(
+                        NODE_REPO_PUSH_MODAL_CANCEL,
+                        ButtonDesc::label(s.banner_action_cancel)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Md),
+                    );
+                    row.button(
+                        NODE_REPO_PUSH_MODAL_PREVIEW,
+                        ButtonDesc::label(s.repo_preview_push)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Md),
+                    );
+                    row.button(
+                        NODE_REPO_PUSH_MODAL_SUBMIT,
+                        ButtonDesc::label(s.repo_push)
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Md),
+                    );
+                });
+            });
+        });
+        rendered = true;
+    }
+
+    rendered
 }
