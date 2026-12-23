@@ -136,13 +136,10 @@ pub fn draw_bootstrap_page(
         for (idx, line) in preview.lines.iter().enumerate() {
             if y + INFO_ROW_HEIGHT >= top && y <= bottom {
                 let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
-                let card = SettingsCardDesc::new(
-                    rect,
-                    format!("{} #{}", preview.action, idx + 1),
-                )
-                .with_description(line)
-                .with_icon(FluentIcon::FileText)
-                .with_action_label(mode_tag);
+                let card = SettingsCardDesc::new(rect, format!("{} #{}", preview.action, idx + 1))
+                    .with_description(line)
+                    .with_icon(FluentIcon::FileText)
+                    .with_action_label(mode_tag);
                 canvas.emit_widget(
                     NODE_INFO_ROW_BASE + node_idx,
                     &card,

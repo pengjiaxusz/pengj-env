@@ -41,17 +41,16 @@ use crate::client::{
     AggregatedStatus, BootstrapOperation, BootstrapPreviewView, ControlPlaneClient,
     EnvSyncPreviewView, RepoStatusView, RepoSyncView, ScopeConnectionState, ShimsPreviewView,
 };
-use crate::i18n::strings_for;
 use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
-    HitAction, NAV_ID_THEME, NODE_ALERTS_MODAL_CLOSE, NODE_ALERTS_MODAL_SCRIM,
-    NODE_CONFIRM_CANCEL, NODE_CONFIRM_OK, NODE_DETAIL_DRAWER_CLOSE, NODE_DETAIL_DRAWER_SCRIM,
+    HitAction, NAV_ID_THEME, NODE_ALERTS_MODAL_CLOSE, NODE_ALERTS_MODAL_SCRIM, NODE_CONFIRM_CANCEL,
+    NODE_CONFIRM_OK, NODE_DETAIL_DRAWER_CLOSE, NODE_DETAIL_DRAWER_SCRIM,
     NODE_REPO_BIND_MODAL_CANCEL, NODE_REPO_BIND_MODAL_SUBMIT, NODE_REPO_PUSH_MODAL_CANCEL,
     NODE_REPO_PUSH_MODAL_PREVIEW, NODE_REPO_PUSH_MODAL_SUBMIT, NODE_YAML_MODAL_CANCEL,
     NODE_YAML_MODAL_CONVERT, NODE_YAML_MODAL_COPY, PengjEnvSettingsView, build_navigation_shell,
     build_settings_canvas_view, compute_content_layout, draw_aggregated_alerts_declarative,
     draw_confirm_dialog_declarative, draw_page_modals_slot, draw_task_detail_drawer_declarative,
-    draw_with_navigation_and_scroll, id_to_nav_page, sync_navigation_shell,
+    draw_with_navigation_and_scroll, id_to_nav_page, strings_for, sync_navigation_shell,
 };
 use crate::state::{
     ConfirmAction, FeedbackBanner, NavPage, PENDING_OP_RELOAD, UiAction, UiState,
@@ -769,7 +768,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             }
             NODE_YAML_MODAL_CONVERT => {
                 if let Some(modal) = &self.state.legacy_yaml_modal {
-                    let yaml = modal.yaml_input.clone();
+                    let yaml = modal.input.clone();
                     self.dispatch_worker_command(WorkerCommand::ImportLegacyYaml { yaml });
                 }
                 true
@@ -893,7 +892,7 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             return false;
         }
         if let Some(modal) = self.state.legacy_yaml_modal.clone() {
-            let mut next = modal.yaml_input;
+            let mut next = modal.input;
             next.push_str(&filtered);
             reduce(&mut self.state, UiAction::UpdateLegacyYamlInput(next));
             return true;
@@ -929,10 +928,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
     /// 将退格键路由至当前激活的业务弹窗文本字段。
     pub fn handle_modal_backspace(&mut self) -> bool {
         if let Some(modal) = self.state.legacy_yaml_modal.clone() {
-            if modal.yaml_input.is_empty() {
+            if modal.input.is_empty() {
                 return false;
             }
-            let mut next = modal.yaml_input;
+            let mut next = modal.input;
             next.pop();
             reduce(&mut self.state, UiAction::UpdateLegacyYamlInput(next));
             return true;
@@ -1533,15 +1532,15 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         let banner = match client.restart_task(&name, scope) {
                             Ok(msg) => {
                                 if scope == RuntimeScope::System {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(msg.clone()));
                                 }
                                 FeedbackBanner::Info(msg)
                             }
                             Err(err) => {
                                 if scope == RuntimeScope::System {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(err.clone()));
                                 }
                                 FeedbackBanner::Error(err)
                             }
@@ -1560,15 +1559,15 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         let banner = match client.stop_task(&name, scope) {
                             Ok(msg) => {
                                 if scope == RuntimeScope::System {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(msg.clone()));
                                 }
                                 FeedbackBanner::Info(msg)
                             }
                             Err(err) => {
                                 if scope == RuntimeScope::System {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(err.clone()));
                                 }
                                 FeedbackBanner::Error(err)
                             }
@@ -1582,13 +1581,11 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                     Ok(WorkerCommand::LaunchElevated { name, log_limit }) => {
                         let banner = match client.launch_elevated(&name) {
                             Ok(msg) => {
-                                let _ = updates_tx
-                                    .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                let _ = updates_tx.send(WorkerUpdate::ServiceFeedback(msg.clone()));
                                 FeedbackBanner::Info(msg)
                             }
                             Err(err) => {
-                                let _ = updates_tx
-                                    .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                let _ = updates_tx.send(WorkerUpdate::ServiceFeedback(err.clone()));
                                 FeedbackBanner::Error(err)
                             }
                         };
@@ -1614,13 +1611,13 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         if failed.is_none() && service_online {
                             match client.reload(RuntimeScope::System) {
                                 Ok(msg) => {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(msg.clone()));
                                     messages.push(msg);
                                 }
                                 Err(err) => {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(err.clone()));
                                     failed = Some(err);
                                 }
                             }
@@ -1653,15 +1650,15 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
                         let banner = match client.shutdown(scope) {
                             Ok(msg) => {
                                 if scope == RuntimeScope::System {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(msg.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(msg.clone()));
                                 }
                                 FeedbackBanner::Info(msg)
                             }
                             Err(err) => {
                                 if scope == RuntimeScope::System {
-                                    let _ = updates_tx
-                                        .send(WorkerUpdate::ServiceFeedback(err.clone()));
+                                    let _ =
+                                        updates_tx.send(WorkerUpdate::ServiceFeedback(err.clone()));
                                 }
                                 FeedbackBanner::Error(err)
                             }
@@ -2529,8 +2526,14 @@ mod tests {
         );
         app.handle_hit_action(HitAction::Navigate(NavPage::Shims), None);
         app.handle_hit_action(HitAction::ScanShims, None);
-        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::ApplyShimsSync), None);
-        app.handle_hit_action(HitAction::RequestConfirm(ConfirmAction::ApplyShimsSync), None);
+        app.handle_hit_action(
+            HitAction::RequestConfirm(ConfirmAction::ApplyShimsSync),
+            None,
+        );
+        app.handle_hit_action(
+            HitAction::RequestConfirm(ConfirmAction::ApplyShimsSync),
+            None,
+        );
 
         thread::sleep(Duration::from_millis(160));
         let _ = app.drain_worker_updates();

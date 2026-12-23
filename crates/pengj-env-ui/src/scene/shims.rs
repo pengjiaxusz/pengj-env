@@ -100,13 +100,11 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
         // 顶部摘要卡片：明确标识当前所处独立视图（ScanScores vs SyncDiff）
         if y + INFO_ROW_HEIGHT >= top && y <= bottom {
             let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
-            let card = SettingsCardDesc::new(
-                rect,
-                format!("{} · {}", s.shims_title, active_tab_label),
-            )
-            .with_description(&preview.summary)
-            .with_icon(FluentIcon::AllApps)
-            .with_action_label(format!("{}", preview.item_count));
+            let card =
+                SettingsCardDesc::new(rect, format!("{} · {}", s.shims_title, active_tab_label))
+                    .with_description(&preview.summary)
+                    .with_icon(FluentIcon::AllApps)
+                    .with_action_label(format!("{}", preview.item_count));
             canvas.emit_widget(
                 NODE_INFO_ROW_BASE + node_idx,
                 &card,
@@ -172,9 +170,8 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
                 };
 
                 // 🔴 shims-inline-score-breakdown-bar 标准控件降级：Expander 文本依据 + 可选单条 ProgressBar
-                let mut expander_items = vec![
-                    SettingsExpanderItem::new(&item.detail).with_action_label(s.action_copy),
-                ];
+                let mut expander_items =
+                    vec![SettingsExpanderItem::new(&item.detail).with_action_label(s.action_copy)];
                 if let Some(sc) = item.score {
                     expander_items.push(
                         SettingsExpanderItem::new(format!("{}: {sc}/100", s.shims_score_label))

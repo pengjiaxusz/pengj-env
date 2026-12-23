@@ -40,8 +40,7 @@ pub fn draw_config_page(
         let h = 64.0;
         if y + h >= top && y <= bottom {
             let rect = Rect::new(body_rect.origin.x, y, width, h);
-            let alert =
-                AlertDesc::new(rect, Severity::Error, s.config_validate).with_message(err);
+            let alert = AlertDesc::new(rect, Severity::Error, s.config_validate).with_message(err);
             canvas.emit_widget(
                 NODE_INFO_ROW_BASE + node_idx,
                 &alert,
@@ -133,10 +132,11 @@ pub fn draw_config_page(
             } else {
                 s.action_apply
             };
-            let card = SettingsCardDesc::new(rect, format!("{} ({})", s.repo_title, sync_view.action))
-                .with_description(&sync_view.summary)
-                .with_icon(FluentIcon::Sync)
-                .with_action_label(mode);
+            let card =
+                SettingsCardDesc::new(rect, format!("{} ({})", s.repo_title, sync_view.action))
+                    .with_description(&sync_view.summary)
+                    .with_icon(FluentIcon::Sync)
+                    .with_action_label(mode);
             canvas.emit_widget(
                 NODE_INFO_ROW_BASE + node_idx,
                 &card,

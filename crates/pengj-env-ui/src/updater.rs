@@ -436,9 +436,8 @@ pub fn unified_update_status_summary(
     managed_readonly: bool,
     managed_hint: &str,
 ) -> String {
-    let base = format!(
-        "v{version} · {channel} · auto-check={auto_check} · apply-on-exit={apply_on_exit}"
-    );
+    let base =
+        format!("v{version} · {channel} · auto-check={auto_check} · apply-on-exit={apply_on_exit}");
     if managed_readonly {
         format!("{base} · {managed_hint}")
     } else {

@@ -1057,7 +1057,8 @@ privilege = "elevated"
 
         // 缺少 last_exit_code 字段的旧版 JSON 应向后兼容反序列化为 None
         let legacy_line = r#"{"status":"status","tasks":[{"name":"legacy-task","kind":"daemon","scope":"user","state":"running","pid":99,"consecutive_failures":0,"restart_count":0,"next_restart_at_ms":null,"fingerprint":"fp-legacy"}]}"#;
-        let mut legacy_reader = BufReader::new(Cursor::new(format!("{legacy_line}\n").into_bytes()));
+        let mut legacy_reader =
+            BufReader::new(Cursor::new(format!("{legacy_line}\n").into_bytes()));
         let legacy_decoded: IpcResponse = read_ndjson(&mut legacy_reader)
             .expect("read legacy status")
             .expect("some legacy status");

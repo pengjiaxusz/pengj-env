@@ -44,11 +44,11 @@ use crate::scene::{
     BANNER_GAP, BANNER_HEIGHT, ContentRegionLayout, FEEDBACK_GAP, FEEDBACK_HEIGHT, HitAction,
     HitTarget, NAV_ID_BOOTSTRAP, NAV_ID_CONFIG, NAV_ID_ENV, NAV_ID_LOGS, NAV_ID_SHIMS,
     NAV_ID_SYSTEM, NAV_ID_TASKS, NAV_ID_THEME, NODE_AGGREGATED_ALERT, NODE_DIVIDER,
-    NODE_FEEDBACK_ALERT, NODE_LOG_HEADER, NODE_LOG_SEARCH, NODE_OFFLINE_ALERT, NODE_RELOAD,
-    NODE_SEGMENT_BASE, NODE_TOOLBAR_BASE, NODE_UPDATE_BADGE, NODE_UPDATE_BANNER,
-    OFFLINE_BANNER_TEXT, RELOAD_HEIGHT, RELOAD_WIDTH, ROW_GAP, TASK_ROW_HEIGHT, TOOLBAR_GAP,
-    TOOLBAR_HEIGHT, ToolbarButton, control_state_for, localized_page_header_title, nav_page_to_id,
-    strings_for, theme_footer_icon, theme_footer_label,
+    NODE_FEEDBACK_ALERT, NODE_OFFLINE_ALERT, NODE_RELOAD, NODE_SEGMENT_BASE, NODE_TOOLBAR_BASE,
+    NODE_UPDATE_BADGE, NODE_UPDATE_BANNER, OFFLINE_BANNER_TEXT, RELOAD_HEIGHT, RELOAD_WIDTH,
+    ROW_GAP, TASK_ROW_HEIGHT, TOOLBAR_GAP, TOOLBAR_HEIGHT, ToolbarButton, control_state_for,
+    localized_page_header_title, nav_page_to_id, strings_for, theme_footer_icon,
+    theme_footer_label,
 };
 use crate::state::{
     ConfirmAction, FeedbackBanner, NavPage, PENDING_OP_RELOAD, ScopeFilter, ShimsViewTab,
@@ -682,7 +682,8 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 HitAction::PreviewRepoPull,
             );
 
-            let push_confirm = matches!(state.pending_confirm, Some(ConfirmAction::PushRepo { .. }));
+            let push_confirm =
+                matches!(state.pending_confirm, Some(ConfirmAction::PushRepo { .. }));
             let pull_confirm = state.pending_confirm == Some(ConfirmAction::PullRepo);
             let mut rx = right_edge;
             let push_w = if push_confirm { 126.0 } else { 114.0 };

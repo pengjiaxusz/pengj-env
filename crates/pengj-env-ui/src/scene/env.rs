@@ -17,9 +17,7 @@ use unbound_ui::widgets::settings_expander::{
     SettingsExpanderDesc, SettingsExpanderItem, SettingsExpanderState,
 };
 
-use crate::scene::{
-    BANNER_HEIGHT, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for,
-};
+use crate::scene::{BANNER_HEIGHT, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for};
 use crate::state::{EnvChangeKindFilter, ScopeFilter, UiState};
 
 /// 动作徽标固定槽位宽度（像素），确保所有差异行的左基线严格对齐。
@@ -68,11 +66,7 @@ fn parse_env_diff_line(raw: &str) -> ParsedEnvDiff {
             BadgeVariant::Error,
         )
     } else {
-        (
-            EnvChangeKindFilter::Update,
-            "UPDATE",
-            BadgeVariant::Neutral,
-        )
+        (EnvChangeKindFilter::Update, "UPDATE", BadgeVariant::Neutral)
     };
 
     let mut scope_tag = String::from("all");
@@ -135,21 +129,19 @@ pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &m
 
         if y + INFO_ROW_HEIGHT >= top && y <= bottom {
             let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
-            let card = SettingsCardDesc::new(
-                rect,
-                format!("{} ({:?})", s.env_title, preview.scope),
-            )
-            .with_description(format!(
-                "{} · {}",
-                preview.summary,
-                if preview.dry_run {
-                    s.action_preview
-                } else {
-                    s.action_apply
-                }
-            ))
-            .with_icon(FluentIcon::EnvVars)
-            .with_action_label(s.env_import_yaml);
+            let card =
+                SettingsCardDesc::new(rect, format!("{} ({:?})", s.env_title, preview.scope))
+                    .with_description(format!(
+                        "{} · {}",
+                        preview.summary,
+                        if preview.dry_run {
+                            s.action_preview
+                        } else {
+                            s.action_apply
+                        }
+                    ))
+                    .with_icon(FluentIcon::EnvVars)
+                    .with_action_label(s.env_import_yaml);
             canvas.emit_widget(
                 NODE_INFO_ROW_BASE + node_idx,
                 &card,
@@ -270,13 +262,11 @@ pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &m
         let h = INFO_ROW_HEIGHT;
         if y + h >= top && y <= bottom {
             let rect = Rect::new(body_rect.origin.x, y, width, h);
-            let card = SettingsCardDesc::new(
-                rect,
-                format!("{} ({:?})", s.env_title, state.env_scope),
-            )
-            .with_description(s.env_preview_button)
-            .with_icon(FluentIcon::EnvVars)
-            .with_action_label(s.env_import_yaml);
+            let card =
+                SettingsCardDesc::new(rect, format!("{} ({:?})", s.env_title, state.env_scope))
+                    .with_description(s.env_preview_button)
+                    .with_icon(FluentIcon::EnvVars)
+                    .with_action_label(s.env_import_yaml);
             canvas.emit_widget(
                 NODE_INFO_ROW_BASE + node_idx,
                 &card,

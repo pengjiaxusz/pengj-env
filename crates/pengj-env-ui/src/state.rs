@@ -309,7 +309,9 @@ impl ConfirmAction {
             Self::ApplyShimsSync => String::from("Confirm syncing managed shims"),
             Self::PullRepo => String::from("Confirm pulling remote config repo and reloading"),
             Self::PushRepo { commit_message } => {
-                format!("Confirm validating, committing (`{commit_message}`), and pushing config repo")
+                format!(
+                    "Confirm validating, committing (`{commit_message}`), and pushing config repo"
+                )
             }
             Self::Bootstrap { op, mode } => match (op, mode) {
                 (BootstrapOperation::Install, BootstrapMode::User) => {
@@ -1435,9 +1437,15 @@ mod tests {
             &mut state,
             UiAction::SetEnvKindFilter(EnvChangeKindFilter::UpdatePath),
         );
-        reduce(&mut state, UiAction::ToggleEnvExpanded(String::from("PATH")));
+        reduce(
+            &mut state,
+            UiAction::ToggleEnvExpanded(String::from("PATH")),
+        );
         assert!(state.env_expanded_keys.contains("PATH"));
-        reduce(&mut state, UiAction::ToggleEnvExpanded(String::from("PATH")));
+        reduce(
+            &mut state,
+            UiAction::ToggleEnvExpanded(String::from("PATH")),
+        );
         assert!(!state.env_expanded_keys.contains("PATH"));
 
         reduce(

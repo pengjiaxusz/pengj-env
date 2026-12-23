@@ -53,7 +53,12 @@ pub(crate) fn compute_task_row_action_rects(
     let stop_rect = Rect::new(right - stop_w, btn_y, stop_w, btn_h);
 
     let primary_w = 78.0;
-    let primary_rect = Rect::new(stop_rect.origin.x - gap - primary_w, btn_y, primary_w, btn_h);
+    let primary_rect = Rect::new(
+        stop_rect.origin.x - gap - primary_w,
+        btn_y,
+        primary_w,
+        btn_h,
+    );
 
     let details_w = 68.0;
     let (elevated_rect, details_rect) = if show_elevated {
@@ -114,7 +119,8 @@ pub fn draw_tasks_page(
 
     canvas.push_clip(body_rect);
     for (idx, task) in visible.iter().enumerate() {
-        let row_y = body_rect.origin.y - scroll_y.max(0.0) + (idx as f32) * (TASK_ROW_HEIGHT + ROW_GAP);
+        let row_y =
+            body_rect.origin.y - scroll_y.max(0.0) + (idx as f32) * (TASK_ROW_HEIGHT + ROW_GAP);
         let row_rect = Rect::new(
             body_rect.origin.x,
             row_y,
@@ -157,9 +163,9 @@ pub fn draw_tasks_page(
         let show_elevated = task.privilege == PrivilegeLevel::Elevated && state.service_online();
         let action_rects = compute_task_row_action_rects(row_rect, show_elevated);
         let badge_w = 80.0;
-        let right_reserved = (row_rect.origin.x + row_rect.size.x - action_rects.details_rect.origin.x)
-            .max(120.0)
-            + 8.0;
+        let right_reserved =
+            (row_rect.origin.x + row_rect.size.x - action_rects.details_rect.origin.x).max(120.0)
+                + 8.0;
         let card = SettingsCardDesc::new(row_rect, &task.name)
             .with_description(description)
             .with_icon(icon)

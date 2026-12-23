@@ -35,22 +35,23 @@ pub fn draw_system_page(
     let width = body_rect.size.x.max(240.0);
     let desc_h = (DESCRIPTION_ROW_HEIGHT * 4.0).min(body_rect.size.y);
     let desc_rect = Rect::new(body_rect.origin.x, body_rect.origin.y, width, desc_h);
-    let summary = DescriptionsDesc::new(desc_rect, format!("{} (v{})", s.system_title, doc.version))
-        .columns(2)
-        .item("Platform", format!("{} ({})", doc.platform, doc.backend))
-        .item(
-            "Capabilities",
-            format!(
-                "agent={} · service={} · broker={}",
-                doc.supports_user_agent,
-                doc.supports_system_service,
-                doc.supports_elevated_broker
-            ),
-        )
-        .item("Agent IPC", &doc.agent_endpoint)
-        .item("Agent", format!("{:?}", state.agent_connection))
-        .item("Service IPC", &doc.service_endpoint)
-        .item("Service", format!("{:?}", state.service_connection));
+    let summary =
+        DescriptionsDesc::new(desc_rect, format!("{} (v{})", s.system_title, doc.version))
+            .columns(2)
+            .item("Platform", format!("{} ({})", doc.platform, doc.backend))
+            .item(
+                "Capabilities",
+                format!(
+                    "agent={} · service={} · broker={}",
+                    doc.supports_user_agent,
+                    doc.supports_system_service,
+                    doc.supports_elevated_broker
+                ),
+            )
+            .item("Agent IPC", &doc.agent_endpoint)
+            .item("Agent", format!("{:?}", state.agent_connection))
+            .item("Service IPC", &doc.service_endpoint)
+            .item("Service", format!("{:?}", state.service_connection));
     canvas.emit_widget(
         NODE_INFO_ROW_BASE,
         &summary,
@@ -167,7 +168,10 @@ pub fn draw_system_page(
                 let alert = AlertDesc::new(
                     rect,
                     Severity::Warning,
-                    format!("{}: {} -> {}", s.banner_available_prefix, update.current, update.latest),
+                    format!(
+                        "{}: {} -> {}",
+                        s.banner_available_prefix, update.current, update.latest
+                    ),
                 )
                 .with_message(&update.release_url);
                 canvas.emit_widget(

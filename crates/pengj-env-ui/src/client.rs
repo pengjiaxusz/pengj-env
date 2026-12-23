@@ -1100,8 +1100,8 @@ impl ControlPlaneClient for LocalControlPlaneClient {
         } else {
             commit_message.trim()
         };
-        let report = push_repo(&self.config_dir, msg, dry_run, &executor)
-            .map_err(|e| e.to_string())?;
+        let report =
+            push_repo(&self.config_dir, msg, dry_run, &executor).map_err(|e| e.to_string())?;
         Ok(RepoSyncView::from(report))
     }
 

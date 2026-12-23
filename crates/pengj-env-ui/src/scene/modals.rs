@@ -57,7 +57,11 @@ pub fn build_confirm_alert_dialog(state: &UiState, confirm: &ConfirmAction) -> S
     );
     let op_key = confirm.pending_op_key();
     let busy = state.is_op_pending(&op_key);
-    let confirm_label = if busy { s.action_busy } else { s.action_confirm };
+    let confirm_label = if busy {
+        s.action_busy
+    } else {
+        s.action_confirm
+    };
 
     let mut dialog = StandardAlertDialog::new(NODE_CONFIRM_DIALOG, title, message)
         .cancel_action(NODE_CONFIRM_CANCEL, s.banner_action_cancel)
@@ -112,8 +116,7 @@ pub fn draw_aggregated_alerts_declarative(view: &mut ViewBuilder<'_>, state: &Ui
     }
     let s = strings_for(state);
     let alerts = collect_aggregated_alerts(state);
-    let modal = StandardModal::new(NODE_ALERTS_MODAL, ModalSizePreset::Md)
-        .escape_dismissible(true);
+    let modal = StandardModal::new(NODE_ALERTS_MODAL, ModalSizePreset::Md).escape_dismissible(true);
     let _ = view.modal(modal, |m| {
         let body_desc = RawNodeDesc::container()
             .column()
@@ -185,8 +188,8 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
     let mut rendered = false;
 
     if let Some(yaml_state) = state.legacy_yaml_modal.as_ref() {
-        let modal = StandardModal::new(NODE_YAML_MODAL, ModalSizePreset::Lg)
-            .escape_dismissible(true);
+        let modal =
+            StandardModal::new(NODE_YAML_MODAL, ModalSizePreset::Lg).escape_dismissible(true);
         let _ = view.modal(modal, |m| {
             let body_desc = RawNodeDesc::container()
                 .column()
@@ -222,7 +225,10 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     );
                 }
 
-                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::percent(100.0));
+                let row_desc = RawNodeDesc::container()
+                    .row()
+                    .gap(8.0)
+                    .width(Dim::percent(100.0));
                 col.container(mix_key(NODE_YAML_MODAL, 6), row_desc, |row| {
                     row.button(
                         NODE_YAML_MODAL_CANCEL,
@@ -251,8 +257,8 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
     }
 
     if let Some(bind_state) = state.repo_bind_modal.as_ref() {
-        let modal = StandardModal::new(NODE_REPO_BIND_MODAL, ModalSizePreset::Md)
-            .escape_dismissible(true);
+        let modal =
+            StandardModal::new(NODE_REPO_BIND_MODAL, ModalSizePreset::Md).escape_dismissible(true);
         let _ = view.modal(modal, |m| {
             let body_desc = RawNodeDesc::container()
                 .column()
@@ -291,7 +297,10 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     col.alert(mix_key(NODE_REPO_BIND_MODAL, 5), alert);
                 }
 
-                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::percent(100.0));
+                let row_desc = RawNodeDesc::container()
+                    .row()
+                    .gap(8.0)
+                    .width(Dim::percent(100.0));
                 col.container(mix_key(NODE_REPO_BIND_MODAL, 6), row_desc, |row| {
                     row.button(
                         NODE_REPO_BIND_MODAL_CANCEL,
@@ -316,8 +325,8 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
     }
 
     if let Some(push_state) = state.repo_push_modal.as_ref() {
-        let modal = StandardModal::new(NODE_REPO_PUSH_MODAL, ModalSizePreset::Md)
-            .escape_dismissible(true);
+        let modal =
+            StandardModal::new(NODE_REPO_PUSH_MODAL, ModalSizePreset::Md).escape_dismissible(true);
         let _ = view.modal(modal, |m| {
             let body_desc = RawNodeDesc::container()
                 .column()
@@ -361,7 +370,10 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     col.alert(mix_key(NODE_REPO_PUSH_MODAL, 6), alert);
                 }
 
-                let row_desc = RawNodeDesc::container().row().gap(8.0).width(Dim::percent(100.0));
+                let row_desc = RawNodeDesc::container()
+                    .row()
+                    .gap(8.0)
+                    .width(Dim::percent(100.0));
                 col.container(mix_key(NODE_REPO_PUSH_MODAL, 7), row_desc, |row| {
                     row.button(
                         NODE_REPO_PUSH_MODAL_CANCEL,
