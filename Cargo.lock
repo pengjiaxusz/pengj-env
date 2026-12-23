@@ -3127,6 +3127,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-surfaces"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "unbound-app",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
+ "unbound-icons",
+ "unbound-theme",
+ "unbound-widgets",
+ "unbound-workspace",
+ "unbound-workspace-hack",
+]
+
+[[package]]
 name = "unbound-text"
 version = "0.1.0"
 dependencies = [
@@ -3173,6 +3188,7 @@ dependencies = [
  "unbound-platform",
  "unbound-settings",
  "unbound-settings-core",
+ "unbound-surfaces",
  "unbound-text",
  "unbound-theme",
  "unbound-updater-ui",
