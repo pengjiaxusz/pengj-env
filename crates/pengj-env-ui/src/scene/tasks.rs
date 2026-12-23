@@ -182,13 +182,13 @@ pub fn draw_tasks_page(
 
         let (badge_label, badge_variant) = match task.state {
             TaskState::Running => (s.filter_running, BadgeVariant::Success),
-            TaskState::AlreadyRunning => ("Active", BadgeVariant::Success),
-            TaskState::Succeeded => ("Done", BadgeVariant::Success),
-            TaskState::Backoff => ("Backoff", BadgeVariant::Warning),
-            TaskState::CircuitOpen => ("Circuit", BadgeVariant::Error),
-            TaskState::Failed => ("Failed", BadgeVariant::Error),
-            TaskState::Pending => ("Pending", BadgeVariant::Neutral),
-            TaskState::Stopped => ("Stopped", BadgeVariant::Neutral),
+            TaskState::AlreadyRunning => (s.state_already_running, BadgeVariant::Success),
+            TaskState::Succeeded => (s.state_succeeded, BadgeVariant::Success),
+            TaskState::Backoff => (s.state_backoff, BadgeVariant::Warning),
+            TaskState::CircuitOpen => (s.state_circuit_open, BadgeVariant::Error),
+            TaskState::Failed => (s.state_failed, BadgeVariant::Error),
+            TaskState::Pending => (s.state_pending, BadgeVariant::Neutral),
+            TaskState::Stopped => (s.state_stopped, BadgeVariant::Neutral),
         };
 
         let badge_h = 22.0;

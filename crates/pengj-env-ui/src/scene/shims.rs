@@ -12,17 +12,33 @@ use unbound_ui::math::Rect;
 use unbound_ui::widgets::ControlState;
 use unbound_ui::widgets::alert::{AlertDesc, Severity};
 use unbound_ui::widgets::badge::{BadgeDesc, BadgeVariant};
+use unbound_ui::widgets::button::{ButtonDesc, ButtonSize, ButtonVariant};
 use unbound_ui::widgets::progress::ProgressDesc;
 use unbound_ui::widgets::settings_card::{SettingsCardDesc, SettingsCardState};
 use unbound_ui::widgets::settings_expander::{
     SettingsExpanderDesc, SettingsExpanderItem, SettingsExpanderState,
 };
+use unbound_ui::widgets::spinner::SpinnerState;
 
-use crate::scene::{BANNER_HEIGHT, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for};
+use crate::scene::{
+    BANNER_HEIGHT, HitAction, HitTarget, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for,
+};
 use crate::state::{ShimsActionFilter, ShimsViewTab, UiState};
 
 const SHIM_BADGE_WIDTH: f32 = 82.0;
 const SHIM_BADGE_HEIGHT: f32 = 22.0;
+const SHIM_FILTER_BAR_HEIGHT: f32 = 30.0;
+
+fn shims_filter_items(all_label: &str) -> [(ShimsActionFilter, String, f32); 6] {
+    [
+        (ShimsActionFilter::All, String::from(all_label), 56.0),
+        (ShimsActionFilter::Create, String::from("CREATE"), 72.0),
+        (ShimsActionFilter::Update, String::from("UPDATE"), 72.0),
+        (ShimsActionFilter::Remove, String::from("REMOVE"), 76.0),
+        (ShimsActionFilter::Keep, String::from("KEEP"), 60.0),
+        (ShimsActionFilter::Skip, String::from("SKIP"), 60.0),
+    ]
+}
 
 #[derive(Debug, Clone)]
 struct ParsedShimLine {
@@ -115,6 +131,37 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
         }
         node_idx += 1;
         y += INFO_ROW_HEIGHT + ROW_GAP;
+
+        if state.shims_view_tab == ShimsViewTab::SyncDiff {
+            if y + SHIM_FILTER_BAR_HEIGHT >= top && y <= bottom {
+                let mut fx = body_rect.origin.x;
+                for (i, (filter, label, w)) in
+                    shims_filter_items(s.filter_all).into_iter().enumerate()
+                {
+                    if fx + w > body_rect.origin.x + width {
+                        break;
+                    }
+                    let btn_rect = Rect::new(fx, y, w, SHIM_FILTER_BAR_HEIGHT);
+                    let variant = if state.shims_action_filter == filter {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Subtle
+                    };
+                    let btn = ButtonDesc::label(label)
+                        .variant(variant)
+                        .size(ButtonSize::Sm);
+                    canvas.emit_widget(
+                        NODE_INFO_ROW_BASE + 900 + i as u64,
+                        &btn,
+                        btn_rect,
+                        ControlState::default(),
+                        &SpinnerState::default(),
+                    );
+                    fx += w + 6.0;
+                }
+            }
+            y += SHIM_FILTER_BAR_HEIGHT + ROW_GAP;
+        }
 
         let parsed: Vec<ParsedShimLine> = preview
             .lines
@@ -288,4 +335,96 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
     }
 
     canvas.pop_clip();
+}
+
+/// 计算 `App Shims` 视图内与绘制同源的交互热区（扫描、动作筛选与评分/差异行展开）。
+#[must_use]
+pub fn compute_shims_hit_targets(
+    state: &UiState,
+    body_rect: Rect,
+    scroll_y: f32,
+) -> Vec<HitTarget> {
+    let s = strings_for(state);
+    let top = body_rect.origin.y;
+    let bottom = body_rect.origin.y + body_rect.size.y;
+    let width = body_rect.size.x.max(220.0);
+    let mut y = body_rect.origin.y - scroll_y.max(0.0);
+    let mut targets = Vec::new();
+
+    if let Some(preview) = &state.shims_preview {
+        if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+            targets.push(HitTarget {
+                rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+                action: HitAction::ScanShims,
+            });
+        }
+        y += INFO_ROW_HEIGHT + ROW_GAP;
+
+        if state.shims_view_tab == ShimsViewTab::SyncDiff {
+            if y + SHIM_FILTER_BAR_HEIGHT >= top && y <= bottom {
+                let mut fx = body_rect.origin.x;
+                for (filter, _label, w) in shims_filter_items(s.filter_all) {
+                    if fx + w > body_rect.origin.x + width {
+                        break;
+                    }
+                    targets.push(HitTarget {
+                        rect: Rect::new(fx, y, w, SHIM_FILTER_BAR_HEIGHT),
+                        action: HitAction::SetShimsActionFilter(filter),
+                    });
+                    fx += w + 6.0;
+                }
+            }
+            y += SHIM_FILTER_BAR_HEIGHT + ROW_GAP;
+        }
+
+        let parsed: Vec<ParsedShimLine> = preview
+            .lines
+            .iter()
+            .map(|l| parse_shim_line(l))
+            .filter(|item| match state.shims_view_tab {
+                ShimsViewTab::ScanScores => true,
+                ShimsViewTab::SyncDiff => {
+                    state.shims_action_filter == ShimsActionFilter::All
+                        || item.action == state.shims_action_filter
+                }
+            })
+            .collect();
+
+        for item in &parsed {
+            let expanded = state.shims_expanded_keys.contains(&item.title);
+            let mut expander_items =
+                vec![SettingsExpanderItem::new(&item.detail).with_action_label(s.action_copy)];
+            if let Some(sc) = item.score {
+                expander_items.push(
+                    SettingsExpanderItem::new(format!("{}: {sc}/100", s.shims_score_label))
+                        .with_action_label(item.badge_label),
+                );
+            }
+            let probe = SettingsExpanderDesc::new(
+                Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+                &item.title,
+            )
+            .with_description(&item.detail)
+            .with_icon(FluentIcon::Rocket)
+            .with_items(expander_items)
+            .expanded(expanded);
+            let row_h = probe.total_height().max(INFO_ROW_HEIGHT);
+
+            if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+                targets.push(HitTarget {
+                    rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+                    action: HitAction::ToggleShimsExpanded(item.title.clone()),
+                });
+            }
+            y += row_h + ROW_GAP;
+        }
+        let _ = y;
+    } else if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            action: HitAction::ScanShims,
+        });
+    }
+
+    targets
 }

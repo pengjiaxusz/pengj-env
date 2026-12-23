@@ -16,7 +16,9 @@ use unbound_ui::widgets::settings_expander::{
     SettingsExpanderDesc, SettingsExpanderItem, SettingsExpanderState,
 };
 
-use crate::scene::{BANNER_HEIGHT, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for};
+use crate::scene::{
+    BANNER_HEIGHT, HitAction, HitTarget, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for,
+};
 use crate::state::UiState;
 
 /// 绘制 `Config & Plan` 与 `Repo Sync` 视图（支持垂直滚动）。
@@ -270,4 +272,116 @@ pub fn draw_config_page(
     }
 
     canvas.pop_clip();
+}
+
+/// 计算 `Config & Plan` 视图内与绘制同源的交互热区（校验、绑定仓库、目录复制与打开）。
+#[must_use]
+pub fn compute_config_hit_targets(
+    state: &UiState,
+    body_rect: Rect,
+    scroll_y: f32,
+) -> Vec<HitTarget> {
+    let s = strings_for(state);
+    let top = body_rect.origin.y;
+    let bottom = body_rect.origin.y + body_rect.size.y;
+    let width = body_rect.size.x.max(220.0);
+    let mut y = body_rect.origin.y - scroll_y.max(0.0);
+    let mut targets = Vec::new();
+
+    // 1. 只读配置校验卡片
+    let validation_h = if state.config_overview.validation_error.is_some() {
+        64.0
+    } else {
+        INFO_ROW_HEIGHT
+    };
+    if y + validation_h >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, validation_h),
+            action: HitAction::ValidateConfig,
+        });
+    }
+    y += validation_h + ROW_GAP;
+
+    // 2. local.toml 未忽略高危警示
+    let repo = &state.repo_status;
+    if repo.local_toml_exists && !repo.local_toml_ignored {
+        y += BANNER_HEIGHT + 14.0 + ROW_GAP;
+    }
+
+    // 3. 配置仓库状态与绑定入口
+    if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            action: HitAction::OpenRepoBindModal,
+        });
+    }
+    y += INFO_ROW_HEIGHT + ROW_GAP;
+
+    // 4. 预览摘要
+    if state.repo_preview.is_some() {
+        y += INFO_ROW_HEIGHT + ROW_GAP;
+    }
+
+    // 5. 脏文件清单展开区
+    if !repo.dirty_files.is_empty() {
+        let items: Vec<SettingsExpanderItem> = repo
+            .dirty_files
+            .iter()
+            .map(SettingsExpanderItem::new)
+            .collect();
+        let probe = SettingsExpanderDesc::new(
+            Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            format!("{} ({})", s.repo_dirty_files, repo.dirty_files.len()),
+        )
+        .with_icon(FluentIcon::FileText)
+        .with_items(items)
+        .expanded(true);
+        let h = probe.total_height().max(INFO_ROW_HEIGHT);
+        y += h + ROW_GAP;
+    }
+
+    // 6. 配置目录与状态目录（左右分半分别绑定 CopyText 与 OpenDirectory）
+    let half_w = (width * 0.5).max(80.0);
+    if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        let dir = state.config_overview.config_dir.clone();
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, half_w, INFO_ROW_HEIGHT),
+            action: HitAction::CopyText {
+                text: dir.clone(),
+                feedback: String::from(s.action_copied),
+            },
+        });
+        targets.push(HitTarget {
+            rect: Rect::new(
+                body_rect.origin.x + half_w,
+                y,
+                width - half_w,
+                INFO_ROW_HEIGHT,
+            ),
+            action: HitAction::OpenDirectory(dir),
+        });
+    }
+    y += INFO_ROW_HEIGHT + ROW_GAP;
+
+    if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        let dir = state.config_overview.state_dir.clone();
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, half_w, INFO_ROW_HEIGHT),
+            action: HitAction::CopyText {
+                text: dir.clone(),
+                feedback: String::from(s.action_copied),
+            },
+        });
+        targets.push(HitTarget {
+            rect: Rect::new(
+                body_rect.origin.x + half_w,
+                y,
+                width - half_w,
+                INFO_ROW_HEIGHT,
+            ),
+            action: HitAction::OpenDirectory(dir),
+        });
+    }
+
+    targets
 }

@@ -17,7 +17,9 @@ use unbound_ui::widgets::settings_expander::{
     SettingsExpanderDesc, SettingsExpanderItem, SettingsExpanderState,
 };
 
-use crate::scene::{BANNER_HEIGHT, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for};
+use crate::scene::{
+    BANNER_HEIGHT, HitAction, HitTarget, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for,
+};
 use crate::state::{EnvChangeKindFilter, ScopeFilter, UiState};
 
 /// 动作徽标固定槽位宽度（像素），确保所有差异行的左基线严格对齐。
@@ -278,4 +280,106 @@ pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &m
     }
 
     canvas.pop_clip();
+}
+
+/// 计算 `Env Sync` 视图内与绘制同源的交互热区（顶部旧 YAML 导入卡片、差异行展开/收起及值复制）。
+#[must_use]
+pub fn compute_env_hit_targets(state: &UiState, body_rect: Rect, scroll_y: f32) -> Vec<HitTarget> {
+    let s = strings_for(state);
+    let top = body_rect.origin.y;
+    let bottom = body_rect.origin.y + body_rect.size.y;
+    let width = body_rect.size.x.max(220.0);
+    let mut y = body_rect.origin.y - scroll_y.max(0.0);
+    let mut targets = Vec::new();
+
+    if let Some(preview) = &state.env_preview {
+        let parsed: Vec<ParsedEnvDiff> = preview
+            .lines
+            .iter()
+            .map(|l| parse_env_diff_line(l))
+            .filter(|d| d.matches_filters(state.env_scope_filter, state.env_kind_filter))
+            .collect();
+
+        if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+            targets.push(HitTarget {
+                rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+                action: HitAction::OpenLegacyYamlModal,
+            });
+        }
+        y += INFO_ROW_HEIGHT + ROW_GAP;
+
+        if parsed.is_empty() {
+            let h = BANNER_HEIGHT + 8.0;
+            y += h + ROW_GAP;
+        } else {
+            for item in &parsed {
+                let expanded = state.env_expanded_keys.contains(&item.key_name)
+                    || item.kind == EnvChangeKindFilter::UpdatePath;
+                let mut expander_items = Vec::new();
+                let mut copy_values = Vec::new();
+                if let Some(before) = &item.before {
+                    expander_items.push(
+                        SettingsExpanderItem::new(format!("{}: {before}", s.env_before_label))
+                            .with_action_label(s.action_copy),
+                    );
+                    copy_values.push(before.clone());
+                }
+                if let Some(after) = &item.after {
+                    expander_items.push(
+                        SettingsExpanderItem::new(format!("{}: {after}", s.env_after_label))
+                            .with_action_label(s.action_copy),
+                    );
+                    copy_values.push(after.clone());
+                }
+                if expander_items.is_empty() {
+                    expander_items.push(
+                        SettingsExpanderItem::new(&item.raw).with_action_label(s.action_copy),
+                    );
+                    copy_values.push(item.raw.clone());
+                }
+
+                let probe = SettingsExpanderDesc::new(
+                    Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+                    &item.key_name,
+                )
+                .with_description(format!("[{}] {}", item.scope_tag, item.raw))
+                .with_icon(FluentIcon::Sync)
+                .with_items(expander_items)
+                .expanded(expanded);
+                let row_h = probe.total_height().max(INFO_ROW_HEIGHT);
+
+                if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+                    targets.push(HitTarget {
+                        rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+                        action: HitAction::ToggleEnvExpanded(item.key_name.clone()),
+                    });
+                }
+                if expanded {
+                    let item_h =
+                        ((row_h - INFO_ROW_HEIGHT) / copy_values.len().max(1) as f32).max(24.0);
+                    for (i, val) in copy_values.into_iter().enumerate() {
+                        let iy = y + INFO_ROW_HEIGHT + (i as f32) * item_h;
+                        if iy + item_h >= top && iy <= bottom {
+                            targets.push(HitTarget {
+                                rect: Rect::new(body_rect.origin.x, iy, width, item_h),
+                                action: HitAction::CopyText {
+                                    text: val,
+                                    feedback: String::from(s.action_copied),
+                                },
+                            });
+                        }
+                    }
+                }
+                y += row_h + ROW_GAP;
+            }
+        }
+        let _ = y;
+    } else if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            action: HitAction::OpenLegacyYamlModal,
+        });
+    }
+
+    targets
 }

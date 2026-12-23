@@ -51,8 +51,8 @@ pub fn build_confirm_alert_dialog(state: &UiState, confirm: &ConfirmAction) -> S
     };
     let message = format!(
         "{}\n{}\n{}",
-        confirm.target_label(),
-        confirm.prompt_label(),
+        confirm.target_label_localized(&s),
+        confirm.prompt_label_localized(&s),
         s.confirm_dialog_hint
     );
     let op_key = confirm.pending_op_key();
@@ -169,6 +169,10 @@ pub const NODE_REPO_BIND_MODAL: u64 = 0xB14D_0001;
 pub const NODE_REPO_BIND_MODAL_CANCEL: u64 = 0xB14D_0002;
 /// 配置仓库绑定弹窗提交按钮键。
 pub const NODE_REPO_BIND_MODAL_SUBMIT: u64 = 0xB14D_0003;
+/// 配置仓库绑定弹窗目标地址输入框键。
+pub const NODE_REPO_BIND_TARGET_INPUT: u64 = 0xB14D_0004;
+/// 配置仓库绑定弹窗分支输入框键。
+pub const NODE_REPO_BIND_BRANCH_INPUT: u64 = 0xB14D_0005;
 
 /// 配置仓库推送提交消息弹窗根键。
 pub const NODE_REPO_PUSH_MODAL: u64 = 0x9054_0001;
@@ -280,12 +284,12 @@ pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> boo
                     } else {
                         ValidationState::None
                     });
-                col.text_input_fill(mix_key(NODE_REPO_BIND_MODAL, 3), target_input);
+                col.text_input_fill(NODE_REPO_BIND_TARGET_INPUT, target_input);
 
                 let branch_input = TextInputDesc::new(Rect::ZERO)
                     .with_accessible_name(s.repo_bind_branch_label)
                     .with_value(&bind_state.branch);
-                col.text_input_fill(mix_key(NODE_REPO_BIND_MODAL, 4), branch_input);
+                col.text_input_fill(NODE_REPO_BIND_BRANCH_INPUT, branch_input);
 
                 if let Some(err) = bind_state.error.as_deref() {
                     let display_err = if err.to_ascii_lowercase().contains("credential") {

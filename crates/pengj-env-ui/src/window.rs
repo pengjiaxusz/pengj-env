@@ -45,15 +45,16 @@ use crate::layout::DEFAULT_VIEWPORT;
 use crate::scene::{
     HitAction, NAV_ID_THEME, NODE_ALERTS_MODAL_CLOSE, NODE_ALERTS_MODAL_SCRIM, NODE_CONFIRM_CANCEL,
     NODE_CONFIRM_OK, NODE_DETAIL_DRAWER_CLOSE, NODE_DETAIL_DRAWER_SCRIM,
-    NODE_REPO_BIND_MODAL_CANCEL, NODE_REPO_BIND_MODAL_SUBMIT, NODE_REPO_PUSH_MODAL_CANCEL,
-    NODE_REPO_PUSH_MODAL_PREVIEW, NODE_REPO_PUSH_MODAL_SUBMIT, NODE_YAML_MODAL_CANCEL,
-    NODE_YAML_MODAL_CONVERT, NODE_YAML_MODAL_COPY, PengjEnvSettingsView, build_navigation_shell,
-    build_settings_canvas_view, compute_content_layout, draw_aggregated_alerts_declarative,
-    draw_confirm_dialog_declarative, draw_page_modals_slot, draw_task_detail_drawer_declarative,
-    draw_with_navigation_and_scroll, id_to_nav_page, strings_for, sync_navigation_shell,
+    NODE_REPO_BIND_BRANCH_INPUT, NODE_REPO_BIND_MODAL_CANCEL, NODE_REPO_BIND_MODAL_SUBMIT,
+    NODE_REPO_BIND_TARGET_INPUT, NODE_REPO_PUSH_MODAL_CANCEL, NODE_REPO_PUSH_MODAL_PREVIEW,
+    NODE_REPO_PUSH_MODAL_SUBMIT, NODE_YAML_MODAL_CANCEL, NODE_YAML_MODAL_CONVERT,
+    NODE_YAML_MODAL_COPY, PengjEnvSettingsView, build_navigation_shell, build_settings_canvas_view,
+    compute_content_layout, draw_aggregated_alerts_declarative, draw_confirm_dialog_declarative,
+    draw_page_modals_slot, draw_task_detail_drawer_declarative, draw_with_navigation_and_scroll,
+    id_to_nav_page, strings_for, sync_navigation_shell,
 };
 use crate::state::{
-    ConfirmAction, FeedbackBanner, NavPage, PENDING_OP_RELOAD, UiAction, UiState,
+    ConfirmAction, FeedbackBanner, NavPage, PENDING_OP_RELOAD, RepoBindField, UiAction, UiState,
     clone_settings_store, pending_op_bootstrap_key, pending_op_elevated_key,
     pending_op_restart_key, pending_op_shutdown_key, pending_op_stop_key, reduce,
     set_store_theme_preference, store_backdrop_preference,
@@ -791,6 +792,20 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 }
                 true
             }
+            NODE_REPO_BIND_TARGET_INPUT => {
+                reduce(
+                    &mut self.state,
+                    UiAction::SetRepoBindFocus(RepoBindField::Target),
+                );
+                true
+            }
+            NODE_REPO_BIND_BRANCH_INPUT => {
+                reduce(
+                    &mut self.state,
+                    UiAction::SetRepoBindFocus(RepoBindField::Branch),
+                );
+                true
+            }
             NODE_REPO_BIND_MODAL_CANCEL => {
                 reduce(&mut self.state, UiAction::CloseRepoBindModal);
                 true
@@ -799,11 +814,10 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
                 if let Some(modal) = self.state.repo_bind_modal.clone() {
                     let target = modal.target.trim().to_string();
                     if target.is_empty() {
+                        let msg = strings_for(&self.state).repo_target_required;
                         reduce(
                             &mut self.state,
-                            UiAction::SetRepoBindError(Some(String::from(
-                                "Repository target is required",
-                            ))),
+                            UiAction::SetRepoBindError(Some(String::from(msg))),
                         );
                     } else {
                         let branch = {
@@ -885,6 +899,19 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         false
     }
 
+    /// 在 `repo_bind_modal` 打开时响应 `Tab` 键，在 `target` 与 `branch` 输入框间切换焦点。
+    pub fn handle_modal_tab(&mut self) -> bool {
+        if let Some(modal) = &self.state.repo_bind_modal {
+            let next = match modal.focused_field {
+                RepoBindField::Target => RepoBindField::Branch,
+                RepoBindField::Branch => RepoBindField::Target,
+            };
+            reduce(&mut self.state, UiAction::SetRepoBindFocus(next));
+            return true;
+        }
+        false
+    }
+
     /// 将字符输入路由至当前激活的业务弹窗文本字段（旧 YAML 导入 / Repo Bind / Repo Push）。
     pub fn handle_modal_text_input(&mut self, text: &str) -> bool {
         let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
@@ -898,13 +925,16 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             return true;
         }
         if let Some(modal) = self.state.repo_bind_modal.clone() {
-            let mut target = modal.target;
-            target.push_str(&filtered);
+            let (mut target, mut branch) = (modal.target, modal.branch);
+            match modal.focused_field {
+                RepoBindField::Target => target.push_str(&filtered),
+                RepoBindField::Branch => branch.push_str(&filtered),
+            }
             reduce(
                 &mut self.state,
                 UiAction::UpdateRepoBindModal {
                     target,
-                    branch: modal.branch,
+                    branch,
                     dry_run: modal.dry_run,
                 },
             );
@@ -937,16 +967,26 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             return true;
         }
         if let Some(modal) = self.state.repo_bind_modal.clone() {
-            if modal.target.is_empty() {
-                return false;
+            let (mut target, mut branch) = (modal.target, modal.branch);
+            match modal.focused_field {
+                RepoBindField::Target => {
+                    if target.is_empty() {
+                        return false;
+                    }
+                    target.pop();
+                }
+                RepoBindField::Branch => {
+                    if branch.is_empty() {
+                        return false;
+                    }
+                    branch.pop();
+                }
             }
-            let mut target = modal.target;
-            target.pop();
             reduce(
                 &mut self.state,
                 UiAction::UpdateRepoBindModal {
                     target,
-                    branch: modal.branch,
+                    branch,
                     dry_run: modal.dry_run,
                 },
             );
@@ -1105,6 +1145,12 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             }
             HitAction::ToggleAggregatedAlerts => {
                 reduce(&mut self.state, UiAction::ToggleAggregatedAlerts);
+                if let Some(c) = ctx {
+                    c.invalidate();
+                }
+            }
+            HitAction::ToggleLogTaskSelect => {
+                reduce(&mut self.state, UiAction::ToggleLogTaskSelect);
                 if let Some(c) = ctx {
                     c.invalidate();
                 }
@@ -2111,6 +2157,15 @@ impl<C: ControlPlaneClient + 'static> Application for PengjEnvApplication<C> {
                 }
             }
             AppEvent::Key {
+                key: AppKey::Tab,
+                pressed: true,
+                ..
+            } if !on_settings => {
+                if self.facade.app_mut().handle_modal_tab() {
+                    return EventOutcome::stopping(DirtyFlags::ALL);
+                }
+            }
+            AppEvent::Key {
                 key: AppKey::Escape,
                 pressed: true,
                 ..
@@ -2730,8 +2785,9 @@ mod tests {
             unbound_ui::math::Rect::new(0.0, 0.0, 800.0, 500.0),
         );
         let labels: Vec<&str> = buttons.iter().map(|b| b.label.as_str()).collect();
-        assert!(labels.contains(&"Check Updates"));
-        assert!(labels.contains(&"Update Settings"));
+        let s = crate::scene::strings_for(&system_state);
+        assert!(labels.contains(&s.system_check_update));
+        assert!(labels.contains(&s.system_update_settings));
         assert!(!labels.contains(&"Dry-Run Update"));
         assert!(!labels.contains(&"Self Update"));
 

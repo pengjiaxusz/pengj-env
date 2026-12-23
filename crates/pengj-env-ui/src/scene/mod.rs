@@ -39,11 +39,11 @@ use crate::state::{
 pub use modals::{
     NODE_ALERTS_MODAL, NODE_ALERTS_MODAL_CLOSE, NODE_ALERTS_MODAL_SCRIM, NODE_CONFIRM_CANCEL,
     NODE_CONFIRM_DIALOG, NODE_CONFIRM_OK, NODE_DETAIL_DRAWER, NODE_DETAIL_DRAWER_CLOSE,
-    NODE_DETAIL_DRAWER_SCRIM, NODE_REPO_BIND_MODAL, NODE_REPO_BIND_MODAL_CANCEL,
-    NODE_REPO_BIND_MODAL_SUBMIT, NODE_REPO_PUSH_MODAL, NODE_REPO_PUSH_MODAL_CANCEL,
-    NODE_REPO_PUSH_MODAL_PREVIEW, NODE_REPO_PUSH_MODAL_SUBMIT, NODE_YAML_MODAL,
-    NODE_YAML_MODAL_CANCEL, NODE_YAML_MODAL_CONVERT, NODE_YAML_MODAL_COPY,
-    build_confirm_alert_dialog, draw_aggregated_alerts_declarative,
+    NODE_DETAIL_DRAWER_SCRIM, NODE_REPO_BIND_BRANCH_INPUT, NODE_REPO_BIND_MODAL,
+    NODE_REPO_BIND_MODAL_CANCEL, NODE_REPO_BIND_MODAL_SUBMIT, NODE_REPO_BIND_TARGET_INPUT,
+    NODE_REPO_PUSH_MODAL, NODE_REPO_PUSH_MODAL_CANCEL, NODE_REPO_PUSH_MODAL_PREVIEW,
+    NODE_REPO_PUSH_MODAL_SUBMIT, NODE_YAML_MODAL, NODE_YAML_MODAL_CANCEL, NODE_YAML_MODAL_CONVERT,
+    NODE_YAML_MODAL_COPY, build_confirm_alert_dialog, draw_aggregated_alerts_declarative,
     draw_confirm_dialog_declarative, draw_page_modals_slot,
 };
 pub use settings_view::{
@@ -115,6 +115,7 @@ pub(crate) const NODE_TASK_ACTION_BASE: u64 = 4_000;
 pub(crate) const NODE_LOG_HEADER: u64 = 5_000;
 pub(crate) const NODE_LOG_TERMINAL: u64 = 5_001;
 pub(crate) const NODE_LOG_SEARCH: u64 = 5_002;
+pub(crate) const NODE_LOG_TASK_SELECT: u64 = 5_003;
 pub(crate) const NODE_INFO_ROW_BASE: u64 = 6_000;
 
 /// 声明式设置中心外层宿主容器节点键。
@@ -138,6 +139,7 @@ pub enum HitAction {
     ClearFeedback,
     ToggleAggregatedAlerts,
     SelectTask(String),
+    ToggleLogTaskSelect,
     OpenTaskDetail { name: String, scope: RuntimeScope },
     CloseTaskDetail,
     RestartTask { name: String, scope: RuntimeScope },

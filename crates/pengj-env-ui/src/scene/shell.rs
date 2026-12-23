@@ -363,7 +363,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     rx -= w;
                     buttons.push(ToolbarButton {
                         rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
-                        label: String::from("Stop Service"),
+                        label: String::from(s.action_stop_service),
                         active: state.pending_confirm == Some(ConfirmAction::ShutdownService),
                         danger: true,
                         icon: Some(FluentIcon::Stop),
@@ -380,7 +380,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     rx -= w;
                     buttons.push(ToolbarButton {
                         rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
-                        label: String::from("Stop Agent"),
+                        label: String::from(s.action_stop_agent),
                         active: state.pending_confirm == Some(ConfirmAction::ShutdownAgent),
                         danger: true,
                         icon: Some(FluentIcon::Stop),
@@ -410,7 +410,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                "Prev",
+                s.action_prev,
                 68.0,
                 false,
                 false,
@@ -421,7 +421,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                "Next",
+                s.action_next,
                 68.0,
                 false,
                 false,
@@ -870,7 +870,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                "Check Updates",
+                s.system_check_update,
                 130.0,
                 false,
                 false,
@@ -881,7 +881,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
             push_left(
                 &mut buttons,
                 &mut x,
-                "Update Settings",
+                s.system_update_settings,
                 142.0,
                 false,
                 false,
@@ -897,7 +897,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     rx -= w;
                     buttons.push(ToolbarButton {
                         rect: Rect::new(rx, y, w, TOOLBAR_HEIGHT),
-                        label: String::from("Stop Service"),
+                        label: String::from(s.action_stop_service),
                         active: state.pending_confirm == Some(ConfirmAction::ShutdownService),
                         danger: true,
                         icon: Some(FluentIcon::Stop),
@@ -914,7 +914,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     rx -= stop_w;
                     buttons.push(ToolbarButton {
                         rect: Rect::new(rx, y, stop_w, TOOLBAR_HEIGHT),
-                        label: String::from("Stop Agent"),
+                        label: String::from(s.action_stop_agent),
                         active: state.pending_confirm == Some(ConfirmAction::ShutdownAgent),
                         danger: true,
                         icon: Some(FluentIcon::Stop),
@@ -929,7 +929,7 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     rx -= reload_w;
                     buttons.push(ToolbarButton {
                         rect: Rect::new(rx, y, reload_w, TOOLBAR_HEIGHT),
-                        label: String::from("Graceful Reload"),
+                        label: String::from(s.action_graceful_reload),
                         active: false,
                         danger: false,
                         icon: Some(FluentIcon::Sync),
@@ -1113,105 +1113,37 @@ pub fn compute_content_hit_targets_with_scroll(
         }
         NavPage::Logs => {
             let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
-            let header_rect = Rect::new(
-                list_rect.origin.x,
-                list_rect.origin.y,
-                list_rect.size.x.max(240.0),
-                44.0,
-            );
-            targets.push(HitTarget {
-                rect: header_rect,
-                action: HitAction::CycleTask(1),
-            });
-            if !state.log_query.is_empty() {
-                let search_rect = Rect::new(
-                    list_rect.origin.x,
-                    header_rect.origin.y + header_rect.size.y + 8.0,
-                    list_rect.size.x.max(240.0),
-                    40.0,
-                );
-                targets.push(HitTarget {
-                    rect: search_rect,
-                    action: HitAction::ClearLogQuery,
-                });
-            }
+            targets.extend(super::logs::compute_logs_hit_targets(state, list_rect));
         }
         NavPage::Env => {
             let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
-            let top_card = Rect::new(
-                list_rect.origin.x,
-                list_rect.origin.y - scroll_y.max(0.0),
-                list_rect.size.x.max(240.0),
-                48.0,
-            );
-            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
-                targets.push(HitTarget {
-                    rect: top_card,
-                    action: HitAction::OpenLegacyYamlModal,
-                });
-            }
+            targets.extend(super::env::compute_env_hit_targets(
+                state, list_rect, scroll_y,
+            ));
         }
         NavPage::Shims => {
             let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
-            let top_card = Rect::new(
-                list_rect.origin.x,
-                list_rect.origin.y - scroll_y.max(0.0),
-                list_rect.size.x.max(240.0),
-                48.0,
-            );
-            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
-                targets.push(HitTarget {
-                    rect: top_card,
-                    action: HitAction::ScanShims,
-                });
-            }
+            targets.extend(super::shims::compute_shims_hit_targets(
+                state, list_rect, scroll_y,
+            ));
         }
         NavPage::Config => {
             let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
-            let top_card = Rect::new(
-                list_rect.origin.x,
-                list_rect.origin.y - scroll_y.max(0.0),
-                list_rect.size.x.max(240.0),
-                48.0,
-            );
-            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
-                targets.push(HitTarget {
-                    rect: top_card,
-                    action: HitAction::OpenRepoBindModal,
-                });
-            }
+            targets.extend(super::config::compute_config_hit_targets(
+                state, list_rect, scroll_y,
+            ));
         }
         NavPage::Bootstrap => {
             let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
-            let top_card = Rect::new(
-                list_rect.origin.x,
-                list_rect.origin.y - scroll_y.max(0.0),
-                list_rect.size.x.max(240.0),
-                48.0,
-            );
-            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
-                targets.push(HitTarget {
-                    rect: top_card,
-                    action: HitAction::PreviewBootstrap {
-                        op: state.bootstrap_preview_op,
-                    },
-                });
-            }
+            targets.extend(super::bootstrap::compute_bootstrap_hit_targets(
+                state, list_rect, scroll_y,
+            ));
         }
         NavPage::System => {
             let list_rect = page_content_below_toolbar(content_layout.page_body_rect);
-            let top_card = Rect::new(
-                list_rect.origin.x,
-                list_rect.origin.y - scroll_y.max(0.0),
-                list_rect.size.x.max(240.0),
-                48.0,
-            );
-            if top_card.origin.y + top_card.size.y >= list_rect.origin.y {
-                targets.push(HitTarget {
-                    rect: top_card,
-                    action: HitAction::CopyDiagnostics,
-                });
-            }
+            targets.extend(super::system::compute_system_hit_targets(
+                state, list_rect, scroll_y,
+            ));
         }
         NavPage::Settings => {}
     }

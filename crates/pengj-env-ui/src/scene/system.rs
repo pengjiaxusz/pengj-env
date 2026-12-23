@@ -19,7 +19,9 @@ use unbound_ui::widgets::settings_expander::{
     SettingsExpanderDesc, SettingsExpanderItem, SettingsExpanderState,
 };
 
-use crate::scene::{BANNER_HEIGHT, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for};
+use crate::scene::{
+    BANNER_HEIGHT, HitAction, HitTarget, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for,
+};
 use crate::state::UiState;
 use crate::updater::unified_update_status_summary;
 
@@ -261,4 +263,49 @@ pub fn draw_system_page(
     }
 
     canvas.pop_clip();
+}
+
+/// 计算 `System & Updates` 视图内与绘制同源的交互热区（诊断信息复制、检查更新）。
+#[must_use]
+pub fn compute_system_hit_targets(
+    state: &UiState,
+    body_rect: Rect,
+    scroll_y: f32,
+) -> Vec<HitTarget> {
+    let width = body_rect.size.x.max(240.0);
+    let desc_h = (DESCRIPTION_ROW_HEIGHT * 4.0).min(body_rect.size.y);
+    let rest_y = body_rect.origin.y + desc_h + ROW_GAP;
+    let rest_h = (body_rect.origin.y + body_rect.size.y - rest_y).max(0.0);
+    if rest_h <= 0.0 {
+        return Vec::new();
+    }
+
+    let top = rest_y;
+    let bottom = rest_y + rest_h;
+    let mut y = rest_y - scroll_y.max(0.0);
+    let mut targets = Vec::new();
+
+    // 1. 诊断信息摘要一键复制卡片
+    if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            action: HitAction::CopyDiagnostics,
+        });
+    }
+    y += INFO_ROW_HEIGHT + ROW_GAP;
+
+    // 2. Service 离线态排查引导
+    if !state.service_online() {
+        y += BANNER_HEIGHT + 12.0 + ROW_GAP;
+    }
+
+    // 3. 统一更新状态卡片
+    if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            action: HitAction::CheckUpdate,
+        });
+    }
+
+    targets
 }

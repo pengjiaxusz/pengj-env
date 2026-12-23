@@ -14,7 +14,9 @@ use unbound_ui::widgets::ControlState;
 use unbound_ui::widgets::alert::{AlertDesc, Severity};
 use unbound_ui::widgets::settings_card::{SettingsCardDesc, SettingsCardState};
 
-use crate::scene::{BANNER_HEIGHT, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for};
+use crate::scene::{
+    BANNER_HEIGHT, HitAction, HitTarget, INFO_ROW_HEIGHT, NODE_INFO_ROW_BASE, ROW_GAP, strings_for,
+};
 use crate::state::UiState;
 
 /// 正向操作区与高危操作区之间的物理隔离间距（像素）。
@@ -193,4 +195,46 @@ pub fn draw_bootstrap_page(
     }
 
     canvas.pop_clip();
+}
+
+/// 计算 `Bootstrap` 视图内与绘制同源的交互热区。
+#[must_use]
+pub fn compute_bootstrap_hit_targets(
+    state: &UiState,
+    body_rect: Rect,
+    scroll_y: f32,
+) -> Vec<HitTarget> {
+    let top = body_rect.origin.y;
+    let bottom = body_rect.origin.y + body_rect.size.y;
+    let width = body_rect.size.x.max(220.0);
+    let mut y = body_rect.origin.y - scroll_y.max(0.0);
+    let mut targets = Vec::new();
+
+    // 当前模式卡片
+    if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            action: HitAction::PreviewBootstrap {
+                op: state.bootstrap_preview_op,
+            },
+        });
+    }
+    y += INFO_ROW_HEIGHT + ROW_GAP;
+
+    // 在线/已安装状态卡片（User / System）
+    if state.bootstrap_status.is_some() {
+        y += (INFO_ROW_HEIGHT + ROW_GAP) * 2.0;
+    }
+
+    // 分区一：正向标准操作（Install / Start）预览卡片
+    if y + INFO_ROW_HEIGHT >= top && y <= bottom {
+        targets.push(HitTarget {
+            rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
+            action: HitAction::PreviewBootstrap {
+                op: state.bootstrap_preview_op,
+            },
+        });
+    }
+
+    targets
 }
