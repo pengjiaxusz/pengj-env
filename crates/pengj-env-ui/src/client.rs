@@ -17,14 +17,15 @@ use pengj_env_core::bootstrap::{
 use pengj_env_core::broker::read_ipc_token;
 use pengj_env_core::config::{LoadContext, load_from_dir};
 use pengj_env_core::env_sync::{
-    EnvChangeKind, EnvScope, SystemEnvStore, apply_env_sync as core_apply_env_sync, plan_env_sync,
+    EnvChangeKind, EnvScope, SystemEnvStore, apply_env_sync as core_apply_env_sync,
+    import_legacy_yaml_to_toml, plan_env_sync,
 };
 use pengj_env_core::ipc::{IpcRequest, IpcResponse, default_ipc_endpoint, send_ipc_request};
 use pengj_env_core::log_rotator::read_tail_lines;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use pengj_env_core::repo_sync::{
-    DEFAULT_PUSH_COMMIT_MESSAGE, RepoStatusReport, RepoSyncReport, pull_repo, push_repo,
-    query_repo_status,
+    DEFAULT_PUSH_COMMIT_MESSAGE, DEFAULT_REPO_BRANCH, RepoStatusReport, RepoSyncReport, bind_repo,
+    pull_repo, push_repo, query_repo_status,
 };
 use pengj_env_core::shims::{ShimActionKind, SystemShimBackend, apply_shim_sync, discover_apps};
 use pengj_env_core::supervisor::TaskState;
@@ -32,7 +33,7 @@ use pengj_env_core::updater::{
     DEFAULT_GITHUB_REPO, SelfUpdateOptions, SystemArchiveExtractor, SystemReleaseTransport,
     check_for_update, current_release_target, execute_self_update,
 };
-use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
+use pengj_env_core::{PrivilegeLevel, ReadinessProbe, RuntimeScope, TaskKind};
 
 /// 单个作用域控制面端点的连接状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +55,20 @@ pub struct TaskViewItem {
     pub restart_count: u32,
     pub consecutive_failures: u32,
     pub source_label: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env_count: usize,
+    #[serde(default)]
+    pub after: Vec<String>,
+    #[serde(default)]
+    pub probe_summary: Option<String>,
+    #[serde(default)]
+    pub last_exit_code: Option<i32>,
 }
 
 /// 面向配置与启动计划页的拓扑任务项（对应 `pengj-env plan`）。
@@ -64,6 +79,18 @@ pub struct PlanItemView {
     pub scope: RuntimeScope,
     pub privilege: PrivilegeLevel,
     pub fingerprint: String,
+    #[serde(default)]
+    pub after: Vec<String>,
+    #[serde(default)]
+    pub source_label: String,
+}
+
+/// 将核心 `ReadinessProbe` 格式化为面向任务详情抽屉的只读摘要文本。
+#[must_use]
+pub fn format_readiness_probe(probe: &ReadinessProbe) -> String {
+    match probe {
+        ReadinessProbe::Tcp { addr, timeout_ms } => format!("tcp://{addr} ({timeout_ms}ms)"),
+    }
 }
 
 /// 面向配置与引导页的只读配置概览。
@@ -169,6 +196,8 @@ pub struct RepoStatusView {
     pub branch: Option<String>,
     pub head_commit: Option<String>,
     pub dirty_count: usize,
+    #[serde(default)]
+    pub dirty_files: Vec<String>,
     pub ahead: u32,
     pub behind: u32,
     pub local_toml_exists: bool,
@@ -184,6 +213,7 @@ impl From<RepoStatusReport> for RepoStatusView {
             branch: r.branch,
             head_commit: r.head_commit,
             dirty_count: r.dirty_files.len(),
+            dirty_files: r.dirty_files,
             ahead: r.ahead,
             behind: r.behind,
             local_toml_exists: r.local_toml_exists,
@@ -327,6 +357,32 @@ pub trait ControlPlaneClient: Send + Sync {
     fn push_repo(&self, _dry_run: bool) -> Result<RepoSyncView, String> {
         Err(String::from("repo push is not supported by this client"))
     }
+
+    /// 预览或执行带自定义提交消息的配置仓库推送（对应 `pengj-env repo push --message`）。
+    fn push_repo_with_message(
+        &self,
+        dry_run: bool,
+        _commit_message: &str,
+    ) -> Result<RepoSyncView, String> {
+        self.push_repo(dry_run)
+    }
+
+    /// 将旧版 `environment_variables.yaml` 文本转换为 `[env]` TOML 预览（不落盘）。
+    fn import_legacy_yaml(&self, _yaml_content: &str) -> Result<String, String> {
+        Err(String::from(
+            "legacy YAML import is not supported by this client",
+        ))
+    }
+
+    /// 绑定本机配置目录到目标 Git 仓库（支持 Dry-Run 与分支指定）。
+    fn bind_repo(
+        &self,
+        _target: &str,
+        _branch: Option<&str>,
+        _dry_run: bool,
+    ) -> Result<RepoSyncView, String> {
+        Err(String::from("repo bind is not supported by this client"))
+    }
 }
 
 /// 生产环境双作用域本机 IPC 聚合客户端。
@@ -440,7 +496,18 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             validation_error: None,
         };
 
-        let mut declared_meta: std::collections::HashMap<String, (PrivilegeLevel, String)> =
+        struct DeclaredTaskMeta {
+            privilege: PrivilegeLevel,
+            source_label: String,
+            command: String,
+            args: Vec<String>,
+            cwd: Option<String>,
+            env_count: usize,
+            after: Vec<String>,
+            probe_summary: Option<String>,
+        }
+
+        let mut declared_meta: std::collections::HashMap<String, DeclaredTaskMeta> =
             std::collections::HashMap::new();
         let mut offline_tasks = Vec::new();
         let mut plan_items = Vec::new();
@@ -457,13 +524,29 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| String::from("config.toml"));
-                    declared_meta.insert(task.name.clone(), (task.privilege, src.clone()));
+                    let cwd = task.workdir.as_ref().map(|p| p.display().to_string());
+                    let probe_summary = task.readiness.as_ref().map(format_readiness_probe);
+                    declared_meta.insert(
+                        task.name.clone(),
+                        DeclaredTaskMeta {
+                            privilege: task.privilege,
+                            source_label: src.clone(),
+                            command: task.command.clone(),
+                            args: task.args.clone(),
+                            cwd: cwd.clone(),
+                            env_count: task.env.len(),
+                            after: task.after.clone(),
+                            probe_summary: probe_summary.clone(),
+                        },
+                    );
                     plan_items.push(PlanItemView {
                         name: task.name.clone(),
                         kind: task.kind,
                         scope: task.scope,
                         privilege: task.privilege,
                         fingerprint: task.fingerprint().as_str().to_owned(),
+                        after: task.after.clone(),
+                        source_label: src.clone(),
                     });
                     offline_tasks.push(TaskViewItem {
                         name: task.name.clone(),
@@ -475,6 +558,13 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         restart_count: 0,
                         consecutive_failures: 0,
                         source_label: src,
+                        command: task.command.clone(),
+                        args: task.args.clone(),
+                        cwd,
+                        env_count: task.env.len(),
+                        after: task.after.clone(),
+                        probe_summary,
+                        last_exit_code: None,
                     });
                 }
             }
@@ -511,10 +601,29 @@ impl ControlPlaneClient for LocalControlPlaneClient {
         let agent_connection = match send_ipc_request(&self.agent_endpoint, &IpcRequest::Status) {
             Ok(IpcResponse::Status { tasks }) => {
                 for snap in tasks {
-                    let (privilege, source_label) = declared_meta
-                        .get(&snap.name)
-                        .cloned()
-                        .unwrap_or((PrivilegeLevel::User, String::from("live-agent")));
+                    let (privilege, source_label, command, args, cwd, env_count, after, probe) =
+                        match declared_meta.get(&snap.name) {
+                            Some(meta) => (
+                                meta.privilege,
+                                meta.source_label.clone(),
+                                meta.command.clone(),
+                                meta.args.clone(),
+                                meta.cwd.clone(),
+                                meta.env_count,
+                                meta.after.clone(),
+                                meta.probe_summary.clone(),
+                            ),
+                            None => (
+                                PrivilegeLevel::User,
+                                String::from("live-agent"),
+                                String::new(),
+                                Vec::new(),
+                                None,
+                                0,
+                                Vec::new(),
+                                None,
+                            ),
+                        };
                     live_tasks.push(TaskViewItem {
                         name: snap.name,
                         kind: snap.kind,
@@ -525,6 +634,13 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         restart_count: snap.restart_count,
                         consecutive_failures: snap.consecutive_failures,
                         source_label,
+                        command,
+                        args,
+                        cwd,
+                        env_count,
+                        after,
+                        probe_summary: probe,
+                        last_exit_code: snap.last_exit_code,
                     });
                 }
                 ScopeConnectionState::Online
@@ -536,10 +652,29 @@ impl ControlPlaneClient for LocalControlPlaneClient {
         {
             Ok(IpcResponse::Status { tasks }) => {
                 for snap in tasks {
-                    let (privilege, source_label) = declared_meta
-                        .get(&snap.name)
-                        .cloned()
-                        .unwrap_or((PrivilegeLevel::Elevated, String::from("live-service")));
+                    let (privilege, source_label, command, args, cwd, env_count, after, probe) =
+                        match declared_meta.get(&snap.name) {
+                            Some(meta) => (
+                                meta.privilege,
+                                meta.source_label.clone(),
+                                meta.command.clone(),
+                                meta.args.clone(),
+                                meta.cwd.clone(),
+                                meta.env_count,
+                                meta.after.clone(),
+                                meta.probe_summary.clone(),
+                            ),
+                            None => (
+                                PrivilegeLevel::Elevated,
+                                String::from("live-service"),
+                                String::new(),
+                                Vec::new(),
+                                None,
+                                0,
+                                Vec::new(),
+                                None,
+                            ),
+                        };
                     live_tasks.push(TaskViewItem {
                         name: snap.name,
                         kind: snap.kind,
@@ -550,6 +685,13 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         restart_count: snap.restart_count,
                         consecutive_failures: snap.consecutive_failures,
                         source_label,
+                        command,
+                        args,
+                        cwd,
+                        env_count,
+                        after,
+                        probe_summary: probe,
+                        last_exit_code: snap.last_exit_code,
                     });
                 }
                 ScopeConnectionState::Online
@@ -944,14 +1086,42 @@ impl ControlPlaneClient for LocalControlPlaneClient {
     }
 
     fn push_repo(&self, dry_run: bool) -> Result<RepoSyncView, String> {
+        self.push_repo_with_message(dry_run, DEFAULT_PUSH_COMMIT_MESSAGE)
+    }
+
+    fn push_repo_with_message(
+        &self,
+        dry_run: bool,
+        commit_message: &str,
+    ) -> Result<RepoSyncView, String> {
         let executor = SystemCommandExecutor;
-        let report = push_repo(
-            &self.config_dir,
-            DEFAULT_PUSH_COMMIT_MESSAGE,
-            dry_run,
-            &executor,
-        )
-        .map_err(|e| e.to_string())?;
+        let msg = if commit_message.trim().is_empty() {
+            DEFAULT_PUSH_COMMIT_MESSAGE
+        } else {
+            commit_message.trim()
+        };
+        let report = push_repo(&self.config_dir, msg, dry_run, &executor)
+            .map_err(|e| e.to_string())?;
+        Ok(RepoSyncView::from(report))
+    }
+
+    fn import_legacy_yaml(&self, yaml_content: &str) -> Result<String, String> {
+        import_legacy_yaml_to_toml(yaml_content).map_err(|e| e.to_string())
+    }
+
+    fn bind_repo(
+        &self,
+        target: &str,
+        branch: Option<&str>,
+        dry_run: bool,
+    ) -> Result<RepoSyncView, String> {
+        let executor = SystemCommandExecutor;
+        let target_branch = branch
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(DEFAULT_REPO_BRANCH);
+        let report = bind_repo(&self.config_dir, target, target_branch, dry_run, &executor)
+            .map_err(|e| e.to_string())?;
         Ok(RepoSyncView::from(report))
     }
 }
@@ -1072,5 +1242,98 @@ kind = "daemon"
         let shutdown_msg = client.shutdown(RuntimeScope::User).expect("shutdown");
         assert!(!shutdown_msg.is_empty());
         server.join();
+    }
+
+    #[test]
+    fn import_legacy_yaml_and_bind_repo_contracts_work() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+
+        let client = LocalControlPlaneClient {
+            config_dir: cfg_dir,
+            state_dir,
+            agent_endpoint: String::from("tcp://127.0.0.1:1"),
+            service_endpoint: String::from("tcp://127.0.0.1:1"),
+        };
+
+        let yaml = r#"
+HKEY_CURRENT_USER:
+  REG_SZ:
+    FOO: "bar"
+"#;
+        let toml_out = client.import_legacy_yaml(yaml).expect("import legacy yaml");
+        assert!(toml_out.contains("FOO"), "expected FOO in {toml_out}");
+
+        // 合法 slug 在 dry-run 模式下应返回预览且不写入 .git
+        let bind_preview = client
+            .bind_repo("owner/repo", Some("main"), true)
+            .expect("bind dry-run");
+        assert!(bind_preview.dry_run);
+        assert_eq!(bind_preview.action, "bind");
+        assert!(bind_preview.summary.contains("owner/repo"));
+
+        // 严禁在仓库 URL 中内嵌凭据
+        let err = client
+            .bind_repo("https://user:secret@github.com/owner/repo.git", None, true)
+            .expect_err("must reject embedded credentials");
+        assert!(err.contains("credentials"));
+    }
+
+    #[test]
+    fn mock_client_push_repo_with_message_falls_back_to_push_repo() {
+        struct StubClient;
+        impl ControlPlaneClient for StubClient {
+            fn fetch_status(&self) -> AggregatedStatus {
+                AggregatedStatus {
+                    agent_connection: ScopeConnectionState::Offline,
+                    service_connection: ScopeConnectionState::Offline,
+                    offline_fallback: true,
+                    tasks: Vec::new(),
+                    config_overview: ConfigOverview::default(),
+                    bootstrap_steps: Vec::new(),
+                    bootstrap_status: None,
+                    plan_items: Vec::new(),
+                    doctor: DoctorSummary::default(),
+                    repo_status: RepoStatusView::default(),
+                }
+            }
+            fn fetch_logs(
+                &self,
+                _task: &str,
+                _scope: RuntimeScope,
+                _lines: usize,
+            ) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+            fn restart_task(&self, _task: &str, _scope: RuntimeScope) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn stop_task(&self, _task: &str, _scope: RuntimeScope) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn reload(&self, _scope: RuntimeScope) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn push_repo(&self, dry_run: bool) -> Result<RepoSyncView, String> {
+                Ok(RepoSyncView {
+                    action: String::from("push"),
+                    dry_run,
+                    summary: String::from("stub-push"),
+                    validated_tasks: 0,
+                    changed_files: Vec::new(),
+                })
+            }
+        }
+
+        let stub = StubClient;
+        let view = stub
+            .push_repo_with_message(true, "chore: custom")
+            .expect("fallback push");
+        assert!(view.dry_run);
+        assert_eq!(view.summary, "stub-push");
+        assert!(stub.import_legacy_yaml("").is_err());
+        assert!(stub.bind_repo("owner/repo", None, true).is_err());
     }
 }

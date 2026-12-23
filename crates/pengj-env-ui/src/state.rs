@@ -1,5 +1,6 @@
 //! 桌面客户端纯函数状态机与筛选归约逻辑。
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -14,12 +15,13 @@ use unbound_ui::widgets::{UpdateBannerState, UpdateStatusBadgeState};
 use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::{BootstrapMode, BootstrapStatusReport};
 use pengj_env_core::env_sync::EnvScope;
+use pengj_env_core::repo_sync::{DEFAULT_PUSH_COMMIT_MESSAGE, normalize_repo_url};
 use pengj_env_core::supervisor::TaskState;
 
 use crate::client::{
-    AggregatedStatus, BootstrapPreviewView, BootstrapStepView, ConfigOverview, DoctorSummary,
-    EnvSyncPreviewView, PlanItemView, RepoStatusView, RepoSyncView, ScopeConnectionState,
-    ShimsPreviewView, TaskViewItem, UpdateCheckView,
+    AggregatedStatus, BootstrapOperation, BootstrapPreviewView, BootstrapStepView, ConfigOverview,
+    DoctorSummary, EnvSyncPreviewView, PlanItemView, RepoStatusView, RepoSyncView,
+    ScopeConnectionState, ShimsPreviewView, TaskViewItem, UpdateCheckView,
 };
 
 /// 桌面客户端八大主导航页（完整覆盖 CLI 全部功能域与 Win11 模块化设置系统）。
@@ -110,68 +112,195 @@ pub enum FeedbackBanner {
     Error(String),
 }
 
-/// 需要二次点击确认的高风险副作用动作（防误触）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 环境变量差异变更类型筛选条件。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EnvChangeKindFilter {
+    #[default]
+    All,
+    Add,
+    Update,
+    UpdatePath,
+    RemoveShadow,
+}
+
+/// 应用启动器页的独立子视图选项卡（发现评分 / 同步差异）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShimsViewTab {
+    #[default]
+    ScanScores,
+    SyncDiff,
+}
+
+/// 应用启动器同步差异动作筛选条件。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShimsActionFilter {
+    #[default]
+    All,
+    Create,
+    Update,
+    Remove,
+    Keep,
+    Skip,
+}
+
+/// 旧版环境变量 YAML 导入预览弹窗状态（只读转换，不写回配置文件）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyYamlModalState {
+    pub input: String,
+    pub preview_toml: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 配置仓库绑定弹窗状态（校验失败时保留用户输入原值并显示内联错误）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoBindModalState {
+    pub target: String,
+    pub branch: String,
+    pub dry_run: bool,
+    pub error: Option<String>,
+}
+
+impl Default for RepoBindModalState {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            branch: String::from("main"),
+            dry_run: true,
+            error: None,
+        }
+    }
+}
+
+/// 配置仓库自定义提交消息推送弹窗状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPushModalState {
+    pub commit_message: String,
+    pub dry_run: bool,
+    pub error: Option<String>,
+}
+
+impl Default for RepoPushModalState {
+    fn default() -> Self {
+        Self {
+            commit_message: String::from(DEFAULT_PUSH_COMMIT_MESSAGE),
+            dry_run: true,
+            error: None,
+        }
+    }
+}
+
+/// 需要模态二次确认的高风险副作用动作（支持显式取消与 `Esc` 回滚）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
+    StopTask {
+        task: String,
+        scope: RuntimeScope,
+    },
     ShutdownAgent,
     ShutdownService,
-    InstallBootstrap { mode: BootstrapMode },
-    UninstallBootstrap { mode: BootstrapMode },
-    StartBootstrap { mode: BootstrapMode },
-    StopBootstrap { mode: BootstrapMode },
-    SyncEnv { scope: EnvScope },
-    SyncShims,
+    ApplyEnvSync {
+        scope: EnvScope,
+    },
+    ApplyShimsSync,
     PullRepo,
-    PushRepo,
+    PushRepo {
+        commit_message: String,
+    },
+    Bootstrap {
+        op: BootstrapOperation,
+        mode: BootstrapMode,
+    },
 }
 
 impl ConfirmAction {
-    /// 返回用于提示条的人类可读二次确认说明。
+    /// 返回受操作影响的对象名称，供模态确认框显式展示。
     #[must_use]
-    pub const fn prompt_label(self) -> &'static str {
+    pub fn target_label(&self) -> String {
         match self {
-            Self::ShutdownAgent => "Click again to confirm shutting down the running Agent",
-            Self::ShutdownService => "Click again to confirm shutting down the running Service",
-            Self::InstallBootstrap {
-                mode: BootstrapMode::User,
-            } => "Click again to register User bootstrap (will not auto-start)",
-            Self::InstallBootstrap {
-                mode: BootstrapMode::System,
-            } => "Click again to register System service bootstrap (will not auto-start)",
-            Self::InstallBootstrap {
-                mode: BootstrapMode::Both,
-            } => "Click again to register User + System bootstrap (will not auto-start)",
-            Self::UninstallBootstrap {
-                mode: BootstrapMode::User,
-            } => "Click again to uninstall User bootstrap",
-            Self::UninstallBootstrap {
-                mode: BootstrapMode::System,
-            } => "Click again to uninstall System service bootstrap",
-            Self::UninstallBootstrap {
-                mode: BootstrapMode::Both,
-            } => "Click again to uninstall User + System bootstrap",
-            Self::StartBootstrap {
-                mode: BootstrapMode::User,
-            } => "Click again to manually start User bootstrap",
-            Self::StartBootstrap {
-                mode: BootstrapMode::System,
-            } => "Click again to manually start System service",
-            Self::StartBootstrap {
-                mode: BootstrapMode::Both,
-            } => "Click again to manually start User + System bootstrap",
-            Self::StopBootstrap {
-                mode: BootstrapMode::User,
-            } => "Click again to stop User bootstrap",
-            Self::StopBootstrap {
-                mode: BootstrapMode::System,
-            } => "Click again to stop System service",
-            Self::StopBootstrap {
-                mode: BootstrapMode::Both,
-            } => "Click again to stop User + System bootstrap",
-            Self::SyncEnv { .. } => "Click again to confirm syncing environment variables",
-            Self::SyncShims => "Click again to confirm syncing managed shims",
-            Self::PullRepo => "Click again to pull remote config repo and reload",
-            Self::PushRepo => "Click again to validate, commit, and push config repo",
+            Self::StopTask { task, scope } => format!("{task} ({scope:?})"),
+            Self::ShutdownAgent => String::from("Agent"),
+            Self::ShutdownService => String::from("Service"),
+            Self::ApplyEnvSync { scope } => format!("Env ({scope:?})"),
+            Self::ApplyShimsSync => String::from("App Shims"),
+            Self::PullRepo => String::from("Config Repo (Pull)"),
+            Self::PushRepo { .. } => String::from("Config Repo (Push)"),
+            Self::Bootstrap { op, mode } => format!("{} ({})", op.as_str(), mode.as_str()),
+        }
+    }
+
+    /// 标识该动作是否属于高危/破坏性操作（用于确认框默认焦点安全策略）。
+    #[must_use]
+    pub const fn is_destructive(&self) -> bool {
+        matches!(
+            self,
+            Self::StopTask { .. }
+                | Self::ShutdownAgent
+                | Self::ShutdownService
+                | Self::Bootstrap {
+                    op: BootstrapOperation::Uninstall | BootstrapOperation::Stop,
+                    ..
+                }
+                | Self::ApplyEnvSync { .. }
+                | Self::ApplyShimsSync
+                | Self::PushRepo { .. }
+        )
+    }
+
+    /// 返回用于模态确认框的人类可读二次确认说明。
+    #[must_use]
+    pub fn prompt_label(&self) -> String {
+        match self {
+            Self::StopTask { task, scope } => {
+                format!("Confirm stopping task `{task}` ({scope:?})")
+            }
+            Self::ShutdownAgent => String::from("Confirm shutting down the running Agent"),
+            Self::ShutdownService => String::from("Confirm shutting down the running Service"),
+            Self::ApplyEnvSync { scope } => {
+                format!("Confirm syncing environment variables ({scope:?})")
+            }
+            Self::ApplyShimsSync => String::from("Confirm syncing managed shims"),
+            Self::PullRepo => String::from("Confirm pulling remote config repo and reloading"),
+            Self::PushRepo { commit_message } => {
+                format!("Confirm validating, committing (`{commit_message}`), and pushing config repo")
+            }
+            Self::Bootstrap { op, mode } => match (op, mode) {
+                (BootstrapOperation::Install, BootstrapMode::User) => {
+                    String::from("Confirm registering User bootstrap (will not auto-start)")
+                }
+                (BootstrapOperation::Install, BootstrapMode::System) => String::from(
+                    "Confirm registering System service bootstrap (will not auto-start)",
+                ),
+                (BootstrapOperation::Install, BootstrapMode::Both) => String::from(
+                    "Confirm registering User + System bootstrap (will not auto-start)",
+                ),
+                (BootstrapOperation::Uninstall, BootstrapMode::User) => {
+                    String::from("Confirm uninstalling User bootstrap")
+                }
+                (BootstrapOperation::Uninstall, BootstrapMode::System) => {
+                    String::from("Confirm uninstalling System service bootstrap")
+                }
+                (BootstrapOperation::Uninstall, BootstrapMode::Both) => {
+                    String::from("Confirm uninstalling User + System bootstrap")
+                }
+                (BootstrapOperation::Start, BootstrapMode::User) => {
+                    String::from("Confirm manually starting User bootstrap")
+                }
+                (BootstrapOperation::Start, BootstrapMode::System) => {
+                    String::from("Confirm manually starting System service")
+                }
+                (BootstrapOperation::Start, BootstrapMode::Both) => {
+                    String::from("Confirm manually starting User + System bootstrap")
+                }
+                (BootstrapOperation::Stop, BootstrapMode::User) => {
+                    String::from("Confirm stopping User bootstrap")
+                }
+                (BootstrapOperation::Stop, BootstrapMode::System) => {
+                    String::from("Confirm stopping System service")
+                }
+                (BootstrapOperation::Stop, BootstrapMode::Both) => {
+                    String::from("Confirm stopping User + System bootstrap")
+                }
+            },
         }
     }
 }
@@ -216,6 +345,32 @@ pub struct UiState {
     pub repo_preview: Option<RepoSyncView>,
     pub pending_confirm: Option<ConfirmAction>,
     pub feedback: Option<FeedbackBanner>,
+    /// 正在执行的异步操作键集合，用于加载 spinner 与防连击锁定。
+    pub pending_ops: BTreeSet<String>,
+    /// 右侧只读任务详情抽屉当前选中的任务标识与作用域。
+    pub detail_task: Option<(String, RuntimeScope)>,
+    /// 顶部聚合告警横幅的展开/详情弹窗状态。
+    pub aggregated_alerts_open: bool,
+    /// `Service` 作用域独立反馈与错误历史记录。
+    pub service_feedback_history: Vec<String>,
+    /// EnvSync 差异表的作用域筛选条件。
+    pub env_scope_filter: ScopeFilter,
+    /// EnvSync 差异表的变更类型筛选条件。
+    pub env_kind_filter: EnvChangeKindFilter,
+    /// EnvSync 已展开查看 Before/After 文本对比的键集合。
+    pub env_expanded_keys: BTreeSet<String>,
+    /// App Shims 独立双视图选项卡（发现评分 / 同步差异）。
+    pub shims_view_tab: ShimsViewTab,
+    /// App Shims 同步差异动作筛选条件。
+    pub shims_action_filter: ShimsActionFilter,
+    /// App Shims 已展开评分依据或路径详情的条目键集合。
+    pub shims_expanded_keys: BTreeSet<String>,
+    /// 旧版环境变量 YAML 导入预览弹窗状态。
+    pub legacy_yaml_modal: Option<LegacyYamlModalState>,
+    /// 配置仓库绑定弹窗状态。
+    pub repo_bind_modal: Option<RepoBindModalState>,
+    /// 配置仓库推送提交消息弹窗状态。
+    pub repo_push_modal: Option<RepoPushModalState>,
 }
 
 impl Clone for UiState {
@@ -256,8 +411,21 @@ impl Clone for UiState {
             shims_preview: self.shims_preview.clone(),
             repo_status: self.repo_status.clone(),
             repo_preview: self.repo_preview.clone(),
-            pending_confirm: self.pending_confirm,
+            pending_confirm: self.pending_confirm.clone(),
             feedback: self.feedback.clone(),
+            pending_ops: self.pending_ops.clone(),
+            detail_task: self.detail_task.clone(),
+            aggregated_alerts_open: self.aggregated_alerts_open,
+            service_feedback_history: self.service_feedback_history.clone(),
+            env_scope_filter: self.env_scope_filter,
+            env_kind_filter: self.env_kind_filter,
+            env_expanded_keys: self.env_expanded_keys.clone(),
+            shims_view_tab: self.shims_view_tab,
+            shims_action_filter: self.shims_action_filter,
+            shims_expanded_keys: self.shims_expanded_keys.clone(),
+            legacy_yaml_modal: self.legacy_yaml_modal.clone(),
+            repo_bind_modal: self.repo_bind_modal.clone(),
+            repo_push_modal: self.repo_push_modal.clone(),
         }
     }
 }
@@ -306,6 +474,19 @@ impl Default for UiState {
             repo_preview: None,
             pending_confirm: None,
             feedback: None,
+            pending_ops: BTreeSet::new(),
+            detail_task: None,
+            aggregated_alerts_open: false,
+            service_feedback_history: Vec::new(),
+            env_scope_filter: ScopeFilter::All,
+            env_kind_filter: EnvChangeKindFilter::All,
+            env_expanded_keys: BTreeSet::new(),
+            shims_view_tab: ShimsViewTab::ScanScores,
+            shims_action_filter: ShimsActionFilter::All,
+            shims_expanded_keys: BTreeSet::new(),
+            legacy_yaml_modal: None,
+            repo_bind_modal: None,
+            repo_push_modal: None,
         }
     }
 }
@@ -348,8 +529,45 @@ pub enum UiAction {
     SetRepoStatus(RepoStatusView),
     SetRepoPreview(RepoSyncView),
     SetPendingConfirm(Option<ConfirmAction>),
+    CancelConfirm,
     SetFeedback(FeedbackBanner),
     ClearFeedback,
+    OpenTaskDetail {
+        task: String,
+        scope: RuntimeScope,
+    },
+    CloseTaskDetail,
+    ClearLogView,
+    SelectLogTask(Option<String>),
+    ToggleAggregatedAlerts,
+    BeginPendingOp(String),
+    EndPendingOp(String),
+    RecordServiceFeedback(String),
+    SetEnvScopeFilter(ScopeFilter),
+    SetEnvKindFilter(EnvChangeKindFilter),
+    ToggleEnvExpanded(String),
+    SetShimsViewTab(ShimsViewTab),
+    SetShimsActionFilter(ShimsActionFilter),
+    ToggleShimsExpanded(String),
+    OpenLegacyYamlModal,
+    UpdateLegacyYamlInput(String),
+    SetLegacyYamlPreview(Result<String, String>),
+    CloseLegacyYamlModal,
+    OpenRepoBindModal,
+    UpdateRepoBindModal {
+        target: String,
+        branch: String,
+        dry_run: bool,
+    },
+    SetRepoBindError(Option<String>),
+    CloseRepoBindModal,
+    OpenRepoPushModal,
+    UpdateRepoPushModal {
+        commit_message: String,
+        dry_run: bool,
+    },
+    SetRepoPushError(Option<String>),
+    CloseRepoPushModal,
 }
 
 /// 纯函数状态归约器：输入动作更新 `UiState`，不含任何 I/O 副作用。
@@ -467,8 +685,141 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
         UiAction::SetRepoStatus(status) => state.repo_status = status,
         UiAction::SetRepoPreview(preview) => state.repo_preview = Some(preview),
         UiAction::SetPendingConfirm(confirm) => state.pending_confirm = confirm,
+        UiAction::CancelConfirm => state.pending_confirm = None,
         UiAction::SetFeedback(banner) => state.feedback = Some(banner),
         UiAction::ClearFeedback => state.feedback = None,
+        UiAction::OpenTaskDetail { task, scope } => {
+            state.detail_task = Some((task, scope));
+        }
+        UiAction::CloseTaskDetail => {
+            state.detail_task = None;
+        }
+        UiAction::ClearLogView => {
+            state.clear_log_buffer();
+        }
+        UiAction::SelectLogTask(name) => {
+            if state.selected_task != name {
+                state.clear_log_buffer();
+            }
+            state.selected_task = name;
+        }
+        UiAction::ToggleAggregatedAlerts => {
+            state.aggregated_alerts_open = !state.aggregated_alerts_open;
+        }
+        UiAction::BeginPendingOp(key) => {
+            state.pending_ops.insert(key);
+        }
+        UiAction::EndPendingOp(key) => {
+            state.pending_ops.remove(&key);
+        }
+        UiAction::RecordServiceFeedback(msg) => {
+            state.push_service_feedback(msg);
+        }
+        UiAction::SetEnvScopeFilter(filter) => {
+            state.env_scope_filter = filter;
+        }
+        UiAction::SetEnvKindFilter(filter) => {
+            state.env_kind_filter = filter;
+        }
+        UiAction::ToggleEnvExpanded(key) => {
+            if !state.env_expanded_keys.remove(&key) {
+                state.env_expanded_keys.insert(key);
+            }
+        }
+        UiAction::SetShimsViewTab(tab) => {
+            state.shims_view_tab = tab;
+        }
+        UiAction::SetShimsActionFilter(filter) => {
+            state.shims_action_filter = filter;
+        }
+        UiAction::ToggleShimsExpanded(key) => {
+            if !state.shims_expanded_keys.remove(&key) {
+                state.shims_expanded_keys.insert(key);
+            }
+        }
+        UiAction::OpenLegacyYamlModal => {
+            if state.legacy_yaml_modal.is_none() {
+                state.legacy_yaml_modal = Some(LegacyYamlModalState::default());
+            }
+        }
+        UiAction::UpdateLegacyYamlInput(input) => {
+            let modal = state
+                .legacy_yaml_modal
+                .get_or_insert_with(LegacyYamlModalState::default);
+            modal.input = input;
+            modal.error = None;
+        }
+        UiAction::SetLegacyYamlPreview(result) => {
+            let modal = state
+                .legacy_yaml_modal
+                .get_or_insert_with(LegacyYamlModalState::default);
+            match result {
+                Ok(toml) => {
+                    modal.preview_toml = Some(toml);
+                    modal.error = None;
+                }
+                Err(err) => {
+                    // 校验/解析失败时严禁清空用户输入
+                    modal.error = Some(err);
+                }
+            }
+        }
+        UiAction::CloseLegacyYamlModal => {
+            state.legacy_yaml_modal = None;
+        }
+        UiAction::OpenRepoBindModal => {
+            if state.repo_bind_modal.is_none() {
+                state.repo_bind_modal = Some(RepoBindModalState::default());
+            }
+        }
+        UiAction::UpdateRepoBindModal {
+            target,
+            branch,
+            dry_run,
+        } => {
+            let modal = state
+                .repo_bind_modal
+                .get_or_insert_with(RepoBindModalState::default);
+            modal.target = target;
+            modal.branch = branch;
+            modal.dry_run = dry_run;
+            modal.error = None;
+        }
+        UiAction::SetRepoBindError(error) => {
+            // 校验失败仅更新错误提示，严禁清空用户已输入的 target / branch
+            let modal = state
+                .repo_bind_modal
+                .get_or_insert_with(RepoBindModalState::default);
+            modal.error = error;
+        }
+        UiAction::CloseRepoBindModal => {
+            state.repo_bind_modal = None;
+        }
+        UiAction::OpenRepoPushModal => {
+            if state.repo_push_modal.is_none() {
+                state.repo_push_modal = Some(RepoPushModalState::default());
+            }
+        }
+        UiAction::UpdateRepoPushModal {
+            commit_message,
+            dry_run,
+        } => {
+            let modal = state
+                .repo_push_modal
+                .get_or_insert_with(RepoPushModalState::default);
+            modal.commit_message = commit_message;
+            modal.dry_run = dry_run;
+            modal.error = None;
+        }
+        UiAction::SetRepoPushError(error) => {
+            let modal = state
+                .repo_push_modal
+                .get_or_insert_with(RepoPushModalState::default);
+            modal.error = error;
+        }
+        UiAction::CloseRepoPushModal => {
+            state.repo_push_modal = None;
+        }
     }
 }
 
@@ -596,6 +947,64 @@ impl UiState {
             })
             .count()
     }
+
+    /// 查询指定操作键是否处于异步执行中（防连击锁定）。
+    #[must_use]
+    pub fn is_op_pending(&self, key: &str) -> bool {
+        self.pending_ops.contains(key)
+    }
+
+    /// 当前是否存在任何正在执行的异步操作。
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        !self.pending_ops.is_empty()
+    }
+
+    /// 追加一条 `Service` 作用域独立反馈/错误记录（最多保留最近 20 条）。
+    pub fn push_service_feedback(&mut self, message: String) {
+        const MAX_SERVICE_HISTORY: usize = 20;
+        if message.trim().is_empty() {
+            return;
+        }
+        self.service_feedback_history.push(message);
+        if self.service_feedback_history.len() > MAX_SERVICE_HISTORY {
+            let overflow = self.service_feedback_history.len() - MAX_SERVICE_HISTORY;
+            self.service_feedback_history.drain(0..overflow);
+        }
+    }
+
+    /// 查找右侧只读任务详情抽屉当前选中的任务快照。
+    #[must_use]
+    pub fn selected_detail_task(&self) -> Option<&TaskViewItem> {
+        let (name, scope) = self.detail_task.as_ref()?;
+        self.tasks
+            .iter()
+            .find(|t| &t.name == name && t.scope == *scope)
+    }
+
+    /// 生成便于一键复制的系统诊断摘要文本（不含敏感凭据）。
+    #[must_use]
+    pub fn build_diagnostic_summary(&self) -> String {
+        format!(
+            "pengj-env {} | platform={} | backend={} | agent={:?} ({}) | service={:?} ({}) | config={} | state={} | tasks={} | attention={}",
+            self.doctor.version,
+            self.doctor.platform,
+            self.doctor.backend,
+            self.agent_connection,
+            self.doctor.agent_endpoint,
+            self.service_connection,
+            self.doctor.service_endpoint,
+            self.doctor.config_dir,
+            self.doctor.state_dir,
+            self.tasks.len(),
+            self.attention_count()
+        )
+    }
+
+    /// 校验配置仓库绑定目标（拒绝空串及内嵌明文账号密码/Token 的 HTTP(S) URL）。
+    pub fn validate_repo_bind_target(target: &str) -> Result<String, String> {
+        normalize_repo_url(target).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +1042,13 @@ mod tests {
                     restart_count: 0,
                     consecutive_failures: 0,
                     source_label: String::from("config.toml"),
+                    command: String::from("example-daemon"),
+                    args: vec![String::from("--serve")],
+                    cwd: None,
+                    env_count: 1,
+                    after: Vec::new(),
+                    probe_summary: Some(String::from("tcp://127.0.0.1:8080 (500ms)")),
+                    last_exit_code: None,
                 },
                 TaskViewItem {
                     name: String::from("example-service"),
@@ -644,6 +1060,13 @@ mod tests {
                     restart_count: 5,
                     consecutive_failures: 5,
                     source_label: String::from("10-system.toml"),
+                    command: String::from("example-service"),
+                    args: Vec::new(),
+                    cwd: None,
+                    env_count: 0,
+                    after: vec![String::from("example-daemon")],
+                    probe_summary: None,
+                    last_exit_code: Some(1),
                 },
             ],
             config_overview: ConfigOverview::default(),
@@ -755,12 +1178,12 @@ mod tests {
         assert_eq!(state.env_scope, EnvScope::User);
         reduce(
             &mut state,
-            UiAction::SetPendingConfirm(Some(ConfirmAction::SyncEnv {
+            UiAction::SetPendingConfirm(Some(ConfirmAction::ApplyEnvSync {
                 scope: EnvScope::User,
             })),
         );
         assert!(
-            ConfirmAction::SyncEnv {
+            ConfirmAction::ApplyEnvSync {
                 scope: EnvScope::User
             }
             .prompt_label()
@@ -770,7 +1193,7 @@ mod tests {
         assert_eq!(state.page, NavPage::Shims);
         assert_eq!(state.pending_confirm, None);
         assert!(
-            ConfirmAction::SyncShims
+            ConfirmAction::ApplyShimsSync
                 .prompt_label()
                 .contains("managed shims")
         );
@@ -835,5 +1258,198 @@ mod tests {
             UiAction::SelectTask(Some(String::from("example-service"))),
         );
         assert!(state.log_buffer.is_empty());
+    }
+
+    #[test]
+    fn pending_ops_cancel_confirm_detail_drawer_and_clear_feedback_work() {
+        use super::FeedbackBanner;
+        use crate::client::BootstrapOperation;
+        use pengj_env_core::bootstrap::BootstrapMode;
+
+        let mut state = UiState::default();
+        reduce(
+            &mut state,
+            UiAction::ApplyStatus(Box::new(sample_status(false))),
+        );
+
+        // 忙碌锁与防连击状态
+        assert!(!state.is_busy());
+        assert!(!state.is_op_pending("task:restart:example-daemon"));
+        reduce(
+            &mut state,
+            UiAction::BeginPendingOp(String::from("task:restart:example-daemon")),
+        );
+        assert!(state.is_busy());
+        assert!(state.is_op_pending("task:restart:example-daemon"));
+        reduce(
+            &mut state,
+            UiAction::EndPendingOp(String::from("task:restart:example-daemon")),
+        );
+        assert!(!state.is_busy());
+
+        // 模态确认对象名、高危标记与 CancelConfirm 回滚
+        let stop_confirm = ConfirmAction::StopTask {
+            task: String::from("example-daemon"),
+            scope: RuntimeScope::User,
+        };
+        assert!(stop_confirm.is_destructive());
+        assert!(stop_confirm.target_label().contains("example-daemon"));
+        reduce(&mut state, UiAction::SetPendingConfirm(Some(stop_confirm)));
+        assert!(state.pending_confirm.is_some());
+        reduce(&mut state, UiAction::CancelConfirm);
+        assert_eq!(state.pending_confirm, None);
+
+        let install_confirm = ConfirmAction::Bootstrap {
+            op: BootstrapOperation::Install,
+            mode: BootstrapMode::User,
+        };
+        assert!(!install_confirm.is_destructive());
+        let uninstall_confirm = ConfirmAction::Bootstrap {
+            op: BootstrapOperation::Uninstall,
+            mode: BootstrapMode::System,
+        };
+        assert!(uninstall_confirm.is_destructive());
+
+        // 反馈条手动关闭与聚合告警展开切换
+        reduce(
+            &mut state,
+            UiAction::SetFeedback(FeedbackBanner::Info(String::from("done"))),
+        );
+        assert!(state.feedback.is_some());
+        reduce(&mut state, UiAction::ClearFeedback);
+        assert_eq!(state.feedback, None);
+
+        assert!(!state.aggregated_alerts_open);
+        reduce(&mut state, UiAction::ToggleAggregatedAlerts);
+        assert!(state.aggregated_alerts_open);
+
+        // 只读任务详情抽屉打开与关闭
+        reduce(
+            &mut state,
+            UiAction::OpenTaskDetail {
+                task: String::from("example-service"),
+                scope: RuntimeScope::System,
+            },
+        );
+        let detail = state.selected_detail_task().expect("detail task");
+        assert_eq!(detail.last_exit_code, Some(1));
+        assert_eq!(detail.after, vec!["example-daemon"]);
+        reduce(&mut state, UiAction::CloseTaskDetail);
+        assert!(state.selected_detail_task().is_none());
+
+        // 日志直达切换与手动清空视图
+        reduce(
+            &mut state,
+            UiAction::ApplyLogs {
+                task: String::from("example-daemon"),
+                lines: vec![String::from("[1][stdout] ok")],
+            },
+        );
+        assert_eq!(state.logs.len(), 1);
+        reduce(&mut state, UiAction::ClearLogView);
+        assert!(state.logs.is_empty());
+        assert!(state.log_buffer.is_empty());
+
+        reduce(
+            &mut state,
+            UiAction::SelectLogTask(Some(String::from("example-service"))),
+        );
+        assert_eq!(state.selected_task.as_deref(), Some("example-service"));
+
+        // Service 独立反馈历史与诊断摘要
+        reduce(
+            &mut state,
+            UiAction::RecordServiceFeedback(String::from("service unreachable")),
+        );
+        assert_eq!(state.service_feedback_history, vec!["service unreachable"]);
+        let diag = state.build_diagnostic_summary();
+        assert!(diag.contains("tasks=2"));
+        assert!(diag.contains("attention=1"));
+    }
+
+    #[test]
+    fn env_shims_filters_and_modals_preserve_user_input_on_error() {
+        use super::{EnvChangeKindFilter, ShimsActionFilter, ShimsViewTab};
+
+        let mut state = UiState::default();
+
+        // Env 与 Shims 视图/筛选/展开状态相互独立
+        reduce(&mut state, UiAction::SetEnvScopeFilter(ScopeFilter::User));
+        reduce(
+            &mut state,
+            UiAction::SetEnvKindFilter(EnvChangeKindFilter::UpdatePath),
+        );
+        reduce(&mut state, UiAction::ToggleEnvExpanded(String::from("PATH")));
+        assert!(state.env_expanded_keys.contains("PATH"));
+        reduce(&mut state, UiAction::ToggleEnvExpanded(String::from("PATH")));
+        assert!(!state.env_expanded_keys.contains("PATH"));
+
+        reduce(
+            &mut state,
+            UiAction::SetShimsViewTab(ShimsViewTab::SyncDiff),
+        );
+        reduce(
+            &mut state,
+            UiAction::SetShimsActionFilter(ShimsActionFilter::Create),
+        );
+        reduce(
+            &mut state,
+            UiAction::ToggleShimsExpanded(String::from("tool.exe")),
+        );
+        assert_eq!(state.shims_view_tab, ShimsViewTab::SyncDiff);
+        assert_eq!(state.shims_action_filter, ShimsActionFilter::Create);
+        assert!(state.shims_expanded_keys.contains("tool.exe"));
+        assert_eq!(state.env_kind_filter, EnvChangeKindFilter::UpdatePath);
+
+        // 旧 YAML 导入弹窗解析失败时必须保留用户输入
+        reduce(&mut state, UiAction::OpenLegacyYamlModal);
+        reduce(
+            &mut state,
+            UiAction::UpdateLegacyYamlInput(String::from("bad: [yaml")),
+        );
+        reduce(
+            &mut state,
+            UiAction::SetLegacyYamlPreview(Err(String::from("parse error"))),
+        );
+        let yaml_modal = state.legacy_yaml_modal.as_ref().expect("yaml modal");
+        assert_eq!(yaml_modal.input, "bad: [yaml");
+        assert_eq!(yaml_modal.error.as_deref(), Some("parse error"));
+        reduce(&mut state, UiAction::CloseLegacyYamlModal);
+        assert!(state.legacy_yaml_modal.is_none());
+
+        // Repo Bind 弹窗遇到含凭据 URL 时校验失败并严禁清空用户输入
+        let bad_url = "https://user:secret@github.com/owner/repo.git";
+        reduce(&mut state, UiAction::OpenRepoBindModal);
+        reduce(
+            &mut state,
+            UiAction::UpdateRepoBindModal {
+                target: String::from(bad_url),
+                branch: String::from("release"),
+                dry_run: true,
+            },
+        );
+        let err = UiState::validate_repo_bind_target(bad_url).expect_err("must reject creds");
+        reduce(&mut state, UiAction::SetRepoBindError(Some(err)));
+        let bind_modal = state.repo_bind_modal.as_ref().expect("bind modal");
+        assert_eq!(bind_modal.target, bad_url);
+        assert_eq!(bind_modal.branch, "release");
+        assert!(bind_modal.error.is_some());
+        reduce(&mut state, UiAction::CloseRepoBindModal);
+        assert!(state.repo_bind_modal.is_none());
+
+        // Repo Push 弹窗自定义提交消息
+        reduce(&mut state, UiAction::OpenRepoPushModal);
+        reduce(
+            &mut state,
+            UiAction::UpdateRepoPushModal {
+                commit_message: String::from("chore: sync machine config"),
+                dry_run: false,
+            },
+        );
+        let push_modal = state.repo_push_modal.as_ref().expect("push modal");
+        assert_eq!(push_modal.commit_message, "chore: sync machine config");
+        assert!(!push_modal.dry_run);
+        reduce(&mut state, UiAction::CloseRepoPushModal);
+        assert!(state.repo_push_modal.is_none());
     }
 }

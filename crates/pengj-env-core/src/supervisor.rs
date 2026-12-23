@@ -352,6 +352,8 @@ pub struct TaskSnapshot {
     pub restart_count: u32,
     pub next_restart_at_ms: Option<u64>,
     pub fingerprint: TaskFingerprint,
+    #[serde(default)]
+    pub last_exit_code: Option<i32>,
 }
 
 struct ManagedEntry {
@@ -393,6 +395,7 @@ impl ManagedEntry {
             restart_count: self.restart_count,
             next_restart_at_ms: self.next_restart_at_ms,
             fingerprint: self.fingerprint.clone(),
+            last_exit_code: self.last_exit_code,
         }
     }
 }
