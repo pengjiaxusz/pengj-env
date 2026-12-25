@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::dotfiles::{DotfileMode, DotfileSpec, DotfilesConfig};
 use crate::env_sync::EnvSyncConfig;
 use crate::shims::{LauncherType, ShimsConfig};
 use crate::{
@@ -32,12 +33,19 @@ pub struct LoadContext {
 impl LoadContext {
     /// 从当前进程运行环境构造默认加载上下文。
     pub fn from_host(config_dir: PathBuf, data_dir: PathBuf) -> Self {
-        let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+        let mut env_vars: BTreeMap<String, String> = std::env::vars().collect();
         let home_dir = env_vars
             .get("HOME")
             .or_else(|| env_vars.get("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        env_vars
+            .entry(String::from("DOCUMENTS"))
+            .or_insert_with(|| {
+                resolve_host_documents_dir(&home_dir)
+                    .to_string_lossy()
+                    .into_owned()
+            });
         let hostname = env_vars
             .get("COMPUTERNAME")
             .or_else(|| env_vars.get("HOSTNAME"))
@@ -80,6 +88,15 @@ impl LoadContext {
             self.home_dir.to_string_lossy().into_owned(),
         );
         vars.insert(
+            String::from("DOCUMENTS"),
+            self.home_dir
+                .join("Documents")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        vars.insert(String::from("HOSTNAME"), self.hostname.clone());
+        vars.insert(String::from("USERNAME"), self.username.clone());
+        vars.insert(
             String::from("CONFIG_DIR"),
             self.config_dir.to_string_lossy().into_owned(),
         );
@@ -119,6 +136,28 @@ struct RawConfigFile {
     pub tasks: Vec<RawTaskSpec>,
     pub env: Option<RawEnvConfig>,
     pub shims: Option<RawShimsConfig>,
+    pub dotfiles: Vec<RawDotfileSpec>,
+}
+
+/// 原始 TOML 中的 `[[dotfiles]]` 条目声明（支持按 `os`/`hosts`/`users`/`profiles` 过滤）。
+#[derive(Debug, Clone, Deserialize)]
+struct RawDotfileSpec {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub mode: DotfileMode,
+    #[serde(default)]
+    pub when_parent_exists: bool,
+    #[serde(default)]
+    pub os: Vec<PlatformKind>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(default)]
+    pub profiles: Vec<String>,
 }
 
 /// 原始 TOML 中的 `[env]` 分片声明（支持按 `os`/`hosts`/`profiles` 条件生效）。
@@ -230,7 +269,9 @@ pub struct LoadedConfig {
     pub env: EnvSyncConfig,
     /// 合并后的生效 `[shims]` 声明式应用发现与启动器同步配置。
     pub shims: ShimsConfig,
-    /// 用于下游模块（如 `EnvSync`/`ShimSync`）展开变量占位符的完整变量上下文。
+    /// 合并后的生效 `[[dotfiles]]` 声明式用户配置文件同步配置。
+    pub dotfiles: DotfilesConfig,
+    /// 用于下游模块（如 `EnvSync`/`ShimSync`/`DotfileSync`）展开变量占位符的完整变量上下文。
     pub expansion_vars: BTreeMap<String, String>,
 }
 
@@ -331,6 +372,7 @@ pub fn load_from_dirs(
     let mut runtime = RuntimeSettings::default();
     let mut env_cfg = EnvSyncConfig::default();
     let mut shims_cfg = ShimsConfig::default();
+    let mut dotfiles_entries: Vec<DotfileSpec> = Vec::new();
     let mut seen_names: HashMap<String, PathBuf> = HashMap::new();
     let mut filtered_tasks: Vec<ManagedTask> = Vec::new();
 
@@ -365,6 +407,36 @@ pub fn load_from_dirs(
             )
         {
             merge_shims_config(&mut shims_cfg, raw_shims);
+        }
+
+        for raw_dotfile in raw.dotfiles {
+            if !matches_condition_lists(
+                &raw_dotfile.os,
+                &raw_dotfile.hosts,
+                &raw_dotfile.profiles,
+                ctx,
+                &active_profiles,
+            ) || !matches_users(&raw_dotfile.users, ctx)
+            {
+                continue;
+            }
+            let id = raw_dotfile
+                .id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| raw_dotfile.source.replace('\\', "/"));
+            let spec = DotfileSpec {
+                id,
+                source: raw_dotfile.source,
+                target: raw_dotfile.target,
+                mode: raw_dotfile.mode,
+                when_parent_exists: raw_dotfile.when_parent_exists,
+            };
+            // 后加载的更具体分片（如 `hosts/<hostname>/config.d/*.toml`）按 `id` 覆盖同标识条目
+            if let Some(existing) = dotfiles_entries.iter_mut().find(|e| e.id == spec.id) {
+                *existing = spec;
+            } else {
+                dotfiles_entries.push(spec);
+            }
         }
 
         for spec in raw.tasks {
@@ -409,6 +481,9 @@ pub fn load_from_dirs(
         tasks: sorted_tasks,
         env: env_cfg,
         shims: shims_cfg,
+        dotfiles: DotfilesConfig {
+            entries: dotfiles_entries,
+        },
         expansion_vars: vars,
     })
 }
@@ -466,6 +541,18 @@ fn matches_condition_lists(
     true
 }
 
+fn matches_users(users: &[String], ctx: &LoadContext) -> bool {
+    if users.is_empty() {
+        return true;
+    }
+    // Windows 用户名忽略大小写，Unix/Linux 区分大小写
+    if ctx.platform == PlatformKind::Windows {
+        users.iter().any(|u| u.eq_ignore_ascii_case(&ctx.username))
+    } else {
+        users.iter().any(|u| u == &ctx.username)
+    }
+}
+
 fn matches_filters(
     spec: &RawTaskSpec,
     ctx: &LoadContext,
@@ -474,20 +561,77 @@ fn matches_filters(
     if !matches_condition_lists(&spec.os, &spec.hosts, &spec.profiles, ctx, active_profiles) {
         return false;
     }
-    if !spec.users.is_empty() {
-        // Windows 用户名忽略大小写，Unix/Linux 区分大小写
-        let matched = if ctx.platform == PlatformKind::Windows {
-            spec.users
-                .iter()
-                .any(|u| u.eq_ignore_ascii_case(&ctx.username))
-        } else {
-            spec.users.iter().any(|u| u == &ctx.username)
-        };
-        if !matched {
-            return false;
+    matches_users(&spec.users, ctx)
+}
+
+/// 解析宿主机「文档」目录（Windows 通过 `SHGetKnownFolderPath(FOLDERID_Documents)` 兼容 OneDrive / 盘符重定向）。
+#[cfg(target_os = "windows")]
+fn resolve_host_documents_dir(home_dir: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+    const FOLDERID_DOCUMENTS: Guid = Guid {
+        data1: 0xFDD3_9AD0,
+        data2: 0x238F,
+        data3: 0x46AF,
+        data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            flags: u32,
+            token: *mut std::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+
+    let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: 传入静态合法的 FOLDERID_DOCUMENTS GUID 与有效输出指针；成功返回后读取以 NUL 结尾的 UTF-16 路径并立即释放。
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_DOCUMENTS, 0, std::ptr::null_mut(), &mut raw_ptr) };
+    if hr == 0 && !raw_ptr.is_null() {
+        let mut len = 0usize;
+        // SAFETY: Windows 保证 SHGetKnownFolderPath 成功返回以 NUL 结尾的 UTF-16 字符串。
+        unsafe {
+            while *raw_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_ptr, len);
+            let path = PathBuf::from(OsString::from_wide(slice));
+            CoTaskMemFree(raw_ptr.cast());
+            if !path.as_os_str().is_empty() {
+                return path;
+            }
+        }
+    } else if !raw_ptr.is_null() {
+        // SAFETY: 若 Windows 在非零 HRESULT 下仍分配了缓冲区，同样释放防止泄漏。
+        unsafe {
+            CoTaskMemFree(raw_ptr.cast());
         }
     }
-    true
+    home_dir.join("Documents")
+}
+
+/// 解析非 Windows 宿主机默认「文档」目录。
+#[cfg(not(target_os = "windows"))]
+fn resolve_host_documents_dir(home_dir: &Path) -> PathBuf {
+    home_dir.join("Documents")
 }
 
 fn merge_env_config(target: &mut EnvSyncConfig, raw: RawEnvConfig) {
@@ -1249,5 +1393,82 @@ PORT = "9090"
 
         let extra = loaded.find_task("host-extra").expect("host-extra");
         assert_eq!(extra.args, vec![String::from("alpha")]);
+    }
+
+    #[test]
+    fn loads_dotfiles_with_filters_host_override_and_builtin_vars() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(tmp.path().join("config.d")).expect("mkdir config.d");
+        fs::create_dir_all(tmp.path().join("hosts/Node-Alpha/config.d"))
+            .expect("mkdir host config.d");
+
+        fs::write(
+            tmp.path().join("config.d/dotfiles.toml"),
+            r#"
+[[dotfiles]]
+id = "clash-script"
+source = "dotfiles/shared/clash/Script.js"
+target = "${HOME}/clash/Script.js"
+
+[[dotfiles]]
+id = "pwsh-shim"
+source = "dotfiles/shared/pwsh/profile-shim.ps1"
+target = "${DOCUMENTS}/PowerShell/Microsoft.PowerShell_profile.ps1"
+mode = "copy"
+os = ["windows"]
+
+[[dotfiles]]
+id = "other-user-only"
+source = "dotfiles/other.conf"
+target = "${HOME}/other.conf"
+users = ["someone-else"]
+"#,
+        )
+        .expect("write shared dotfiles.toml");
+
+        fs::write(
+            tmp.path().join("hosts/Node-Alpha/config.d/dotfiles.toml"),
+            r#"
+[[dotfiles]]
+id = "clash-script"
+source = "dotfiles/hosts/Node-Alpha/Script.js"
+target = "${HOME}/clash/Script.js"
+mode = "copy"
+users = ["tester"]
+"#,
+        )
+        .expect("write host override");
+
+        let mut ctx = test_ctx(tmp.path(), PlatformKind::Windows, "node-alpha");
+        ctx.username = String::from("Tester");
+        let loaded = load_from_dir(&ctx).expect("load dotfiles");
+
+        assert_eq!(
+            loaded.expansion_vars.get("HOSTNAME").map(String::as_str),
+            Some("node-alpha")
+        );
+        assert_eq!(
+            loaded.expansion_vars.get("USERNAME").map(String::as_str),
+            Some("Tester")
+        );
+        assert!(loaded.expansion_vars.contains_key("DOCUMENTS"));
+
+        assert_eq!(loaded.dotfiles.entries.len(), 2);
+        let clash = loaded
+            .dotfiles
+            .entries
+            .iter()
+            .find(|e| e.id == "clash-script")
+            .expect("clash-script");
+        assert_eq!(clash.source, "dotfiles/hosts/Node-Alpha/Script.js");
+        assert_eq!(clash.mode, DotfileMode::Copy);
+
+        let pwsh = loaded
+            .dotfiles
+            .entries
+            .iter()
+            .find(|e| e.id == "pwsh-shim")
+            .expect("pwsh-shim");
+        assert_eq!(pwsh.mode, DotfileMode::Copy);
     }
 }

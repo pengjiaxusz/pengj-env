@@ -6,6 +6,7 @@
 pub mod bootstrap;
 pub mod broker;
 pub mod config;
+pub mod dotfiles;
 pub mod env_sync;
 pub mod ipc;
 pub mod log_rotator;

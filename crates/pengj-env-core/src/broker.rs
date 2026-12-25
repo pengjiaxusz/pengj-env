@@ -207,6 +207,7 @@ mod tests {
             tasks: vec![task],
             env: crate::env_sync::EnvSyncConfig::default(),
             shims: crate::shims::ShimsConfig::default(),
+            dotfiles: crate::dotfiles::DotfilesConfig::default(),
             expansion_vars: std::collections::BTreeMap::new(),
         }
     }

@@ -21,6 +21,10 @@ use pengj_env_core::broker::{
     load_or_create_ipc_token, read_ipc_token,
 };
 use pengj_env_core::config::{LoadContext, load_from_dir};
+use pengj_env_core::dotfiles::{
+    DotfilesCollectReport, DotfilesPlan, DotfilesSyncReport, SystemDotfileStore,
+    apply_dotfiles_sync, collect_dotfiles, plan_dotfiles_sync,
+};
 use pengj_env_core::env_sync::{
     EnvChangeKind, EnvScope, EnvSyncPlan, EnvSyncReport, SystemEnvStore, apply_env_sync,
     import_legacy_yaml_to_toml, plan_env_sync,
@@ -170,6 +174,27 @@ enum Command {
         dry_run: bool,
         json: bool,
     },
+    DotfilesStatus {
+        config_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+        prune: bool,
+        json: bool,
+    },
+    DotfilesSync {
+        config_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+        dry_run: bool,
+        force: bool,
+        prune: bool,
+        json: bool,
+    },
+    DotfilesCollect {
+        id: Option<String>,
+        config_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+        dry_run: bool,
+        json: bool,
+    },
     RepoStatus {
         config_dir: Option<PathBuf>,
         json: bool,
@@ -280,6 +305,7 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
         "self" => parse_self_subcommand(rest),
         "env" => parse_env_subcommand(rest),
         "shims" => parse_shims_subcommand(rest),
+        "dotfiles" => parse_dotfiles_subcommand(rest),
         "repo" => parse_repo_subcommand(rest),
         "doctor" => Ok(Command::Doctor),
         other => Err(format!("unknown subcommand: {other}")),
@@ -1104,6 +1130,171 @@ fn parse_shims_subcommand(args: &[&str]) -> Result<Command, String> {
     }
 }
 
+/// 解析 `pengj-env dotfiles <status|sync|collect>` 子命令参数。
+fn parse_dotfiles_subcommand(args: &[&str]) -> Result<Command, String> {
+    let Some(&sub) = args.first() else {
+        return Err(String::from(
+            "dotfiles requires a subcommand: status, sync, or collect",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "status" | "plan" => {
+            let mut config_dir = None;
+            let mut state_dir = None;
+            let mut prune = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--system" => {
+                        config_dir = Some(resolve_system_paths(current_platform()).config_dir);
+                        i += 1;
+                    }
+                    "--state-dir" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--state-dir requires a directory path"))?;
+                        state_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--prune" => {
+                        prune = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for dotfiles {sub}: {other}")),
+                }
+            }
+            Ok(Command::DotfilesStatus {
+                config_dir,
+                state_dir,
+                prune,
+                json,
+            })
+        }
+        "sync" => {
+            let mut config_dir = None;
+            let mut state_dir = None;
+            let mut dry_run = false;
+            let mut force = false;
+            let mut prune = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--system" => {
+                        config_dir = Some(resolve_system_paths(current_platform()).config_dir);
+                        i += 1;
+                    }
+                    "--state-dir" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--state-dir requires a directory path"))?;
+                        state_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--force" => {
+                        force = true;
+                        i += 1;
+                    }
+                    "--prune" => {
+                        prune = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for dotfiles sync: {other}")),
+                }
+            }
+            Ok(Command::DotfilesSync {
+                config_dir,
+                state_dir,
+                dry_run,
+                force,
+                prune,
+                json,
+            })
+        }
+        "collect" => {
+            let mut id = None;
+            let mut config_dir = None;
+            let mut state_dir = None;
+            let mut dry_run = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--system" => {
+                        config_dir = Some(resolve_system_paths(current_platform()).config_dir);
+                        i += 1;
+                    }
+                    "--state-dir" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--state-dir requires a directory path"))?;
+                        state_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    arg if !arg.starts_with('-') && id.is_none() => {
+                        id = Some(arg.to_string());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown argument for dotfiles collect: {other}")),
+                }
+            }
+            Ok(Command::DotfilesCollect {
+                id,
+                config_dir,
+                state_dir,
+                dry_run,
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown dotfiles subcommand: {other} (expected: status, sync, or collect)"
+        )),
+    }
+}
+
 fn format_env_plan(plan: &EnvSyncPlan, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(plan).map_err(|e| e.to_string());
@@ -1270,6 +1461,12 @@ fn usage() -> &'static str {
                                                      Discover portable app executables with PE scoring\n\
        shims sync [--config <dir>] [--state-dir <dir>] [--dry-run] [--json]\n\
                                                      Incrementally reconcile managed shims and shortcuts\n\
+       dotfiles status [--config <dir> | --system] [--state-dir <dir>] [--prune] [--json]\n\
+                                                     Inspect 3-way sync status of managed user dotfiles\n\
+       dotfiles sync [--config <dir> | --system] [--state-dir <dir>] [--dry-run] [--force] [--prune] [--json]\n\
+                                                     Incrementally reconcile managed user dotfiles\n\
+       dotfiles collect [id] [--config <dir> | --system] [--state-dir <dir>] [--dry-run] [--json]\n\
+                                                     Copy locally modified dotfiles back into config repo\n\
        doctor                                        Verify host environment readiness\n\
        version                                       Print version information\n\
        help                                          Print this help message"
@@ -1905,6 +2102,79 @@ fn execute(command: Command) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
             format_shims_report(&report, json)
         }
+        Command::DotfilesStatus {
+            config_dir,
+            state_dir,
+            prune,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let st_dir = state_dir.unwrap_or(paths.state_dir);
+            let ctx = LoadContext::from_host(cfg_dir.clone(), st_dir.clone());
+            let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+            let store = SystemDotfileStore::new();
+            let plan = plan_dotfiles_sync(
+                &loaded.dotfiles,
+                &loaded.expansion_vars,
+                &cfg_dir,
+                &st_dir,
+                false,
+                prune,
+                &store,
+            )
+            .map_err(|e| e.to_string())?;
+            format_dotfiles_plan(&plan, json)
+        }
+        Command::DotfilesSync {
+            config_dir,
+            state_dir,
+            dry_run,
+            force,
+            prune,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let st_dir = state_dir.unwrap_or(paths.state_dir);
+            let ctx = LoadContext::from_host(cfg_dir.clone(), st_dir.clone());
+            let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+            let store = SystemDotfileStore::new();
+            let report = apply_dotfiles_sync(
+                &loaded.dotfiles,
+                &loaded.expansion_vars,
+                &cfg_dir,
+                &st_dir,
+                dry_run,
+                force,
+                prune,
+                &store,
+            )
+            .map_err(|e| e.to_string())?;
+            format_dotfiles_sync_report(&report, json)
+        }
+        Command::DotfilesCollect {
+            id,
+            config_dir,
+            state_dir,
+            dry_run,
+            json,
+        } => {
+            let cfg_dir = config_dir.unwrap_or(paths.config_dir);
+            let st_dir = state_dir.unwrap_or(paths.state_dir);
+            let ctx = LoadContext::from_host(cfg_dir.clone(), st_dir.clone());
+            let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
+            let store = SystemDotfileStore::new();
+            let report = collect_dotfiles(
+                &loaded.dotfiles,
+                &loaded.expansion_vars,
+                &cfg_dir,
+                &st_dir,
+                id.as_deref(),
+                dry_run,
+                &store,
+            )
+            .map_err(|e| e.to_string())?;
+            format_dotfiles_collect_report(&report, json)
+        }
         Command::RepoStatus { config_dir, json } => {
             let cfg_dir = config_dir.unwrap_or(paths.config_dir);
             let executor = SystemCommandExecutor;
@@ -1963,6 +2233,86 @@ fn execute(command: Command) -> Result<String, String> {
             paths.state_dir.display()
         )),
     }
+}
+
+/// 格式化 `pengj-env dotfiles status` 输出。
+fn format_dotfiles_plan(plan: &DotfilesPlan, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(plan).map_err(|e| e.to_string());
+    }
+    let mut lines = vec![format!(
+        "dotfiles status ({} entries, manifest={})",
+        plan.actions.len(),
+        plan.manifest_path.display()
+    )];
+    for action in &plan.actions {
+        lines.push(format!(
+            "  [{}] {} ({}) -> {} : {}",
+            action.kind.as_str(),
+            action.id,
+            action.mode.as_str(),
+            action.target.display(),
+            action.reason
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// 格式化 `pengj-env dotfiles sync` 输出。
+fn format_dotfiles_sync_report(report: &DotfilesSyncReport, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let prefix = if report.dry_run {
+        "dotfiles sync [dry-run]"
+    } else {
+        "dotfiles sync"
+    };
+    let mut lines = vec![format!(
+        "{prefix}: applied={} kept={} skipped={} attention={}",
+        report.applied_count, report.kept_count, report.skipped_count, report.conflict_count
+    )];
+    for action in &report.actions {
+        let mut line = format!(
+            "  [{}] {} ({}) -> {} : {}",
+            action.kind.as_str(),
+            action.id,
+            action.mode.as_str(),
+            action.target.display(),
+            action.reason
+        );
+        if let Some(bak) = &action.backup_path {
+            line.push_str(&format!(" (backup={})", bak.display()));
+        }
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
+}
+
+/// 格式化 `pengj-env dotfiles collect` 输出。
+fn format_dotfiles_collect_report(
+    report: &DotfilesCollectReport,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    let prefix = if report.dry_run {
+        "dotfiles collect [dry-run]"
+    } else {
+        "dotfiles collect"
+    };
+    let mut lines = vec![format!("{prefix}: collected={}", report.collected_count)];
+    for item in &report.items {
+        lines.push(format!(
+            "  [{}] {} <- {} : {}",
+            if item.collected { "collected" } else { "skip" },
+            item.id,
+            item.target.display(),
+            item.reason
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// 格式化 `pengj-env repo status` 输出。
@@ -3584,10 +3934,107 @@ output_dir = "{}"
             Command::RepoBind {
                 target: String::from("owner/repo"),
                 branch: String::from("main"),
-                config_dir: Some(sys_cfg),
+                config_dir: Some(sys_cfg.clone()),
                 dry_run: false,
                 json: false,
             }
+        );
+        assert_eq!(
+            parse_command(&["dotfiles", "status", "--system", "--prune", "--json"]).unwrap(),
+            Command::DotfilesStatus {
+                config_dir: Some(sys_cfg.clone()),
+                state_dir: None,
+                prune: true,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_command(&["dotfiles", "sync", "--system", "--dry-run", "--force"]).unwrap(),
+            Command::DotfilesSync {
+                config_dir: Some(sys_cfg.clone()),
+                state_dir: None,
+                dry_run: true,
+                force: true,
+                prune: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_command(&["dotfiles", "collect", "wt-settings", "--system"]).unwrap(),
+            Command::DotfilesCollect {
+                id: Some(String::from("wt-settings")),
+                config_dir: Some(sys_cfg),
+                state_dir: None,
+                dry_run: false,
+                json: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cli_dotfiles_end_to_end_sync_status_and_collect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        let target_dir = tmp.path().join("target");
+        std::fs::create_dir_all(cfg_dir.join("config.d")).unwrap();
+        std::fs::create_dir_all(cfg_dir.join("dotfiles")).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(cfg_dir.join("dotfiles/app.conf"), "v=1\n").unwrap();
+        let target_file = target_dir.join("app.conf");
+        std::fs::write(
+            cfg_dir.join("config.d/dotfiles.toml"),
+            format!(
+                "[[dotfiles]]\nid = \"app-conf\"\nsource = \"dotfiles/app.conf\"\ntarget = \"{}\"\nmode = \"copy\"\n",
+                target_file.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let status_out = execute(Command::DotfilesStatus {
+            config_dir: Some(cfg_dir.clone()),
+            state_dir: Some(state_dir.clone()),
+            prune: false,
+            json: false,
+        })
+        .unwrap();
+        assert!(status_out.contains("[create] app-conf"));
+
+        let sync_out = execute(Command::DotfilesSync {
+            config_dir: Some(cfg_dir.clone()),
+            state_dir: Some(state_dir.clone()),
+            dry_run: false,
+            force: false,
+            prune: false,
+            json: false,
+        })
+        .unwrap();
+        assert!(sync_out.contains("applied=1"));
+        assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "v=1\n");
+
+        // 本地修改后，status 必须识别为 local_modified，collect 将其回流进配置仓
+        std::fs::write(&target_file, "v=2\n").unwrap();
+        let drifted = execute(Command::DotfilesStatus {
+            config_dir: Some(cfg_dir.clone()),
+            state_dir: Some(state_dir.clone()),
+            prune: false,
+            json: false,
+        })
+        .unwrap();
+        assert!(drifted.contains("[local_modified] app-conf"));
+
+        let collect_out = execute(Command::DotfilesCollect {
+            id: Some(String::from("app-conf")),
+            config_dir: Some(cfg_dir.clone()),
+            state_dir: Some(state_dir.clone()),
+            dry_run: false,
+            json: false,
+        })
+        .unwrap();
+        assert!(collect_out.contains("collected=1"));
+        assert_eq!(
+            std::fs::read_to_string(cfg_dir.join("dotfiles/app.conf")).unwrap(),
+            "v=2\n"
         );
     }
 }

@@ -67,8 +67,12 @@ _避免使用_：Runner, launcher, watchdog
 _避免使用_：Dead, crashed, paused
 
 **DiffReconcile（差异收敛）**：
-配置热重载时仅对配置指纹发生变化的受管任务执行启停更新，保持未变更运行实例不受干扰的调度策略；同样适用于 `ShimSync` 对受管启动器的最小增量更新。
+配置热重载时仅对配置指纹发生变化的受管任务执行启停更新，保持未变更运行实例不受干扰的调度策略；同样适用于 `ShimSync` 与 `DotfileSync` 对受管产物的最小增量更新。
 _避免使用_：Full-reload, resync, restart-all
+
+**DotfileSync（声明式用户配置文件对账）**：
+由 `pengj-env dotfiles <status|sync|collect>` 驱动的 User 作用域配置文件同步引擎（ADR-0009）。基于按用户隔离的 `dotfiles-manifest.json` 维护源/目标 SHA-256 三方哈希状态，支持 `symlink` 与 `copy` 两种模式、`when_parent_exists` 路径守卫、本地修改防覆盖保护与双向回流。
+_避免使用_：Dotfiles-script, chezmoi-wrapper, blind-copy
 
 ### 分发与自更新
 
