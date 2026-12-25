@@ -1659,7 +1659,7 @@ fn usage() -> &'static str {
        dotfiles collect [id] [--config <dir> | --system] [--state-dir <dir>] [--dry-run] [--json]\n\
                                                      Copy locally modified dotfiles back into config repo\n\
        cred set <account> [--password-stdin] [--state-dir <dir>]\n\
-                                                     Store DPAPI-encrypted local account credential for run_as\n\
+                                                     Store plaintext local account credential for run_as\n\
        cred remove <account> [--state-dir <dir>]     Remove a stored local account credential\n\
        cred list [--state-dir <dir>] [--json]        List stored local account credentials\n\
        doctor                                        Verify host environment readiness\n\
@@ -2431,7 +2431,7 @@ fn execute(command: Command) -> Result<String, String> {
             let saved =
                 store_credential(&st_dir, &account, &password).map_err(|e| e.to_string())?;
             Ok(format!(
-                "stored encrypted credential for `{account}` at {}",
+                "stored credential for `{account}` at {}",
                 saved.display()
             ))
         }

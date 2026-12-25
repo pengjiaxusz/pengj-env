@@ -168,6 +168,9 @@ pub struct ManagedTask {
     /// 可选目标执行账户（例如 `"development"` 或 `"DOMAIN\\user"`），供系统服务以指定用户身份后台拉起。
     #[serde(default)]
     pub run_as: Option<String>,
+    /// 可选目标执行账户密码（未填时回退读取 `<state_dir>/credentials/<account>.txt`）。
+    #[serde(default)]
+    pub run_as_password: Option<String>,
     /// `Daemon` 与可重试 `OneshotScript` 的退避重启与熔断策略。
     pub restart_policy: RestartPolicy,
     /// 独立轮转日志策略。
@@ -197,6 +200,7 @@ impl ManagedTask {
             retry_on_failure: false,
             manual: false,
             run_as: None,
+            run_as_password: None,
             restart_policy: RestartPolicy::default(),
             log_config: LogConfig::default(),
             source_path: None,
@@ -220,6 +224,7 @@ impl ManagedTask {
             "scope": self.scope,
             "privilege": self.privilege,
             "run_as": self.run_as,
+            "run_as_password": self.run_as_password,
         });
         fnv1a_64_fingerprint(&canonical.to_string())
     }
@@ -243,6 +248,7 @@ impl ManagedTask {
             "retry_on_failure": self.retry_on_failure,
             "manual": self.manual,
             "run_as": self.run_as,
+            "run_as_password": self.run_as_password,
             "restart_policy": self.restart_policy,
             "log_config": self.log_config,
         });

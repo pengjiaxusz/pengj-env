@@ -709,7 +709,10 @@ fn spawn_as_user(
     }
 
     let (domain, username) = parse_windows_account(account)?;
-    let password = load_credential(state_dir, account)?;
+    let password = match task.run_as_password.as_deref() {
+        Some(pw) if !pw.is_empty() => pw.to_string(),
+        _ => load_credential(state_dir, account)?,
+    };
 
     let user_w = to_wide_null(&username);
     let domain_w = to_wide_null(&domain);
@@ -910,7 +913,7 @@ fn spawn_as_user(
     }))
 }
 
-/// 非 Windows 平台暂不支持通过 DPAPI 凭据以指定本地账户拉起后台任务。
+/// 非 Windows 平台暂不支持以指定本地账户拉起后台任务。
 #[cfg(not(target_os = "windows"))]
 fn spawn_as_user(
     task: &ManagedTask,

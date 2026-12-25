@@ -233,6 +233,8 @@ struct RawTaskSpec {
     #[serde(default)]
     pub run_as: Option<String>,
     #[serde(default)]
+    pub run_as_password: Option<String>,
+    #[serde(default)]
     pub os: Vec<PlatformKind>,
     #[serde(default)]
     pub hosts: Vec<String>,
@@ -759,6 +761,18 @@ fn build_managed_task(
         None => None,
     };
 
+    let run_as_password = match spec.run_as_password {
+        Some(raw) => {
+            let expanded = expand_vars(&raw, vars)?;
+            if expanded.is_empty() {
+                None
+            } else {
+                Some(expanded)
+            }
+        }
+        None => None,
+    };
+
     Ok(ManagedTask {
         name: spec.name,
         command,
@@ -775,6 +789,7 @@ fn build_managed_task(
         retry_on_failure: spec.retry_on_failure,
         manual: spec.manual,
         run_as,
+        run_as_password,
         restart_policy,
         log_config,
         source_path: Some(source_path),
