@@ -21,6 +21,7 @@ use pengj_env_core::broker::{
     load_or_create_ipc_token, read_ipc_token,
 };
 use pengj_env_core::config::{LoadContext, load_from_dir};
+use pengj_env_core::credentials::{list_credentials, remove_credential, store_credential};
 use pengj_env_core::dotfiles::{
     DotfilesCollectReport, DotfilesPlan, DotfilesSyncReport, SystemDotfileStore,
     apply_dotfiles_sync, collect_dotfiles, plan_dotfiles_sync,
@@ -219,6 +220,19 @@ enum Command {
         dry_run: bool,
         json: bool,
     },
+    CredSet {
+        account: String,
+        password_stdin: bool,
+        state_dir: Option<PathBuf>,
+    },
+    CredRemove {
+        account: String,
+        state_dir: Option<PathBuf>,
+    },
+    CredList {
+        state_dir: Option<PathBuf>,
+        json: bool,
+    },
     Doctor,
 }
 
@@ -307,9 +321,186 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
         "shims" => parse_shims_subcommand(rest),
         "dotfiles" => parse_dotfiles_subcommand(rest),
         "repo" => parse_repo_subcommand(rest),
+        "cred" => parse_cred_subcommand(rest),
         "doctor" => Ok(Command::Doctor),
         other => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+/// 解析 `pengj-env cred <set|remove|list>` 子命令参数。
+fn parse_cred_subcommand(args: &[&str]) -> Result<Command, String> {
+    let Some(&sub) = args.first() else {
+        return Err(String::from(
+            "cred requires a subcommand: set, remove, or list",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "set" => {
+            let mut account: Option<String> = None;
+            let mut password_stdin = false;
+            let mut state_dir: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--password-stdin" => {
+                        password_stdin = true;
+                        i += 1;
+                    }
+                    "--state-dir" => {
+                        let val = rest.get(i + 1).ok_or("--state-dir requires a path value")?;
+                        state_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown flag for cred set: {flag}"));
+                    }
+                    pos => {
+                        if account.is_some() {
+                            return Err(format!("unexpected positional argument: {pos}"));
+                        }
+                        account = Some(pos.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let account = account.ok_or("cred set requires an <account> argument")?;
+            Ok(Command::CredSet {
+                account,
+                password_stdin,
+                state_dir,
+            })
+        }
+        "remove" => {
+            let mut account: Option<String> = None;
+            let mut state_dir: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--state-dir" => {
+                        let val = rest.get(i + 1).ok_or("--state-dir requires a path value")?;
+                        state_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown flag for cred remove: {flag}"));
+                    }
+                    pos => {
+                        if account.is_some() {
+                            return Err(format!("unexpected positional argument: {pos}"));
+                        }
+                        account = Some(pos.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let account = account.ok_or("cred remove requires an <account> argument")?;
+            Ok(Command::CredRemove { account, state_dir })
+        }
+        "list" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--state-dir" => {
+                        let val = rest.get(i + 1).ok_or("--state-dir requires a path value")?;
+                        state_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for cred list: {other}")),
+                }
+            }
+            Ok(Command::CredList { state_dir, json })
+        }
+        other => Err(format!(
+            "unknown cred subcommand: {other} (expected set, remove, or list)"
+        )),
+    }
+}
+
+/// 读取账户密码（支持 `--password-stdin` 管道输入或 Windows 交互终端隐藏回显输入）。
+fn read_account_password(account: &str, password_stdin: bool) -> Result<String, String> {
+    use std::io::{self, BufRead, Write};
+
+    if !password_stdin {
+        eprint!("Enter password for `{account}`: ");
+        let _ = io::stderr().flush();
+    }
+
+    #[cfg(target_os = "windows")]
+    let raw = if password_stdin {
+        let mut line = String::new();
+        io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read password from stdin: {e}"))?;
+        line
+    } else {
+        read_windows_password_no_echo()?
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let raw = {
+        let mut line = String::new();
+        io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read password from stdin: {e}"))?;
+        line
+    };
+
+    if !password_stdin {
+        eprintln!();
+    }
+    let password = raw.trim_end_matches(['\r', '\n']).to_string();
+    if password.is_empty() {
+        return Err(String::from("password must not be empty"));
+    }
+    Ok(password)
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_password_no_echo() -> Result<String, String> {
+    use std::ffi::c_void;
+    use std::io::{self, BufRead};
+
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: *mut c_void, dw_mode: u32) -> i32;
+    }
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut old_mode: u32 = 0;
+    let echo_disabled =
+        if !handle.is_null() && unsafe { GetConsoleMode(handle, &mut old_mode) } != 0 {
+            unsafe { SetConsoleMode(handle, old_mode & !ENABLE_ECHO_INPUT) != 0 }
+        } else {
+            false
+        };
+
+    let mut line = String::new();
+    let res = io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read password from console: {e}"));
+
+    if echo_disabled {
+        unsafe {
+            let _ = SetConsoleMode(handle, old_mode);
+        }
+    }
+    res?;
+    Ok(line)
 }
 
 /// 解析 `pengj-env repo <status|bind|pull|push>` 子命令参数。
@@ -1467,6 +1658,10 @@ fn usage() -> &'static str {
                                                      Incrementally reconcile managed user dotfiles\n\
        dotfiles collect [id] [--config <dir> | --system] [--state-dir <dir>] [--dry-run] [--json]\n\
                                                      Copy locally modified dotfiles back into config repo\n\
+       cred set <account> [--password-stdin] [--state-dir <dir>]\n\
+                                                     Store DPAPI-encrypted local account credential for run_as\n\
+       cred remove <account> [--state-dir <dir>]     Remove a stored local account credential\n\
+       cred list [--state-dir <dir>] [--json]        List stored local account credentials\n\
        doctor                                        Verify host environment readiness\n\
        version                                       Print version information\n\
        help                                          Print this help message"
@@ -2225,6 +2420,40 @@ fn execute(command: Command) -> Result<String, String> {
             let report =
                 push_repo(&cfg_dir, &message, dry_run, &executor).map_err(|e| e.to_string())?;
             format_repo_sync(&report, json)
+        }
+        Command::CredSet {
+            account,
+            password_stdin,
+            state_dir,
+        } => {
+            let st_dir = state_dir.unwrap_or_else(|| resolve_system_paths(caps.platform).state_dir);
+            let password = read_account_password(&account, password_stdin)?;
+            let saved =
+                store_credential(&st_dir, &account, &password).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "stored encrypted credential for `{account}` at {}",
+                saved.display()
+            ))
+        }
+        Command::CredRemove { account, state_dir } => {
+            let st_dir = state_dir.unwrap_or_else(|| resolve_system_paths(caps.platform).state_dir);
+            let removed = remove_credential(&st_dir, &account).map_err(|e| e.to_string())?;
+            if removed {
+                Ok(format!("removed credential for `{account}`"))
+            } else {
+                Ok(format!("no stored credential found for `{account}`"))
+            }
+        }
+        Command::CredList { state_dir, json } => {
+            let st_dir = state_dir.unwrap_or_else(|| resolve_system_paths(caps.platform).state_dir);
+            let accounts = list_credentials(&st_dir).map_err(|e| e.to_string())?;
+            if json {
+                serde_json::to_string_pretty(&accounts).map_err(|e| e.to_string())
+            } else if accounts.is_empty() {
+                Ok(String::from("no stored credentials"))
+            } else {
+                Ok(accounts.join("\n"))
+            }
         }
         Command::Doctor => Ok(format!(
             "doctor ok: backend={} config_dir={} state_dir={}",
@@ -4036,5 +4265,42 @@ output_dir = "{}"
             std::fs::read_to_string(cfg_dir.join("dotfiles/app.conf")).unwrap(),
             "v=2\n"
         );
+    }
+
+    #[test]
+    fn parses_cred_subcommands_and_flags() {
+        assert_eq!(
+            parse_command(&[
+                "cred",
+                "set",
+                "development",
+                "--password-stdin",
+                "--state-dir",
+                "/tmp/st"
+            ])
+            .unwrap(),
+            Command::CredSet {
+                account: String::from("development"),
+                password_stdin: true,
+                state_dir: Some(PathBuf::from("/tmp/st")),
+            }
+        );
+        assert_eq!(
+            parse_command(&["cred", "remove", "development"]).unwrap(),
+            Command::CredRemove {
+                account: String::from("development"),
+                state_dir: None,
+            }
+        );
+        assert_eq!(
+            parse_command(&["cred", "list", "--json"]).unwrap(),
+            Command::CredList {
+                state_dir: None,
+                json: true,
+            }
+        );
+        assert!(parse_command(&["cred"]).is_err());
+        assert!(parse_command(&["cred", "set"]).is_err());
+        assert!(parse_command(&["cred", "remove"]).is_err());
     }
 }

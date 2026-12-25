@@ -229,6 +229,10 @@ struct RawTaskSpec {
     #[serde(default)]
     pub retry_on_failure: bool,
     #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub run_as: Option<String>,
+    #[serde(default)]
     pub os: Vec<PlatformKind>,
     #[serde(default)]
     pub hosts: Vec<String>,
@@ -742,6 +746,19 @@ fn build_managed_task(
         }
     }
 
+    let run_as = match spec.run_as {
+        Some(raw) => {
+            let expanded = expand_vars(&raw, vars)?;
+            let trimmed = expanded.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
     Ok(ManagedTask {
         name: spec.name,
         command,
@@ -756,6 +773,8 @@ fn build_managed_task(
         readiness,
         if_not_running: spec.if_not_running.unwrap_or(spec.kind == TaskKind::GuiApp),
         retry_on_failure: spec.retry_on_failure,
+        manual: spec.manual,
+        run_as,
         restart_policy,
         log_config,
         source_path: Some(source_path),

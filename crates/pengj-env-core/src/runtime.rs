@@ -203,7 +203,7 @@ impl AgentRuntime {
         let mut supervisor = Supervisor::new(
             scope,
             SystemClock,
-            SystemProcessSpawner::with_log_dir(log_dir),
+            SystemProcessSpawner::with_log_and_state_dir(log_dir, state_dir.clone()),
             HostProcessProbe,
             TcpReadinessChecker,
         )

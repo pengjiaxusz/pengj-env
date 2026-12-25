@@ -415,10 +415,11 @@ impl ManagedChild for SystemChild {
     }
 }
 
-/// 跨平台无窗子进程启动器（Windows 自动附加 `CREATE_NO_WINDOW`，可选实时轮转日志落盘）。
+/// 跨平台无窗子进程启动器（Windows 自动附加 `CREATE_NO_WINDOW`，可选实时轮转日志落盘与 `run_as` 用户态拉起）。
 #[derive(Debug, Default, Clone)]
 pub struct SystemProcessSpawner {
     log_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
 }
 
 impl SystemProcessSpawner {
@@ -426,12 +427,30 @@ impl SystemProcessSpawner {
     pub fn with_log_dir(log_dir: PathBuf) -> Self {
         Self {
             log_dir: Some(log_dir),
+            state_dir: None,
+        }
+    }
+
+    /// 构造带实时日志目录与状态目录（用于 `run_as` 凭据解析）的子进程启动器。
+    pub fn with_log_and_state_dir(log_dir: PathBuf, state_dir: PathBuf) -> Self {
+        Self {
+            log_dir: Some(log_dir),
+            state_dir: Some(state_dir),
         }
     }
 }
 
 impl ProcessSpawner for SystemProcessSpawner {
     fn spawn(&self, task: &ManagedTask) -> Result<Box<dyn ManagedChild>, CoreError> {
+        if let Some(account) = task.run_as.as_deref() {
+            return spawn_as_user(
+                task,
+                account,
+                self.state_dir.as_deref(),
+                self.log_dir.as_deref(),
+            );
+        }
+
         let mut cmd = Command::new(&task.command);
         cmd.args(&task.args).stdin(Stdio::null());
 
@@ -491,6 +510,418 @@ impl ProcessSpawner for SystemProcessSpawner {
 
         Ok(Box::new(SystemChild { child }))
     }
+}
+
+/// 以指定本机账户身份在后台拉起受管任务（Windows 使用 `LogonUserW` + `LoadUserProfileW` + `CreateProcessAsUserW`）。
+#[cfg(target_os = "windows")]
+fn spawn_as_user(
+    task: &ManagedTask,
+    account: &str,
+    state_dir: Option<&Path>,
+    log_dir: Option<&Path>,
+) -> Result<Box<dyn ManagedChild>, CoreError> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr;
+
+    use crate::credentials::{
+        build_windows_command_line, load_credential, merge_env_block_utf16, parse_windows_account,
+        to_wide_null,
+    };
+
+    const LOGON32_LOGON_INTERACTIVE: u32 = 2;
+    const LOGON32_LOGON_BATCH: u32 = 4;
+    const LOGON32_PROVIDER_DEFAULT: u32 = 0;
+    const ERROR_LOGON_TYPE_NOT_GRANTED: i32 = 1385;
+    const PI_NOUI: u32 = 0x0000_0001;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    struct ProfileInfoW {
+        dw_size: u32,
+        dw_flags: u32,
+        lp_user_name: *mut u16,
+        lp_profile_path: *mut u16,
+        lp_default_path: *mut u16,
+        lp_server_name: *mut u16,
+        lp_policy_path: *mut u16,
+        h_profile: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn LogonUserW(
+            lpsz_username: *const u16,
+            lpsz_domain: *const u16,
+            lpsz_password: *const u16,
+            dw_logon_type: u32,
+            dw_logon_provider: u32,
+            ph_token: *mut *mut c_void,
+        ) -> i32;
+
+        fn CreateProcessAsUserW(
+            h_token: *mut c_void,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+    }
+
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn LoadUserProfileW(h_token: *mut c_void, lp_profile_info: *mut ProfileInfoW) -> i32;
+        fn UnloadUserProfile(h_token: *mut c_void, h_profile: *mut c_void) -> i32;
+        fn CreateEnvironmentBlock(
+            lp_environment: *mut *mut c_void,
+            h_token: *mut c_void,
+            b_inherit: i32,
+        ) -> i32;
+        fn DestroyEnvironmentBlock(lp_environment: *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+
+    /// 持有 Windows 用户令牌、配置文件句柄与进程句柄的受管子进程包装。
+    struct WinUserChild {
+        pid: u32,
+        process_handle: *mut c_void,
+        token_handle: *mut c_void,
+        profile_handle: *mut c_void,
+        cleaned: bool,
+    }
+
+    // SAFETY: Win32 进程、令牌与配置文件句柄为内核对象句柄，可在线程间安全转移所有权。
+    unsafe impl Send for WinUserChild {}
+
+    impl WinUserChild {
+        fn cleanup_handles(&mut self) {
+            if self.cleaned {
+                return;
+            }
+            self.cleaned = true;
+            // SAFETY: 所有句柄均由本模块创建且通过 `cleaned` 标志保证仅释放一次。
+            unsafe {
+                if !self.process_handle.is_null() {
+                    let _ = CloseHandle(self.process_handle);
+                    self.process_handle = ptr::null_mut();
+                }
+                if !self.profile_handle.is_null() && !self.token_handle.is_null() {
+                    let _ = UnloadUserProfile(self.token_handle, self.profile_handle);
+                    self.profile_handle = ptr::null_mut();
+                }
+                if !self.token_handle.is_null() {
+                    let _ = CloseHandle(self.token_handle);
+                    self.token_handle = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl Drop for WinUserChild {
+        fn drop(&mut self) {
+            self.cleanup_handles();
+        }
+    }
+
+    impl ManagedChild for WinUserChild {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn try_wait(&mut self) -> Result<Option<ExitOutcome>, CoreError> {
+            if self.process_handle.is_null() {
+                return Ok(Some(ExitOutcome {
+                    code: None,
+                    success: false,
+                }));
+            }
+            let mut exit_code: u32 = 0;
+            // SAFETY: `self.process_handle` 为有效进程句柄。
+            let ok = unsafe { GetExitCodeProcess(self.process_handle, &mut exit_code) };
+            if ok == 0 {
+                self.cleanup_handles();
+                return Ok(Some(ExitOutcome {
+                    code: None,
+                    success: false,
+                }));
+            }
+            if exit_code == STILL_ACTIVE {
+                return Ok(None);
+            }
+            self.cleanup_handles();
+            Ok(Some(ExitOutcome {
+                code: i32::try_from(exit_code).ok(),
+                success: exit_code == 0,
+            }))
+        }
+
+        fn terminate(&mut self) -> Result<(), CoreError> {
+            let _ = terminate_host_process_tree(self.pid);
+            self.cleanup_handles();
+            Ok(())
+        }
+    }
+
+    let (domain, username) = parse_windows_account(account)?;
+    let password = load_credential(state_dir, account)?;
+
+    let user_w = to_wide_null(&username);
+    let domain_w = to_wide_null(&domain);
+    let pass_w = to_wide_null(&password);
+
+    let mut token: *mut c_void = ptr::null_mut();
+    // SAFETY: 传入有效 NUL 结尾宽字符串与输出句柄指针。
+    let mut logged_on = unsafe {
+        LogonUserW(
+            user_w.as_ptr(),
+            domain_w.as_ptr(),
+            pass_w.as_ptr(),
+            LOGON32_LOGON_INTERACTIVE,
+            LOGON32_PROVIDER_DEFAULT,
+            &mut token,
+        )
+    };
+    if logged_on == 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_LOGON_TYPE_NOT_GRANTED)
+    {
+        // SAFETY: 若交互式登录策略受限则回退至批处理登录类型。
+        logged_on = unsafe {
+            LogonUserW(
+                user_w.as_ptr(),
+                domain_w.as_ptr(),
+                pass_w.as_ptr(),
+                LOGON32_LOGON_BATCH,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut token,
+            )
+        };
+    }
+    if logged_on == 0 || token.is_null() {
+        return Err(CoreError::Process(format!(
+            "LogonUserW failed for `{account}`: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    // 加载目标用户注册表配置单元，确保 HKCU 与 Windows DPAPI 密钥（如浏览器登录态）可用
+    let mut user_mut_w = user_w.clone();
+    let mut profile_info = ProfileInfoW {
+        dw_size: u32::try_from(std::mem::size_of::<ProfileInfoW>()).unwrap_or(0),
+        dw_flags: PI_NOUI,
+        lp_user_name: user_mut_w.as_mut_ptr(),
+        lp_profile_path: ptr::null_mut(),
+        lp_default_path: ptr::null_mut(),
+        lp_server_name: ptr::null_mut(),
+        lp_policy_path: ptr::null_mut(),
+        h_profile: ptr::null_mut(),
+    };
+    // SAFETY: `token` 为有效用户令牌，`profile_info.dw_size` 已正确初始化。
+    let profile_loaded = unsafe { LoadUserProfileW(token, &mut profile_info) } != 0;
+    let profile_handle = if profile_loaded {
+        profile_info.h_profile
+    } else {
+        ptr::null_mut()
+    };
+
+    // 构建目标用户环境变量块并合并任务覆盖变量
+    let mut raw_env_ptr: *mut c_void = ptr::null_mut();
+    let env_block = {
+        // SAFETY: `CreateEnvironmentBlock` 返回双 NUL 结尾 UTF-16 块，使用完毕立即销毁。
+        let ok = unsafe { CreateEnvironmentBlock(&mut raw_env_ptr, token, 0) } != 0;
+        if ok && !raw_env_ptr.is_null() {
+            let base_slice = unsafe {
+                let ptr_u16 = raw_env_ptr.cast::<u16>();
+                let mut len = 0usize;
+                while !(*ptr_u16.add(len) == 0 && *ptr_u16.add(len + 1) == 0) {
+                    len += 1;
+                }
+                std::slice::from_raw_parts(ptr_u16, len + 2)
+            };
+            let merged = merge_env_block_utf16(base_slice, &task.env);
+            unsafe {
+                let _ = DestroyEnvironmentBlock(raw_env_ptr);
+            }
+            Some(merged)
+        } else {
+            None
+        }
+    };
+
+    // 打开独立日志文件并将句柄设为可继承，供子进程重定向 stdout/stderr
+    let log_file = if let Some(dir) = log_dir {
+        let log_path = dir.join(format!("{}.log", task.name));
+        let file = open_detached_log_file(&log_path, &task.log_config)?;
+        // SAFETY: 将标准输出/错误日志文件句柄标记为可继承。
+        unsafe {
+            let _ = SetHandleInformation(
+                file.as_raw_handle().cast::<c_void>(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            );
+        }
+        Some(file)
+    } else {
+        None
+    };
+
+    let mut si = StartupInfoW {
+        cb: u32::try_from(std::mem::size_of::<StartupInfoW>()).unwrap_or(0),
+        lp_reserved: ptr::null_mut(),
+        lp_desktop: ptr::null_mut(),
+        lp_title: ptr::null_mut(),
+        dw_x: 0,
+        dw_y: 0,
+        dw_x_size: 0,
+        dw_y_size: 0,
+        dw_x_count_chars: 0,
+        dw_y_count_chars: 0,
+        dw_fill_attribute: 0,
+        dw_flags: 0,
+        w_show_window: 0,
+        cb_reserved2: 0,
+        lp_reserved2: ptr::null_mut(),
+        h_std_input: ptr::null_mut(),
+        h_std_output: ptr::null_mut(),
+        h_std_error: ptr::null_mut(),
+    };
+    let mut inherit_handles = 0i32;
+    if let Some(file) = &log_file {
+        let raw = file.as_raw_handle().cast::<c_void>();
+        si.dw_flags = STARTF_USESTDHANDLES;
+        si.h_std_output = raw;
+        si.h_std_error = raw;
+        inherit_handles = 1;
+    }
+
+    let mut cmd_w = to_wide_null(&build_windows_command_line(&task.command, &task.args));
+    let workdir_w = task
+        .workdir
+        .as_ref()
+        .map(|d| to_wide_null(&d.to_string_lossy()));
+    let mut env_buf = env_block;
+    let mut creation_flags = 0u32;
+    if env_buf.is_some() {
+        creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+    if task.kind != TaskKind::GuiApp {
+        creation_flags |= CREATE_NO_WINDOW;
+    }
+
+    let mut pi = ProcessInformation {
+        h_process: ptr::null_mut(),
+        h_thread: ptr::null_mut(),
+        dw_process_id: 0,
+        dw_thread_id: 0,
+    };
+
+    // SAFETY: 所有指针均指向当前作用域内有效且 NUL 结尾的缓冲区。
+    let created = unsafe {
+        CreateProcessAsUserW(
+            token,
+            ptr::null(),
+            cmd_w.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            inherit_handles,
+            creation_flags,
+            env_buf
+                .as_mut()
+                .map_or(ptr::null_mut(), |b| b.as_mut_ptr().cast::<c_void>()),
+            workdir_w.as_ref().map_or(ptr::null(), Vec::as_ptr),
+            &si,
+            &mut pi,
+        )
+    };
+
+    if created == 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: 创建失败时回收已打开的 profile 与 token 句柄。
+        unsafe {
+            if !profile_handle.is_null() {
+                let _ = UnloadUserProfile(token, profile_handle);
+            }
+            let _ = CloseHandle(token);
+        }
+        return Err(CoreError::Process(format!(
+            "CreateProcessAsUserW failed for `{}` (run_as=`{account}`): {err}",
+            task.name
+        )));
+    }
+
+    // SAFETY: 主线程句柄无需持有，立即关闭；进程、令牌与配置文件句柄移交给 `WinUserChild`。
+    unsafe {
+        if !pi.h_thread.is_null() {
+            let _ = CloseHandle(pi.h_thread);
+        }
+    }
+
+    Ok(Box::new(WinUserChild {
+        pid: pi.dw_process_id,
+        process_handle: pi.h_process,
+        token_handle: token,
+        profile_handle,
+        cleaned: false,
+    }))
+}
+
+/// 非 Windows 平台暂不支持通过 DPAPI 凭据以指定本地账户拉起后台任务。
+#[cfg(not(target_os = "windows"))]
+fn spawn_as_user(
+    task: &ManagedTask,
+    account: &str,
+    _state_dir: Option<&Path>,
+    _log_dir: Option<&Path>,
+) -> Result<Box<dyn ManagedChild>, CoreError> {
+    Err(CoreError::Process(format!(
+        "task `{}` specifies run_as=`{account}`, which is currently supported on Windows only",
+        task.name
+    )))
 }
 
 /// 启动轻量后台日志读取线程，按行实时写入任务独立轮转日志文件。
@@ -571,11 +1002,16 @@ impl ManagedEntry {
     fn new(task: ManagedTask) -> Self {
         let fingerprint = task.fingerprint();
         let exec_fingerprint = task.exec_fingerprint();
+        let is_manual = task.manual;
         Self {
             task,
             fingerprint,
             exec_fingerprint,
-            state: TaskState::Pending,
+            state: if is_manual {
+                TaskState::Stopped
+            } else {
+                TaskState::Pending
+            },
             child: None,
             started_at_ms: None,
             consecutive_failures: 0,
@@ -1537,6 +1973,45 @@ mod tests {
         assert_eq!(
             spawn_counts.lock().expect("lock").get("svc").copied(),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn manual_task_stays_stopped_until_explicit_restart() {
+        let (clock, _now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+
+        let mut manual_task = ManagedTask::new("edge-windowed", "pwsh", TaskKind::OneshotScript);
+        manual_task.manual = true;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![manual_task]))
+            .expect("reconcile manual task");
+        sup.tick().expect("initial tick must not auto-start");
+
+        assert_eq!(sup.snapshots()[0].state, TaskState::Stopped);
+        assert!(spawn_counts.lock().expect("lock").is_empty());
+
+        // 手动触发 restart 后应立即进入 Pending 并在下一次 tick 拉起
+        sup.restart_task("edge-windowed").expect("manual restart");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Pending);
+
+        sup.tick().expect("tick after restart");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts
+                .lock()
+                .expect("lock")
+                .get("edge-windowed")
+                .copied(),
+            Some(1)
         );
     }
 
