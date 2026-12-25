@@ -6,6 +6,7 @@
 pub mod bootstrap;
 pub mod broker;
 pub mod config;
+pub mod credentials;
 pub mod dotfiles;
 pub mod env_sync;
 pub mod ipc;
@@ -161,6 +162,15 @@ pub struct ManagedTask {
     pub if_not_running: bool,
     /// `OneshotScript` 失败退出时是否按 `restart_policy` 退避重试，默认 false。
     pub retry_on_failure: bool,
+    /// 手动触发模式：设为 true 时启动/热重载不会自动拉起，仅在收到 `restart <task>` 时按需执行。
+    #[serde(default)]
+    pub manual: bool,
+    /// 可选目标执行账户（例如 `"development"` 或 `"DOMAIN\\user"`），供系统服务以指定用户身份后台拉起。
+    #[serde(default)]
+    pub run_as: Option<String>,
+    /// 可选目标执行账户密码（未填时回退读取 `<state_dir>/credentials/<account>.txt`）。
+    #[serde(default)]
+    pub run_as_password: Option<String>,
     /// `Daemon` 与可重试 `OneshotScript` 的退避重启与熔断策略。
     pub restart_policy: RestartPolicy,
     /// 独立轮转日志策略。
@@ -188,6 +198,9 @@ impl ManagedTask {
             readiness: None,
             if_not_running: kind == TaskKind::GuiApp,
             retry_on_failure: false,
+            manual: false,
+            run_as: None,
+            run_as_password: None,
             restart_policy: RestartPolicy::default(),
             log_config: LogConfig::default(),
             source_path: None,
@@ -210,6 +223,8 @@ impl ManagedTask {
             "kind": self.kind,
             "scope": self.scope,
             "privilege": self.privilege,
+            "run_as": self.run_as,
+            "run_as_password": self.run_as_password,
         });
         fnv1a_64_fingerprint(&canonical.to_string())
     }
@@ -231,6 +246,9 @@ impl ManagedTask {
             "readiness": self.readiness,
             "if_not_running": self.if_not_running,
             "retry_on_failure": self.retry_on_failure,
+            "manual": self.manual,
+            "run_as": self.run_as,
+            "run_as_password": self.run_as_password,
             "restart_policy": self.restart_policy,
             "log_config": self.log_config,
         });
