@@ -107,6 +107,54 @@ pub fn rotated_path(base_path: &Path, index: usize) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// 为解耦守护进程打开直接重定向日志文件句柄（启动前按需轮转，运行期内核级原子追加）。
+///
+/// 相比父进程管道 + 后台日志泵，直接句柄重定向可保证父进程（Service/Agent）升级重启时
+/// 子进程不会遭遇 `ERROR_BROKEN_PIPE` / `SIGPIPE`。Windows 上显式开启读写删共享模式，
+/// 避免日志查看与后续维护操作命中 Sharing Violation。
+pub fn open_detached_log_file(base_path: &Path, config: &LogConfig) -> Result<File, CoreError> {
+    if let Some(parent) = base_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    if config.max_bytes > 0
+        && let Ok(meta) = fs::metadata(base_path)
+        && meta.len() >= config.max_bytes
+    {
+        if config.max_files == 0 {
+            let _ = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(base_path);
+        } else {
+            for idx in (1..=config.max_files).rev() {
+                let src = if idx == 1 {
+                    base_path.to_path_buf()
+                } else {
+                    rotated_path(base_path, idx - 1)
+                };
+                let dst = rotated_path(base_path, idx);
+                if src.exists() {
+                    let _ = fs::remove_file(&dst);
+                    // Windows 上若旧进程仍持有句柄，重命名可能失败；此时跳过启动前轮转并继续追加
+                    let _ = fs::rename(&src, &dst);
+                }
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (0x1) | FILE_SHARE_WRITE (0x2) | FILE_SHARE_DELETE (0x4)
+        opts.share_mode(0x1 | 0x2 | 0x4);
+    }
+    Ok(opts.open(base_path)?)
+}
+
 /// 读取任务主日志文件的末尾 `max_lines` 行。
 pub fn read_tail_lines(path: &Path, max_lines: usize) -> Result<Vec<String>, CoreError> {
     if !path.exists() || max_lines == 0 {
@@ -155,5 +203,26 @@ mod tests {
         let tail = read_tail_lines(&log_path, 2).expect("read tail");
         assert!(!tail.is_empty());
         assert!(tail.last().expect("last line").contains("line payload"));
+    }
+
+    #[test]
+    fn open_detached_log_file_rotates_oversized_log_before_appending() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let log_path = tmp.path().join("logs").join("detached.log");
+        fs::create_dir_all(log_path.parent().unwrap()).expect("mkdir");
+        fs::write(&log_path, "x".repeat(128)).expect("seed oversized log");
+
+        let cfg = LogConfig {
+            max_bytes: 64,
+            max_files: 2,
+        };
+        let mut file = open_detached_log_file(&log_path, &cfg).expect("open detached log");
+        writeln!(file, "fresh-line").expect("write fresh line");
+        file.flush().expect("flush");
+
+        assert!(rotated_path(&log_path, 1).exists());
+        let content = fs::read_to_string(&log_path).expect("read active log");
+        assert!(content.contains("fresh-line"));
+        assert!(!content.contains("xxxxxxxx"));
     }
 }

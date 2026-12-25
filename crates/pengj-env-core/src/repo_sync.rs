@@ -583,7 +583,10 @@ fn ensure_git_safe_directory(config_dir: &Path, executor: &dyn CommandExecutor) 
 
 fn run_git(dir: &Path, args: &[&str], executor: &dyn CommandExecutor) -> Result<String, CoreError> {
     let dir_str = dir.to_string_lossy().into_owned();
-    let mut full_args = Vec::with_capacity(args.len() + 2);
+    let safe_dir = dir_str.replace('\\', "/");
+    let mut full_args = Vec::with_capacity(args.len() + 4);
+    full_args.push(String::from("-c"));
+    full_args.push(format!("safe.directory={safe_dir}"));
     full_args.push(String::from("-C"));
     full_args.push(dir_str);
     full_args.extend(args.iter().map(|s| (*s).to_owned()));
