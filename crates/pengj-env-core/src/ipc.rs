@@ -47,6 +47,8 @@ pub enum IpcRequest {
         auth_token: Option<String>,
     },
     Shutdown,
+    /// 优雅退出控制面但保留已运行的受管守护进程（供自更新/无中断重启使用）。
+    ShutdownPreserve,
 }
 
 /// `Service` 或 `Agent` 返回的控制面响应。
@@ -305,9 +307,17 @@ pub fn dispatch_agent_request(
             },
         },
         IpcRequest::Shutdown => {
+            handle.set_preserve_on_shutdown(false);
             stop.store(true, Ordering::SeqCst);
             IpcResponse::Ack {
                 message: String::from("shutting down"),
+            }
+        }
+        IpcRequest::ShutdownPreserve => {
+            handle.set_preserve_on_shutdown(true);
+            stop.store(true, Ordering::SeqCst);
+            IpcResponse::Ack {
+                message: String::from("shutting down (preserving daemons)"),
             }
         }
         IpcRequest::LaunchElevated { task, .. } => IpcResponse::Error {
@@ -1070,5 +1080,35 @@ privilege = "elevated"
             }
             other => panic!("expected Status response, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn shutdown_preserve_sets_preserve_flag_while_plain_shutdown_clears_it() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(tmp.path().join("config.toml"), "").expect("write empty config");
+        let ctx = LoadContext {
+            platform: PlatformKind::Linux,
+            hostname: String::from("test-host"),
+            username: String::from("tester"),
+            env_vars: std::collections::BTreeMap::new(),
+            extra_profiles: Vec::new(),
+            config_dir: tmp.path().to_path_buf(),
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: tmp.path().to_path_buf(),
+        };
+        let rt = AgentRuntime::new(ctx, tmp.path().join("state")).expect("create runtime");
+        let handle = rt.into_handle();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let resp = dispatch_agent_request(&handle, IpcRequest::ShutdownPreserve, &stop);
+        assert!(matches!(resp, IpcResponse::Ack { .. }));
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(handle.take_preserve_on_shutdown());
+
+        stop.store(false, Ordering::SeqCst);
+        let resp2 = dispatch_agent_request(&handle, IpcRequest::Shutdown, &stop);
+        assert!(matches!(resp2, IpcResponse::Ack { .. }));
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(!handle.take_preserve_on_shutdown());
     }
 }

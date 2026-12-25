@@ -4,7 +4,6 @@
 //! 保证退避、熔断、差异收敛与防重逻辑可在 CI 中毫秒级确定性验证。
 
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
@@ -17,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
-use crate::log_rotator::RotatingLogWriter;
+use crate::log_rotator::{RotatingLogWriter, open_detached_log_file};
 use crate::{CoreError, ManagedTask, ReadinessProbe, RuntimeScope, TaskFingerprint, TaskKind};
 
 /// 可替换时钟抽象（生产用系统单调/纪元毫秒，测试用确定性虚拟时钟）。
@@ -207,6 +206,188 @@ impl ReadinessChecker for TcpReadinessChecker {
     }
 }
 
+/// 进程身份标识（PID + 进程创建时间/启动刻度），用于重启后孤儿接管并防止 PID 复用误判。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_id: u64,
+}
+
+/// 跨平台进程身份探测与进程树终止抽象（ADR-0005 可替换边界）。
+pub trait ProcessIdentityProbe: Send + Sync {
+    /// 查询指定 PID 是否仍存活（排除僵尸态）并返回其进程身份标识。
+    fn inspect(&self, pid: u32) -> Option<ProcessIdentity>;
+
+    /// 终止指定 PID 及其可能衍生的子进程树（用于包装脚本守护进程的干净重启）。
+    fn terminate_tree(&self, pid: u32) -> Result<(), CoreError>;
+}
+
+/// 生产环境宿主机进程身份探针。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HostProcessIdentityProbe;
+
+impl ProcessIdentityProbe for HostProcessIdentityProbe {
+    fn inspect(&self, pid: u32) -> Option<ProcessIdentity> {
+        inspect_host_process(pid)
+    }
+
+    fn terminate_tree(&self, pid: u32) -> Result<(), CoreError> {
+        terminate_host_process_tree(pid)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_host_process(pid: u32) -> Option<ProcessIdentity> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    // 排除僵尸态（Z）与已消亡态（X/x），避免假活误判
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    // stat 中 state 是第 3 字段，starttime 是第 22 字段，故从 state 后再跳过 18 个字段
+    let start_ticks = fields.nth(18)?.parse::<u64>().ok()?;
+    Some(ProcessIdentity {
+        pid,
+        start_id: start_ticks,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_host_process(pid: u32) -> Option<ProcessIdentity> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    // SAFETY: 仅通过 Win32 只读查询句柄读取进程退出码与创建时间，并在返回前无条件 CloseHandle。
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut exit_code: u32 = 0;
+        let exit_ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let times_ok =
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+        let _ = CloseHandle(handle);
+
+        if !exit_ok || exit_code != STILL_ACTIVE || !times_ok {
+            return None;
+        }
+        let start_id = (u64::from(creation.high) << 32) | u64::from(creation.low);
+        Some(ProcessIdentity { pid, start_id })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn inspect_host_process(_pid: u32) -> Option<ProcessIdentity> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
+    let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+/// 跨重启接管的已有守护进程包装（无 `std::process::Child`，基于 PID + 启动时间指纹保活与终止）。
+struct AdoptedChild {
+    identity: ProcessIdentity,
+    probe: Arc<dyn ProcessIdentityProbe>,
+}
+
+impl ManagedChild for AdoptedChild {
+    fn pid(&self) -> u32 {
+        self.identity.pid
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ExitOutcome>, CoreError> {
+        match self.probe.inspect(self.identity.pid) {
+            Some(current) if current.start_id == self.identity.start_id => Ok(None),
+            _ => Ok(Some(ExitOutcome {
+                code: None,
+                success: false,
+            })),
+        }
+    }
+
+    fn terminate(&mut self) -> Result<(), CoreError> {
+        if let Some(current) = self.probe.inspect(self.identity.pid)
+            && current.start_id == self.identity.start_id
+        {
+            self.probe.terminate_tree(self.identity.pid)?;
+        }
+        Ok(())
+    }
+}
+
+const DAEMON_STATE_SCHEMA_VERSION: u32 = 1;
+const DAEMON_FINGERPRINT_VERSION: u32 = 1;
+
+/// 持久化到磁盘的单个运行中守护进程记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedDaemonEntry {
+    pub pid: u32,
+    pub start_id: u64,
+    pub exec_fingerprint: TaskFingerprint,
+    pub started_at_ms: u64,
+}
+
+/// 持久化到 `state_dir` 的常驻守护进程运行态清单。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedDaemonState {
+    pub schema_version: u32,
+    pub fingerprint_version: u32,
+    pub scope: RuntimeScope,
+    pub entries: BTreeMap<String, PersistedDaemonEntry>,
+}
+
 /// 基于 `std::process::Child` 的真实子进程包装。
 pub struct SystemChild {
     child: Child,
@@ -252,10 +433,7 @@ impl SystemProcessSpawner {
 impl ProcessSpawner for SystemProcessSpawner {
     fn spawn(&self, task: &ManagedTask) -> Result<Box<dyn ManagedChild>, CoreError> {
         let mut cmd = Command::new(&task.command);
-        cmd.args(&task.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(&task.args).stdin(Stdio::null());
 
         if let Some(dir) = &task.workdir {
             cmd.current_dir(dir);
@@ -273,6 +451,26 @@ impl ProcessSpawner for SystemProcessSpawner {
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
         }
+
+        // Daemon 使用直接日志文件句柄重定向，彻底解耦父进程管道，避免自更新/重启时断管
+        if task.kind == TaskKind::Daemon {
+            if let Some(log_dir) = &self.log_dir {
+                let log_path = log_dir.join(format!("{}.log", task.name));
+                let stdout_file = open_detached_log_file(&log_path, &task.log_config)?;
+                let stderr_file = stdout_file.try_clone()?;
+                cmd.stdout(Stdio::from(stdout_file))
+                    .stderr(Stdio::from(stderr_file));
+            } else {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+
+            let child = cmd
+                .spawn()
+                .map_err(|e| CoreError::Process(format!("failed to spawn `{}`: {e}", task.name)))?;
+            return Ok(Box::new(SystemChild { child }));
+        }
+
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
@@ -359,6 +557,7 @@ pub struct TaskSnapshot {
 struct ManagedEntry {
     task: ManagedTask,
     fingerprint: TaskFingerprint,
+    exec_fingerprint: TaskFingerprint,
     state: TaskState,
     child: Option<Box<dyn ManagedChild>>,
     started_at_ms: Option<u64>,
@@ -371,9 +570,11 @@ struct ManagedEntry {
 impl ManagedEntry {
     fn new(task: ManagedTask) -> Self {
         let fingerprint = task.fingerprint();
+        let exec_fingerprint = task.exec_fingerprint();
         Self {
             task,
             fingerprint,
+            exec_fingerprint,
             state: TaskState::Pending,
             child: None,
             started_at_ms: None,
@@ -416,6 +617,8 @@ pub struct Supervisor<C, S, P, R> {
     spawner: S,
     probe: P,
     readiness: R,
+    identity_probe: Arc<dyn ProcessIdentityProbe>,
+    state_file: Option<PathBuf>,
     entries: BTreeMap<String, ManagedEntry>,
     order: Vec<String>,
 }
@@ -435,14 +638,89 @@ where
             spawner,
             probe,
             readiness,
+            identity_probe: Arc::new(HostProcessIdentityProbe),
+            state_file: None,
             entries: BTreeMap::new(),
             order: Vec::new(),
         }
     }
 
+    /// 绑定守护进程运行态持久化文件路径（用于跨重启孤儿接管）。
+    pub fn with_state_file(mut self, path: PathBuf) -> Self {
+        self.state_file = Some(path);
+        self
+    }
+
+    /// 注入可测试的进程身份探针（ADR-0005）。
+    pub fn with_identity_probe(mut self, probe: Arc<dyn ProcessIdentityProbe>) -> Self {
+        self.identity_probe = probe;
+        self
+    }
+
+    /// 启动阶段读取持久化运行态文件并接管仍在运行的常驻守护进程（orphan adoption）。
+    ///
+    /// - PID 存活且 `start_id` 匹配、且 `exec_fingerprint` 一致：零中断接管为 `AdoptedChild`；
+    /// - PID 存活且 `start_id` 匹配、但 `exec_fingerprint` 已变化：终止旧进程树交由后续 `tick()` 拉起新版本；
+    /// - 已退出或 `start_id` 失配（PID 复用）：静默忽略。
+    pub fn adopt_persisted_daemons(&mut self) -> Result<Vec<String>, CoreError> {
+        let Some(state_path) = &self.state_file else {
+            return Ok(Vec::new());
+        };
+        if !state_path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = match fs::read_to_string(state_path) {
+            Ok(content) => content,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let Ok(persisted) = serde_json::from_str::<PersistedDaemonState>(&raw) else {
+            return Ok(Vec::new());
+        };
+        if persisted.schema_version != DAEMON_STATE_SCHEMA_VERSION
+            || persisted.fingerprint_version != DAEMON_FINGERPRINT_VERSION
+            || persisted.scope != self.scope
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut adopted = Vec::new();
+        for (name, rec) in persisted.entries {
+            let Some(current_id) = self.identity_probe.inspect(rec.pid) else {
+                continue;
+            };
+            if current_id.start_id != rec.start_id {
+                continue;
+            }
+            let Some(entry) = self.entries.get_mut(&name) else {
+                // 配置中已移除该守护进程，顺手清理旧孤儿进程树
+                let _ = self.identity_probe.terminate_tree(rec.pid);
+                continue;
+            };
+            if entry.task.kind != TaskKind::Daemon || entry.child.is_some() {
+                continue;
+            }
+            if entry.exec_fingerprint == rec.exec_fingerprint {
+                entry.child = Some(Box::new(AdoptedChild {
+                    identity: current_id,
+                    probe: Arc::clone(&self.identity_probe),
+                }));
+                entry.state = TaskState::Running;
+                entry.started_at_ms = Some(rec.started_at_ms);
+                entry.next_restart_at_ms = None;
+                adopted.push(name);
+            } else {
+                let _ = self.identity_probe.terminate_tree(rec.pid);
+            }
+        }
+
+        self.persist_daemon_state()?;
+        Ok(adopted)
+    }
+
     /// 执行热重载差异收敛（`DiffReconcile`）：
-    /// - 未变更且正在运行的任务保持原实例不动
-    /// - 指纹变更的任务停止旧实例并重新调度
+    /// - 完全未变更的任务保持原实例不动
+    /// - 仅可热更新策略字段变更（`exec_fingerprint` 不变）原位更新配置，不重启运行中子进程
+    /// - 执行期指纹变更的任务停止旧实例并重新调度
     /// - 移除的任务中 `Daemon` 优雅终止，`GuiApp` 仅摘除托管不强杀窗口
     pub fn reconcile(&mut self, config: &LoadedConfig) -> Result<ReconcileReport, CoreError> {
         let mut report = ReconcileReport::default();
@@ -453,6 +731,7 @@ where
             .collect();
 
         let new_names: Vec<String> = scoped_tasks.iter().map(|t| t.name.clone()).collect();
+        let mut state_dirty = false;
 
         // 先处理已从配置中移除的任务
         let existing_names: Vec<String> = self.entries.keys().cloned().collect();
@@ -464,6 +743,7 @@ where
                     && let Some(child) = entry.child.as_mut()
                 {
                     child.terminate()?;
+                    state_dirty = true;
                 }
                 report.removed.push(name);
             }
@@ -472,13 +752,23 @@ where
         // 再处理新增、变更与未变更任务
         for task in scoped_tasks {
             let new_fp = task.fingerprint();
+            let new_exec_fp = task.exec_fingerprint();
             match self.entries.get_mut(&task.name) {
                 Some(entry) if entry.fingerprint == new_fp => {
                     report.unchanged.push(task.name.clone());
                 }
+                Some(entry) if entry.exec_fingerprint == new_exec_fp => {
+                    // 仅策略/元信息字段变动，原位热更新而不中断已运行子进程
+                    entry.task = task.clone();
+                    entry.fingerprint = new_fp;
+                    report.updated.push(task.name.clone());
+                }
                 Some(entry) => {
                     if let Some(child) = entry.child.as_mut() {
                         child.terminate()?;
+                        if entry.task.kind == TaskKind::Daemon {
+                            state_dirty = true;
+                        }
                     }
                     *entry = ManagedEntry::new(task.clone());
                     report.updated.push(task.name.clone());
@@ -492,12 +782,16 @@ where
         }
 
         self.order = new_names;
+        if state_dirty {
+            self.persist_daemon_state()?;
+        }
         Ok(report)
     }
 
     /// 推进一次调度周期：检查存活状态、计算退避/熔断、按拓扑顺序拉起就绪任务。
     pub fn tick(&mut self) -> Result<(), CoreError> {
         let now = self.clock.now_ms();
+        let mut daemon_state_changed = false;
 
         // 第一阶段：轮询所有正在运行的子进程退出状态，并巡检已接管的外部 Daemon 存活状态
         let names = self.order.clone();
@@ -527,6 +821,9 @@ where
                 entry.child = None;
                 entry.last_exit_code = outcome.code;
                 handle_exit(entry, outcome, now);
+                if entry.task.kind == TaskKind::Daemon {
+                    daemon_state_changed = true;
+                }
             }
         }
 
@@ -576,6 +873,9 @@ where
                     entry.started_at_ms = Some(now);
                     entry.next_restart_at_ms = None;
                     entry.state = TaskState::Running;
+                    if entry.task.kind == TaskKind::Daemon {
+                        daemon_state_changed = true;
+                    }
                 }
                 Err(_) => {
                     let outcome = ExitOutcome {
@@ -587,39 +887,55 @@ where
             }
         }
 
+        if daemon_state_changed {
+            self.persist_daemon_state()?;
+        }
+
         Ok(())
     }
 
     /// 手动重启指定任务并复位熔断计数。
     pub fn restart_task(&mut self, name: &str) -> Result<(), CoreError> {
-        let Some(entry) = self.entries.get_mut(name) else {
-            return Err(CoreError::TaskNotFound(name.to_string()));
+        let is_daemon = {
+            let Some(entry) = self.entries.get_mut(name) else {
+                return Err(CoreError::TaskNotFound(name.to_string()));
+            };
+            if let Some(child) = entry.child.as_mut() {
+                child.terminate()?;
+            }
+            entry.child = None;
+            entry.consecutive_failures = 0;
+            entry.next_restart_at_ms = None;
+            entry.state = TaskState::Pending;
+            entry.task.kind == TaskKind::Daemon
         };
-        if let Some(child) = entry.child.as_mut() {
-            child.terminate()?;
+        if is_daemon {
+            self.persist_daemon_state()?;
         }
-        entry.child = None;
-        entry.consecutive_failures = 0;
-        entry.next_restart_at_ms = None;
-        entry.state = TaskState::Pending;
         Ok(())
     }
 
     /// 手动停止指定受管任务。
     pub fn stop_task(&mut self, name: &str) -> Result<(), CoreError> {
-        let Some(entry) = self.entries.get_mut(name) else {
-            return Err(CoreError::TaskNotFound(name.to_string()));
+        let is_daemon = {
+            let Some(entry) = self.entries.get_mut(name) else {
+                return Err(CoreError::TaskNotFound(name.to_string()));
+            };
+            if let Some(child) = entry.child.as_mut() {
+                child.terminate()?;
+            }
+            entry.child = None;
+            entry.next_restart_at_ms = None;
+            entry.state = TaskState::Stopped;
+            entry.task.kind == TaskKind::Daemon
         };
-        if let Some(child) = entry.child.as_mut() {
-            child.terminate()?;
+        if is_daemon {
+            self.persist_daemon_state()?;
         }
-        entry.child = None;
-        entry.next_restart_at_ms = None;
-        entry.state = TaskState::Stopped;
         Ok(())
     }
 
-    /// 优雅关闭全部受管 `Daemon` 子进程（保持 `GuiApp` 窗口不强杀）。
+    /// 优雅关闭全部受管 `Daemon` 子进程（保持 `GuiApp` 窗口不强杀），并清理运行态持久化文件。
     pub fn shutdown_daemons(&mut self) -> Result<(), CoreError> {
         for entry in self.entries.values_mut() {
             if entry.task.kind == TaskKind::Daemon
@@ -631,6 +947,63 @@ where
                 entry.state = TaskState::Stopped;
             }
         }
+        if let Some(state_path) = &self.state_file
+            && state_path.exists()
+        {
+            let _ = fs::remove_file(state_path);
+        }
+        Ok(())
+    }
+
+    /// 分离保留全部受管 `Daemon` 子进程：原子落盘当前运行态元数据后释放句柄而不杀进程，
+    /// 供新版本 `pengj-env` 启动后自动接管（零中断升级重启）。
+    pub fn detach_daemons(&mut self) -> Result<(), CoreError> {
+        self.persist_daemon_state()?;
+        for entry in self.entries.values_mut() {
+            if entry.task.kind == TaskKind::Daemon {
+                entry.child = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_daemon_state(&self) -> Result<(), CoreError> {
+        let Some(state_path) = &self.state_file else {
+            return Ok(());
+        };
+        let mut entries = BTreeMap::new();
+        for (name, entry) in &self.entries {
+            if entry.task.kind == TaskKind::Daemon
+                && entry.state == TaskState::Running
+                && let Some(child) = &entry.child
+            {
+                let pid = child.pid();
+                if let Some(identity) = self.identity_probe.inspect(pid) {
+                    entries.insert(
+                        name.clone(),
+                        PersistedDaemonEntry {
+                            pid: identity.pid,
+                            start_id: identity.start_id,
+                            exec_fingerprint: entry.exec_fingerprint.clone(),
+                            started_at_ms: entry.started_at_ms.unwrap_or(0),
+                        },
+                    );
+                }
+            }
+        }
+        let payload = PersistedDaemonState {
+            schema_version: DAEMON_STATE_SCHEMA_VERSION,
+            fingerprint_version: DAEMON_FINGERPRINT_VERSION,
+            scope: self.scope,
+            entries,
+        };
+        if let Some(parent) = state_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = state_path.with_extension("json.tmp");
+        let serialized = serde_json::to_string_pretty(&payload)?;
+        fs::write(&tmp_path, serialized)?;
+        fs::rename(&tmp_path, state_path)?;
         Ok(())
     }
 
@@ -1107,5 +1480,202 @@ mod tests {
             "INFO: No tasks are running which match the specified criteria.\r\n",
             "dagu.exe"
         ));
+    }
+
+    #[test]
+    fn reconcile_policy_only_changes_hot_reloads_without_restarting_daemon() {
+        let (clock, _now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+
+        let mut task = ManagedTask::new("svc", "svc-bin", TaskKind::Daemon);
+        task.args = vec![String::from("--serve")];
+        task.restart_policy.initial_backoff_ms = 1_000;
+        task.log_config.max_bytes = 1024;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![task.clone()]))
+            .expect("initial reconcile");
+        sup.tick().expect("tick 1");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts.lock().expect("lock").get("svc").copied(),
+            Some(1)
+        );
+
+        // 仅修改非执行期策略字段：应原地热更新，不重启已运行守护进程
+        let mut policy_updated = task.clone();
+        policy_updated.restart_policy.initial_backoff_ms = 5_000;
+        policy_updated.restart_policy.max_backoff_ms = 30_000;
+        policy_updated.log_config.max_bytes = 4096;
+        policy_updated.delay_ms = 2_000;
+        policy_updated.if_not_running = true;
+
+        sup.reconcile(&cfg_with(vec![policy_updated]))
+            .expect("policy reconcile");
+        sup.tick().expect("tick 2");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts.lock().expect("lock").get("svc").copied(),
+            Some(1)
+        );
+
+        // 修改真实执行期参数 args：必须触发重启
+        let mut exec_updated = task;
+        exec_updated.args = vec![String::from("--serve"), String::from("--port=9000")];
+        sup.reconcile(&cfg_with(vec![exec_updated]))
+            .expect("exec reconcile");
+        sup.tick().expect("tick 3");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts.lock().expect("lock").get("svc").copied(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn detach_and_adopt_persisted_daemons_handles_match_recycle_and_fingerprint_mismatch() {
+        use tempfile::TempDir;
+
+        #[derive(Clone)]
+        struct FakeIdentityProbe {
+            alive: Arc<Mutex<BTreeMap<u32, u64>>>,
+            terminated: Arc<Mutex<Vec<u32>>>,
+        }
+
+        impl FakeIdentityProbe {
+            fn new() -> Self {
+                Self {
+                    alive: Arc::new(Mutex::new(BTreeMap::new())),
+                    terminated: Arc::new(Mutex::new(Vec::new())),
+                }
+            }
+        }
+
+        impl ProcessIdentityProbe for FakeIdentityProbe {
+            fn inspect(&self, pid: u32) -> Option<ProcessIdentity> {
+                self.alive
+                    .lock()
+                    .expect("lock")
+                    .get(&pid)
+                    .copied()
+                    .map(|start_id| ProcessIdentity { pid, start_id })
+            }
+
+            fn terminate_tree(&self, pid: u32) -> Result<(), CoreError> {
+                self.alive.lock().expect("lock").remove(&pid);
+                self.terminated.lock().expect("lock").push(pid);
+                Ok(())
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let state_file = tmp.path().join("daemons-user.json");
+        let identity_probe = FakeIdentityProbe::new();
+
+        // 1. 第一代 Supervisor 启动 3 个守护进程并 detach 落盘
+        let task_match = ManagedTask::new("keep-me", "bin-a", TaskKind::Daemon);
+        let task_recycled = ManagedTask::new("recycled-pid", "bin-b", TaskKind::Daemon);
+        let task_changed = ManagedTask::new("changed-fp", "bin-c", TaskKind::Daemon);
+
+        let (clock1, _) = FakeClock::new(1_000);
+        let spawner1 = FakeSpawner::new();
+        let mut sup1 = Supervisor::new(
+            RuntimeScope::User,
+            clock1,
+            spawner1,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        )
+        .with_state_file(state_file.clone())
+        .with_identity_probe(Arc::new(identity_probe.clone()));
+
+        sup1.reconcile(&cfg_with(vec![
+            task_match.clone(),
+            task_recycled.clone(),
+            task_changed.clone(),
+        ]))
+        .expect("reconcile 1");
+        sup1.tick().expect("tick 1");
+
+        // 在假探针中为 3 个已启动 PID 注册初始 start_time_ticks
+        let snaps1 = sup1.snapshots();
+        let pid_match = snaps1
+            .iter()
+            .find(|s| s.name == "keep-me")
+            .unwrap()
+            .pid
+            .unwrap();
+        let pid_recycled = snaps1
+            .iter()
+            .find(|s| s.name == "recycled-pid")
+            .unwrap()
+            .pid
+            .unwrap();
+        let pid_changed = snaps1
+            .iter()
+            .find(|s| s.name == "changed-fp")
+            .unwrap()
+            .pid
+            .unwrap();
+        {
+            let mut map = identity_probe.alive.lock().expect("lock");
+            map.insert(pid_match, 100);
+            map.insert(pid_recycled, 200);
+            map.insert(pid_changed, 300);
+        }
+        sup1.detach_daemons().expect("detach daemons");
+        assert!(state_file.exists());
+
+        // 模拟重启期间的变化：pid_recycled 被 OS 复用（启动时间变化），task_changed 的命令参数变化
+        identity_probe
+            .alive
+            .lock()
+            .expect("lock")
+            .insert(pid_recycled, 999);
+        let mut task_changed_v2 = task_changed.clone();
+        task_changed_v2.args = vec![String::from("--v2")];
+
+        // 2. 第二代 Supervisor 加载相同配置并执行孤儿接管
+        let (clock2, _) = FakeClock::new(2_000);
+        let spawner2 = FakeSpawner::new();
+        let spawn_counts2 = Arc::clone(&spawner2.spawn_counts);
+        let mut sup2 = Supervisor::new(
+            RuntimeScope::User,
+            clock2,
+            spawner2,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        )
+        .with_state_file(state_file)
+        .with_identity_probe(Arc::new(identity_probe.clone()));
+
+        sup2.reconcile(&cfg_with(vec![task_match, task_recycled, task_changed_v2]))
+            .expect("reconcile 2");
+        let adopted = sup2
+            .adopt_persisted_daemons()
+            .expect("adopt persisted daemons");
+        assert_eq!(adopted, vec![String::from("keep-me")]);
+
+        // changed-fp 的旧进程必须被显式终止，recycled-pid 不应被误杀
+        let terminated = identity_probe.terminated.lock().expect("lock").clone();
+        assert_eq!(terminated, vec![pid_changed]);
+
+        // tick 后：keep-me 保持原 PID 零重启；recycled-pid 与 changed-fp 各重新拉起一次
+        sup2.tick().expect("tick 2");
+        let snaps2 = sup2.snapshots();
+        let keep_snap = snaps2.iter().find(|s| s.name == "keep-me").unwrap();
+        assert_eq!(keep_snap.state, TaskState::Running);
+        assert_eq!(keep_snap.pid, Some(pid_match));
+        let counts = spawn_counts2.lock().expect("lock");
+        assert_eq!(counts.get("keep-me").copied(), None);
+        assert_eq!(counts.get("recycled-pid").copied(), Some(1));
+        assert_eq!(counts.get("changed-fp").copied(), Some(1));
     }
 }

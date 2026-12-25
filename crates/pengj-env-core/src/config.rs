@@ -246,20 +246,63 @@ pub fn load_from_dir(ctx: &LoadContext) -> Result<LoadedConfig, CoreError> {
     load_from_dirs(ctx, None)
 }
 
+/// 在 `<config_dir>/hosts/` 下大小写不敏感地定位与当前主机名匹配的子目录。
+pub fn resolve_host_overlay_dir(config_dir: &Path, hostname: &str) -> Option<PathBuf> {
+    if hostname.trim().is_empty() {
+        return None;
+    }
+    let hosts_root = config_dir.join("hosts");
+    let direct = hosts_root.join(hostname);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(&hosts_root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(hostname))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// 支持同时从用户配置目录与可选系统仅管理员可写目录加载配置。
+///
+/// 支持 `hosts/<hostname>/local.toml` 与 `hosts/<hostname>/config.d/*.toml` 按主机名叠加：
+/// 根目录 `local.toml` 若存在则覆盖同键主机变量，使多机共享仓库既可开箱即用又保留单机本地覆盖能力。
 pub fn load_from_dirs(
     ctx: &LoadContext,
     system_only_dir: Option<&Path>,
 ) -> Result<LoadedConfig, CoreError> {
+    let host_dir = resolve_host_overlay_dir(&ctx.config_dir, &ctx.hostname);
+    let host_local_profile = match &host_dir {
+        Some(dir) => load_local_profile(&dir.join("local.toml"))?,
+        None => Default::default(),
+    };
     let local_profile = load_local_profile(&ctx.config_dir.join("local.toml"))?;
 
-    let mut active_profiles: BTreeSet<String> = local_profile.profiles.iter().cloned().collect();
+    let mut active_profiles: BTreeSet<String> =
+        host_local_profile.profiles.iter().cloned().collect();
+    for p in &local_profile.profiles {
+        active_profiles.insert(p.clone());
+    }
     for p in &ctx.extra_profiles {
         active_profiles.insert(p.clone());
     }
-    let excluded: BTreeSet<String> = local_profile.exclude_tasks.iter().cloned().collect();
+    let mut excluded: BTreeSet<String> = host_local_profile.exclude_tasks.iter().cloned().collect();
+    for name in &local_profile.exclude_tasks {
+        excluded.insert(name.clone());
+    }
 
     let mut vars = ctx.expansion_vars();
+    for (k, v) in &host_local_profile.vars {
+        vars.insert(k.clone(), v.clone());
+    }
     for (k, v) in &local_profile.vars {
         vars.insert(k.clone(), v.clone());
     }
@@ -270,6 +313,13 @@ pub fn load_from_dirs(
         files.push((main_config, false));
     }
     collect_fragments(&ctx.config_dir.join("config.d"), false, &mut files)?;
+    if let Some(dir) = &host_dir {
+        let host_main = dir.join("config.toml");
+        if host_main.exists() {
+            files.push((host_main, false));
+        }
+        collect_fragments(&dir.join("config.d"), false, &mut files)?;
+    }
     if let Some(sys_dir) = system_only_dir {
         let sys_main = sys_dir.join("config.toml");
         if sys_main.exists() {
@@ -1142,5 +1192,62 @@ users = ["bob"]
             .map(|t| t.name.as_str())
             .collect();
         assert_eq!(unix_exact_names, vec!["all-users", "alice-exact"]);
+    }
+
+    #[test]
+    fn loads_host_overlay_local_toml_and_config_d_with_root_local_override() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::create_dir_all(tmp.path().join("hosts/Node-Alpha/config.d"))
+            .expect("create host overlay dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "shared-svc"
+command = "${SHARED_BIN}"
+args = ["${PORT}"]
+"#,
+        )
+        .expect("write root config");
+        fs::write(
+            tmp.path().join("hosts/Node-Alpha/local.toml"),
+            r#"
+[vars]
+SHARED_BIN = "/opt/node-alpha/bin/svc"
+PORT = "8080"
+HOST_ONLY = "alpha"
+"#,
+        )
+        .expect("write host local.toml");
+        fs::write(
+            tmp.path().join("hosts/Node-Alpha/config.d/extra.toml"),
+            r#"
+[[tasks]]
+name = "host-extra"
+command = "echo"
+args = ["${HOST_ONLY}"]
+"#,
+        )
+        .expect("write host config.d");
+        // 根目录 local.toml 仅覆盖 PORT，保留宿主 local.toml 的其余变量
+        fs::write(
+            tmp.path().join("local.toml"),
+            r#"
+[vars]
+PORT = "9090"
+"#,
+        )
+        .expect("write root local.toml");
+
+        // Windows 下目录名大小写不敏感匹配 Node-Alpha
+        let ctx = test_ctx(tmp.path(), PlatformKind::Windows, "node-alpha");
+        let loaded = load_from_dir(&ctx).expect("load with host overlay");
+
+        let shared = loaded.find_task("shared-svc").expect("shared-svc");
+        assert_eq!(shared.command, "/opt/node-alpha/bin/svc");
+        assert_eq!(shared.args, vec![String::from("9090")]);
+
+        let extra = loaded.find_task("host-extra").expect("host-extra");
+        assert_eq!(extra.args, vec![String::from("alpha")]);
     }
 }

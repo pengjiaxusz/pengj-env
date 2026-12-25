@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::config::{LoadContext, LoadedConfig, load_from_dirs};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{LoadContext, LoadedConfig, load_from_dirs, resolve_host_overlay_dir};
 use crate::supervisor::{
     HostProcessProbe, Supervisor, SystemClock, SystemProcessSpawner, TaskSnapshot,
     TcpReadinessChecker,
@@ -44,6 +46,23 @@ impl ConfigDirDigest {
     ) -> Result<Self, CoreError> {
         let mut entries = Vec::new();
         collect_dir_stamps(config_dir, "", true, &mut entries)?;
+        if let Some(sys_dir) = system_only_dir {
+            collect_dir_stamps(sys_dir, "system/", false, &mut entries)?;
+        }
+        entries.sort();
+        Ok(Self { entries })
+    }
+
+    /// 扫描用户配置目录（含匹配当前主机名的 `hosts/<hostname>/` 叠加目录）与可选系统目录。
+    pub fn scan_for_context(
+        ctx: &LoadContext,
+        system_only_dir: Option<&Path>,
+    ) -> Result<Self, CoreError> {
+        let mut entries = Vec::new();
+        collect_dir_stamps(&ctx.config_dir, "", true, &mut entries)?;
+        if let Some(host_dir) = resolve_host_overlay_dir(&ctx.config_dir, &ctx.hostname) {
+            collect_dir_stamps(&host_dir, "host/", true, &mut entries)?;
+        }
         if let Some(sys_dir) = system_only_dir {
             collect_dir_stamps(sys_dir, "system/", false, &mut entries)?;
         }
@@ -173,9 +192,13 @@ impl AgentRuntime {
         scope: RuntimeScope,
     ) -> Result<Self, CoreError> {
         let active_config = load_from_dirs(&ctx, system_only_dir.as_deref())?;
-        let last_digest =
-            ConfigDirDigest::scan_with_system_dir(&ctx.config_dir, system_only_dir.as_deref())?;
+        let last_digest = ConfigDirDigest::scan_for_context(&ctx, system_only_dir.as_deref())?;
         let log_dir = state_dir.join("logs");
+        let scope_slug = match scope {
+            RuntimeScope::System => "system",
+            RuntimeScope::User => "user",
+        };
+        let daemon_state_file = state_dir.join(format!("daemons-{scope_slug}.json"));
 
         let mut supervisor = Supervisor::new(
             scope,
@@ -183,8 +206,10 @@ impl AgentRuntime {
             SystemProcessSpawner::with_log_dir(log_dir),
             HostProcessProbe,
             TcpReadinessChecker,
-        );
+        )
+        .with_state_file(daemon_state_file);
         supervisor.reconcile(&active_config)?;
+        let _ = supervisor.adopt_persisted_daemons();
 
         Ok(Self {
             ctx,
@@ -201,10 +226,8 @@ impl AgentRuntime {
     /// 返回 `Ok(true)` 表示已完成热重载，返回 `Ok(false)` 表示配置未变化。
     /// 若新配置解析或校验失败，将保留旧配置与运行中的任务并返回错误。
     pub fn reconcile_from_disk(&mut self) -> Result<bool, CoreError> {
-        let current_digest = ConfigDirDigest::scan_with_system_dir(
-            &self.ctx.config_dir,
-            self.system_only_dir.as_deref(),
-        )?;
+        let current_digest =
+            ConfigDirDigest::scan_for_context(&self.ctx, self.system_only_dir.as_deref())?;
         if current_digest == self.last_digest {
             return Ok(false);
         }
@@ -277,10 +300,60 @@ impl AgentRuntime {
     }
 }
 
+const PRESERVE_MARKER_FILE: &str = "preserve-daemons.marker";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PreserveMarker {
+    created_at_ms: u64,
+    ttl_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 写入一次性“升级/重启保留守护进程”意图标记（带 TTL，防旧标记误消费）。
+pub fn write_preserve_marker(state_dir: &Path, ttl_ms: u64) -> Result<(), CoreError> {
+    fs::create_dir_all(state_dir)?;
+    let path = state_dir.join(PRESERVE_MARKER_FILE);
+    let tmp = state_dir.join("preserve-daemons.marker.tmp");
+    let payload = PreserveMarker {
+        created_at_ms: now_epoch_ms(),
+        ttl_ms,
+    };
+    fs::write(&tmp, serde_json::to_string(&payload)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// 原子读取并消费“升级/重启保留守护进程”意图标记；仅在有效未过期时返回 `true`。
+pub fn consume_preserve_marker(state_dir: &Path) -> bool {
+    let path = state_dir.join(PRESERVE_MARKER_FILE);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let _ = fs::remove_file(&path);
+    let Ok(marker) = serde_json::from_str::<PreserveMarker>(&raw) else {
+        return false;
+    };
+    let now = now_epoch_ms();
+    now.saturating_sub(marker.created_at_ms) <= marker.ttl_ms
+}
+
+/// 显式清理任何残留的保留标记（例如 OS 关机路径无条件全停时调用）。
+pub fn clear_preserve_marker(state_dir: &Path) {
+    let path = state_dir.join(PRESERVE_MARKER_FILE);
+    let _ = fs::remove_file(path);
+}
+
 /// 线程安全的运行时共享控制句柄，便于 IPC 服务端或后台任务并发访问 `AgentRuntime`。
 #[derive(Clone)]
 pub struct RuntimeHandle {
     inner: Arc<Mutex<AgentRuntime>>,
+    preserve_on_shutdown: Arc<AtomicBool>,
 }
 
 impl RuntimeHandle {
@@ -288,7 +361,18 @@ impl RuntimeHandle {
     pub fn new(runtime: AgentRuntime) -> Self {
         Self {
             inner: Arc::new(Mutex::new(runtime)),
+            preserve_on_shutdown: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 标记退出时是否保留正在运行的常驻守护进程（供 `ShutdownPreserve` 使用）。
+    pub fn set_preserve_on_shutdown(&self, preserve: bool) {
+        self.preserve_on_shutdown.store(preserve, Ordering::SeqCst);
+    }
+
+    /// 读取并重置“退出时保留守护进程”标记。
+    pub fn take_preserve_on_shutdown(&self) -> bool {
+        self.preserve_on_shutdown.swap(false, Ordering::SeqCst)
     }
 
     /// 获取全部任务状态快照。
@@ -325,6 +409,12 @@ impl RuntimeHandle {
     pub fn shutdown_daemons(&self) -> Result<(), CoreError> {
         let mut guard = self.lock_runtime()?;
         guard.supervisor.shutdown_daemons()
+    }
+
+    /// 分离保留全部受管 `Daemon` 子进程并持久化运行态，供新进程无缝接管。
+    pub fn detach_daemons(&self) -> Result<(), CoreError> {
+        let mut guard = self.lock_runtime()?;
+        guard.supervisor.detach_daemons()
     }
 
     /// 克隆当前生效配置。
@@ -602,5 +692,45 @@ privilege = "elevated"
 
         let empty_cmd = ManagedTask::new("example-empty", "", TaskKind::GuiApp);
         assert!(!probe.is_running(&empty_cmd));
+    }
+
+    #[test]
+    fn preserve_marker_write_consume_and_clear_lifecycle() {
+        let tmp = TempDir::new().expect("create temp dir");
+        assert!(!consume_preserve_marker(tmp.path()));
+
+        write_preserve_marker(tmp.path(), 60_000).expect("write marker");
+        assert!(consume_preserve_marker(tmp.path()));
+        // 消费后即失效，避免后续普通停止误保留
+        assert!(!consume_preserve_marker(tmp.path()));
+
+        // clear_preserve_marker 可显式清除未消费的标记（例如 OS 关机）
+        write_preserve_marker(tmp.path(), 60_000).expect("write marker again");
+        clear_preserve_marker(tmp.path());
+        assert!(!consume_preserve_marker(tmp.path()));
+    }
+
+    #[test]
+    fn config_dir_digest_detects_host_overlay_changes() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let host_dir = tmp.path().join("hosts").join("workstation-a");
+        fs::create_dir_all(&host_dir).expect("create host dir");
+        let host_local = host_dir.join("local.toml");
+        fs::write(&host_local, "[vars]\nFOO = \"v1\"\n").expect("write v1");
+
+        let ctx = LoadContext {
+            platform: PlatformKind::Linux,
+            hostname: String::from("workstation-a"),
+            username: String::from("tester"),
+            env_vars: BTreeMap::new(),
+            extra_profiles: Vec::new(),
+            config_dir: tmp.path().to_path_buf(),
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: tmp.path().to_path_buf(),
+        };
+        let d1 = ConfigDirDigest::scan_for_context(&ctx, None).expect("scan d1");
+        fs::write(&host_local, "[vars]\nFOO = \"version-two\"\n").expect("write v2");
+        let d2 = ConfigDirDigest::scan_for_context(&ctx, None).expect("scan d2");
+        assert_ne!(d1, d2);
     }
 }

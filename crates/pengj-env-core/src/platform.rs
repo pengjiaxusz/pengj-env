@@ -100,8 +100,13 @@ impl PlatformBackend for HostBackend {
     }
 }
 
-/// 按目标平台解析标准配置目录与日志/状态目录。
+/// 按目标平台解析标准配置目录与日志/状态目录（支持 `PENGJ_ENV_DIR` 覆盖配置目录）。
 pub fn resolve_default_paths(platform: PlatformKind) -> PlatformPaths {
+    let env_override = std::env::var("PENGJ_ENV_DIR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     match platform {
         PlatformKind::Windows => {
             let roaming = std::env::var("APPDATA")
@@ -111,7 +116,7 @@ pub fn resolve_default_paths(platform: PlatformKind) -> PlatformPaths {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| roaming.clone());
             PlatformPaths {
-                config_dir: roaming.join("pengj-env"),
+                config_dir: env_override.unwrap_or_else(|| roaming.join("pengj-env")),
                 state_dir: local.join("pengj-env"),
             }
         }
@@ -119,10 +124,12 @@ pub fn resolve_default_paths(platform: PlatformKind) -> PlatformPaths {
             let home = std::env::var("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("."));
-            let config_dir = std::env::var("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| home.join(".config"))
-                .join("pengj-env");
+            let config_dir = env_override.unwrap_or_else(|| {
+                std::env::var("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| home.join(".config"))
+                    .join("pengj-env")
+            });
             let state_dir = std::env::var("XDG_STATE_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| home.join(".local/state"))
@@ -132,6 +139,23 @@ pub fn resolve_default_paths(platform: PlatformKind) -> PlatformPaths {
                 state_dir,
             }
         }
+    }
+}
+
+/// 按目标平台解析系统级服务默认配置目录与状态目录。
+pub fn resolve_system_paths(platform: PlatformKind) -> PlatformPaths {
+    match platform {
+        PlatformKind::Windows => {
+            let base = PathBuf::from(r"C:\ProgramData\pengj-env");
+            PlatformPaths {
+                state_dir: base.join("state"),
+                config_dir: base,
+            }
+        }
+        PlatformKind::Linux | PlatformKind::Other => PlatformPaths {
+            config_dir: PathBuf::from("/etc/pengj-env"),
+            state_dir: PathBuf::from("/var/lib/pengj-env"),
+        },
     }
 }
 

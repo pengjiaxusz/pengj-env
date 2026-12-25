@@ -33,11 +33,21 @@ pub enum ScmLaunchOutcome {
     NotStartedByScm,
 }
 
+/// 传递给服务主循环的 Windows SCM 停止信号对：
+/// - `stop`: 任意停止请求（`Stop` 或 `Shutdown`）均置为 `true`；
+/// - `os_shutdown`: 仅当收到系统关机/重启（`ServiceControl::Shutdown`）时置为 `true`，
+///   用于确保 OS 关机路径无条件清理所有常驻子进程而不受保留标记影响。
+#[derive(Clone)]
+pub struct ScmStopSignals {
+    pub stop: Arc<AtomicBool>,
+    pub os_shutdown: Arc<AtomicBool>,
+}
+
 /// 尝试将当前进程接入 Windows SCM 服务调度器；若非 SCM 启动则原样返回 `NotStartedByScm`。
 #[cfg(target_os = "windows")]
 pub fn try_run_as_windows_service<F>(runner: F) -> Result<ScmLaunchOutcome, String>
 where
-    F: FnOnce(Arc<AtomicBool>) -> Result<(), String> + Send + 'static,
+    F: FnOnce(ScmStopSignals) -> Result<(), String> + Send + 'static,
 {
     use std::ffi::OsString;
     use std::sync::atomic::Ordering;
@@ -51,7 +61,7 @@ where
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
     use windows_service::{define_windows_service, service_dispatcher};
 
-    type ServiceRunner = Box<dyn FnOnce(Arc<AtomicBool>) -> Result<(), String> + Send + 'static>;
+    type ServiceRunner = Box<dyn FnOnce(ScmStopSignals) -> Result<(), String> + Send + 'static>;
 
     static PENDING_RUNNER: OnceLock<Mutex<Option<ServiceRunner>>> = OnceLock::new();
     static RUN_RESULT: OnceLock<Mutex<Option<Result<(), String>>>> = OnceLock::new();
@@ -62,12 +72,21 @@ where
     }
 
     fn service_main_impl(_args: Vec<OsString>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_signal = Arc::clone(&stop);
+        let signals = ScmStopSignals {
+            stop: Arc::new(AtomicBool::new(false)),
+            os_shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let stop_signal = Arc::clone(&signals.stop);
+        let os_shutdown_signal = Arc::clone(&signals.os_shutdown);
 
         let Ok(status_handle) =
             service_control_handler::register(WINDOWS_SERVICE_NAME, move |event| match event {
-                ServiceControl::Stop | ServiceControl::Shutdown => {
+                ServiceControl::Stop => {
+                    stop_signal.store(true, Ordering::SeqCst);
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Shutdown => {
+                    os_shutdown_signal.store(true, Ordering::SeqCst);
                     stop_signal.store(true, Ordering::SeqCst);
                     ServiceControlHandlerResult::NoError
                 }
@@ -93,7 +112,7 @@ where
             .and_then(|m| m.lock().ok())
             .and_then(|mut g| g.take());
         let outcome = match task_fn {
-            Some(f) => f(stop),
+            Some(f) => f(signals),
             None => Err(String::from(
                 "windows SCM service runner was not initialized",
             )),
@@ -148,7 +167,7 @@ where
 #[cfg(not(target_os = "windows"))]
 pub fn try_run_as_windows_service<F>(_runner: F) -> Result<ScmLaunchOutcome, String>
 where
-    F: FnOnce(Arc<AtomicBool>) -> Result<(), String> + Send + 'static,
+    F: FnOnce(ScmStopSignals) -> Result<(), String> + Send + 'static,
 {
     Ok(ScmLaunchOutcome::NotStartedByScm)
 }

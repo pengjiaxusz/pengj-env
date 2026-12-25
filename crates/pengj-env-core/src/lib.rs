@@ -194,6 +194,25 @@ impl ManagedTask {
         }
     }
 
+    /// 计算仅包含执行期绑定字段的确定性 64 位 FNV-1a 十六进制指纹。
+    ///
+    /// 仅纳入决定子进程实际运行实例的字段（命令、参数、工作目录、环境变量、类型、作用域与权限），
+    /// 排除 `restart_policy` / `log_config` / `delay_ms` / `after` / `retry_on_failure` / `readiness`
+    /// 等可原位热更新的策略字段，避免无关元配置改动触发常驻守护进程重启。
+    pub fn exec_fingerprint(&self) -> TaskFingerprint {
+        let canonical = serde_json::json!({
+            "name": self.name,
+            "command": self.command,
+            "args": self.args,
+            "workdir": self.workdir,
+            "env": self.env,
+            "kind": self.kind,
+            "scope": self.scope,
+            "privilege": self.privilege,
+        });
+        fnv1a_64_fingerprint(&canonical.to_string())
+    }
+
     /// 计算与运行行为强相关的确定性 64 位 FNV-1a 十六进制指纹。
     pub fn fingerprint(&self) -> TaskFingerprint {
         // 仅纳入影响实际执行行为的字段，忽略来源路径等纯元信息
@@ -214,14 +233,17 @@ impl ManagedTask {
             "restart_policy": self.restart_policy,
             "log_config": self.log_config,
         });
-        let bytes = canonical.to_string();
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for b in bytes.as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        TaskFingerprint(format!("{hash:016x}"))
+        fnv1a_64_fingerprint(&canonical.to_string())
     }
+}
+
+fn fnv1a_64_fingerprint(bytes: &str) -> TaskFingerprint {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    TaskFingerprint(format!("{hash:016x}"))
 }
 
 /// 核心错误枚举。

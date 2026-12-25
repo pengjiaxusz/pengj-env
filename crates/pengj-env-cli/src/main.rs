@@ -10,7 +10,6 @@ use std::time::Duration;
 
 mod windows_scm;
 
-use pengj_env_core::PlatformKind;
 use pengj_env_core::bootstrap::{
     BootstrapExecutionReport, BootstrapMode, BootstrapOptions, BootstrapStatusReport,
     CommandExecutor, CommandInvocation, SystemCommandExecutor, WINDOWS_AGENT_TASK_NAME,
@@ -31,12 +30,14 @@ use pengj_env_core::ipc::{
     dispatch_service_request, send_ipc_request, spawn_ipc_server,
 };
 use pengj_env_core::log_rotator::read_tail_lines;
-use pengj_env_core::platform::{HostBackend, PlatformBackend};
+use pengj_env_core::platform::{HostBackend, PlatformBackend, resolve_system_paths};
 use pengj_env_core::repo_sync::{
     DEFAULT_PUSH_COMMIT_MESSAGE, DEFAULT_REPO_BRANCH, RepoStatusReport, RepoSyncReport, bind_repo,
     pull_repo, push_repo, query_repo_status,
 };
-use pengj_env_core::runtime::AgentRuntime;
+use pengj_env_core::runtime::{
+    AgentRuntime, clear_preserve_marker, consume_preserve_marker, write_preserve_marker,
+};
 use pengj_env_core::shims::{
     DiscoveryReport, ShimActionKind, ShimSyncReport, SystemShimBackend, apply_shim_sync,
     discover_apps,
@@ -45,6 +46,7 @@ use pengj_env_core::updater::{
     DEFAULT_GITHUB_REPO, SelfUpdateOptions, SelfUpdateReport, SystemArchiveExtractor,
     SystemReleaseTransport, check_for_update, current_release_target, execute_self_update,
 };
+use pengj_env_core::{PlatformKind, current_platform};
 
 /// 常驻 Agent/Service 主循环的单步调度间隔。
 const AGENT_STEP_INTERVAL: Duration = Duration::from_millis(50);
@@ -294,13 +296,40 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
     let rest = &args[1..];
     match sub {
         "status" => {
-            let (config_dir, json) = parse_config_and_json_flags(rest)?;
+            let mut config_dir = None;
+            let mut system = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--config" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--config requires a directory path"))?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--system" => {
+                        system = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag: {other}")),
+                }
+            }
+            if config_dir.is_none() && system {
+                config_dir = Some(resolve_system_paths(current_platform()).config_dir);
+            }
             Ok(Command::RepoStatus { config_dir, json })
         }
         "bind" => {
             let mut target: Option<String> = None;
             let mut branch = String::from(DEFAULT_REPO_BRANCH);
             let mut config_dir = None;
+            let mut system = false;
             let mut dry_run = false;
             let mut json = false;
             let mut i = 0;
@@ -319,6 +348,10 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
                             .ok_or_else(|| String::from("--config requires a directory path"))?;
                         config_dir = Some(PathBuf::from(val));
                         i += 2;
+                    }
+                    "--system" => {
+                        system = true;
+                        i += 1;
                     }
                     "--dry-run" => {
                         dry_run = true;
@@ -340,6 +373,9 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
                     }
                 }
             }
+            if config_dir.is_none() && system {
+                config_dir = Some(resolve_system_paths(current_platform()).config_dir);
+            }
             let target = target
                 .ok_or_else(|| String::from("repo bind requires `<owner/repo>` or a Git URL"))?;
             Ok(Command::RepoBind {
@@ -352,6 +388,7 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
         }
         "pull" => {
             let mut config_dir = None;
+            let mut system = false;
             let mut dry_run = false;
             let mut reload = true;
             let mut ipc = None;
@@ -365,6 +402,10 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
                             .ok_or_else(|| String::from("--config requires a directory path"))?;
                         config_dir = Some(PathBuf::from(val));
                         i += 2;
+                    }
+                    "--system" => {
+                        system = true;
+                        i += 1;
                     }
                     "--ipc" => {
                         let val = rest
@@ -388,6 +429,9 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
                     other => return Err(format!("unknown flag: {other}")),
                 }
             }
+            if config_dir.is_none() && system {
+                config_dir = Some(resolve_system_paths(current_platform()).config_dir);
+            }
             Ok(Command::RepoPull {
                 config_dir,
                 dry_run,
@@ -399,6 +443,7 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
         "push" => {
             let mut message = String::from(DEFAULT_PUSH_COMMIT_MESSAGE);
             let mut config_dir = None;
+            let mut system = false;
             let mut dry_run = false;
             let mut json = false;
             let mut i = 0;
@@ -418,6 +463,10 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
                         config_dir = Some(PathBuf::from(val));
                         i += 2;
                     }
+                    "--system" => {
+                        system = true;
+                        i += 1;
+                    }
                     "--dry-run" => {
                         dry_run = true;
                         i += 1;
@@ -428,6 +477,9 @@ fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
                     }
                     other => return Err(format!("unknown flag: {other}")),
                 }
+            }
+            if config_dir.is_none() && system {
+                config_dir = Some(resolve_system_paths(current_platform()).config_dir);
             }
             Ok(Command::RepoPush {
                 message,
@@ -1292,11 +1344,12 @@ fn run_service_loop(
     st_dir: PathBuf,
     endpoint: String,
     stop: Arc<AtomicBool>,
+    os_shutdown: Arc<AtomicBool>,
 ) -> Result<String, String> {
     let log_dir = st_dir.join("logs");
     let token = load_or_create_ipc_token(&st_dir).map_err(|e| e.to_string())?;
     let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
-    let handle = AgentRuntime::new_system(ctx, system_dir, st_dir)
+    let handle = AgentRuntime::new_system(ctx, system_dir, st_dir.clone())
         .map_err(|e| e.to_string())?
         .into_handle();
     let principal = current_principal_id();
@@ -1336,7 +1389,18 @@ fn run_service_loop(
         thread::sleep(AGENT_STEP_INTERVAL);
     }
 
-    let _ = handle.shutdown_daemons();
+    if os_shutdown.load(Ordering::SeqCst) {
+        clear_preserve_marker(&st_dir);
+        let _ = handle.shutdown_daemons();
+    } else {
+        let preserve_ipc = handle.take_preserve_on_shutdown();
+        let preserve_marker = consume_preserve_marker(&st_dir);
+        if preserve_ipc || preserve_marker {
+            let _ = handle.detach_daemons();
+        } else {
+            let _ = handle.shutdown_daemons();
+        }
+    }
     server.join();
     Ok(format!("service stopped gracefully (ipc={bound})"))
 }
@@ -1628,15 +1692,24 @@ fn execute(command: Command) -> Result<String, String> {
             let scm_sys = system_dir.clone();
             let scm_st = st_dir.clone();
             let scm_ep = endpoint.clone();
-            match windows_scm::try_run_as_windows_service(move |stop| {
-                run_service_loop(scm_cfg, scm_sys, scm_st, scm_ep, stop).map(|_| ())
+            match windows_scm::try_run_as_windows_service(move |signals| {
+                run_service_loop(
+                    scm_cfg,
+                    scm_sys,
+                    scm_st,
+                    scm_ep,
+                    signals.stop,
+                    signals.os_shutdown,
+                )
+                .map(|_| ())
             })? {
                 windows_scm::ScmLaunchOutcome::HandledByScm => Ok(format!(
                     "service stopped gracefully via SCM (ipc={endpoint})"
                 )),
                 windows_scm::ScmLaunchOutcome::NotStartedByScm => {
                     let stop = Arc::new(AtomicBool::new(false));
-                    run_service_loop(cfg_dir, system_dir, st_dir, endpoint, stop)
+                    let os_shutdown = Arc::new(AtomicBool::new(false));
+                    run_service_loop(cfg_dir, system_dir, st_dir, endpoint, stop, os_shutdown)
                 }
             }
         }
@@ -1650,7 +1723,7 @@ fn execute(command: Command) -> Result<String, String> {
             let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
 
             let ctx = LoadContext::from_host(cfg_dir, st_dir.clone());
-            let handle = AgentRuntime::new(ctx, st_dir)
+            let handle = AgentRuntime::new(ctx, st_dir.clone())
                 .map_err(|e| e.to_string())?
                 .into_handle();
             let stop = Arc::new(AtomicBool::new(false));
@@ -1674,7 +1747,13 @@ fn execute(command: Command) -> Result<String, String> {
                 thread::sleep(AGENT_STEP_INTERVAL);
             }
 
-            let _ = handle.shutdown_daemons();
+            let preserve_ipc = handle.take_preserve_on_shutdown();
+            let preserve_marker = consume_preserve_marker(&st_dir);
+            if preserve_ipc || preserve_marker {
+                let _ = handle.detach_daemons();
+            } else {
+                let _ = handle.shutdown_daemons();
+            }
             server.join();
             Ok(format!("agent stopped gracefully (ipc={bound})"))
         }
@@ -2258,7 +2337,13 @@ fn finalize_self_update_output_with_deps(
 
     if agent_online {
         if restart {
-            let ipc_err = match send_ipc_request(agent_endpoint, &IpcRequest::Shutdown) {
+            // 优先发送 ShutdownPreserve 保留已运行守护进程；若旧版 Agent 不识别再回退 Shutdown
+            let preserve_res = send_ipc_request(agent_endpoint, &IpcRequest::ShutdownPreserve);
+            let final_res = match preserve_res {
+                Ok(IpcResponse::Ack { .. }) => preserve_res,
+                _ => send_ipc_request(agent_endpoint, &IpcRequest::Shutdown),
+            };
+            let ipc_err = match final_res {
                 Ok(IpcResponse::Ack { .. }) => {
                     lines.push(String::from(
                         "agent restart: restarted running agent (sent graceful shutdown via IPC; supervisor/login session will launch the new binary)",
@@ -2297,7 +2382,19 @@ fn finalize_self_update_output_with_deps(
     if service_online {
         if restart {
             let outcome = if platform == PlatformKind::Windows {
-                restart_windows_service(executor)
+                // 在触发 SCM Restart-Service 前写入 120s TTL 保留标记，避免重启期间误杀常驻守护进程
+                let marker_dir = (platform == current_platform())
+                    .then(|| resolve_system_paths(platform).state_dir);
+                if let Some(ref sys_state_dir) = marker_dir {
+                    let _ = write_preserve_marker(sys_state_dir, 120_000);
+                }
+                let res = restart_windows_service(executor);
+                if matches!(res, ServiceRestartOutcome::Failed { .. })
+                    && let Some(ref sys_state_dir) = marker_dir
+                {
+                    clear_preserve_marker(sys_state_dir);
+                }
+                res
             } else {
                 ServiceRestartOutcome::ManualRequired
             };
@@ -3447,6 +3544,47 @@ output_dir = "{}"
             Command::RepoPush {
                 message: String::from("chore: sync"),
                 config_dir: None,
+                dry_run: false,
+                json: false,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_repo_subcommands_support_system_flag() {
+        let sys_cfg = resolve_system_paths(current_platform()).config_dir;
+        assert_eq!(
+            parse_command(&["repo", "status", "--system"]).unwrap(),
+            Command::RepoStatus {
+                config_dir: Some(sys_cfg.clone()),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_command(&["repo", "pull", "--system", "--dry-run"]).unwrap(),
+            Command::RepoPull {
+                config_dir: Some(sys_cfg.clone()),
+                dry_run: true,
+                reload: true,
+                ipc: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_command(&["repo", "push", "--system", "-m", "sync"]).unwrap(),
+            Command::RepoPush {
+                message: String::from("sync"),
+                config_dir: Some(sys_cfg.clone()),
+                dry_run: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_command(&["repo", "bind", "owner/repo", "--system"]).unwrap(),
+            Command::RepoBind {
+                target: String::from("owner/repo"),
+                branch: String::from("main"),
+                config_dir: Some(sys_cfg),
                 dry_run: false,
                 json: false,
             }
