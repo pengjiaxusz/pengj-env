@@ -16,7 +16,7 @@ use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::platform::{HostBackend, PlatformBackend};
 use unbound_app::{
     AppContext as RuntimeAppContext, AppEvent, AppKey, Application, DirtyFlags, EventOutcome,
-    LayoutQuery, ScaleOsdFrame, ViewBuilder,
+    HostProfile, LayoutQuery, ScaleOsdFrame, ViewBuilder,
 };
 use unbound_platform::clipboard::{ClipboardProvider, SystemClipboard};
 use unbound_platform::window::WindowConfig;
@@ -2092,8 +2092,12 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
         height,
         ..WindowConfig::default()
     };
-    unbound_app::window_runner::run_windowed(PengjEnvApplication::new(app_cfg, app), win_cfg)
-        .map_err(|err| err.to_string())
+    unbound_app::window_runner::run_windowed_with_host(
+        HostProfile::DesktopApp,
+        PengjEnvApplication::new(app_cfg, app),
+        win_cfg,
+    )
+    .map_err(|err| err.to_string())
 }
 
 /// 将 [`PengjEnvDesktopApp`] 通过 [`FacadeAppAdapter`] 挂载至声明式 [`Application`] 运行时，
