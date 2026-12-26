@@ -905,13 +905,13 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                 report.replaced_files.len()
             ));
         }
-        if restart {
-            if !matches!(
+        if restart
+            && !matches!(
                 send_ipc_request(&self.agent_endpoint, &IpcRequest::ShutdownPreserve),
                 Ok(IpcResponse::Ack { .. })
-            ) {
-                let _ = send_ipc_request(&self.agent_endpoint, &IpcRequest::Shutdown);
-            }
+            )
+        {
+            let _ = send_ipc_request(&self.agent_endpoint, &IpcRequest::Shutdown);
         }
         Ok(format!(
             "updated pengj-env {} -> {} ({} file(s) replaced)",
