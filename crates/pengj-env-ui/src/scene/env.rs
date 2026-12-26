@@ -1,11 +1,3 @@
-//! 环境变量同步页（Balanced 工具栏 + Compact 差异检视）。
-//!
-//! - 严格复用 `unbound-ui` 标准控件（`SettingsCardDesc`、`SettingsExpanderDesc`、`BadgeDesc`、`AlertDesc`）；
-//! - 固定宽度动作徽标列（`ADD` / `UPDATE` / `PATH` / `DEL-SHADOW`），对齐实体名左基线；
-//! - `🔴 env-path-segment-diff-viewer` 安全降级：使用原生 `SettingsExpanderDesc` 堆叠展示
-//!   `Before:` / `After:` 等宽对比文本行与复制提示，杜绝未经授权的自定义绘制；
-//! - 全部面向用户文案通过 `strings_for(state)` 从 7 语种 TOML 读取，支持 `scroll_y` 垂直滚动。
-
 use unbound_ui::canvas::UiCanvas;
 use unbound_ui::icons::FluentIcon;
 use unbound_ui::math::Rect;
@@ -22,7 +14,6 @@ use crate::scene::{
 };
 use crate::state::{EnvChangeKindFilter, ScopeFilter, UiState};
 
-/// 动作徽标固定槽位宽度（像素），确保所有差异行的左基线严格对齐。
 const ENV_BADGE_WIDTH: f32 = 88.0;
 const ENV_BADGE_HEIGHT: f32 = 22.0;
 
@@ -109,7 +100,6 @@ fn parse_env_diff_line(raw: &str) -> ParsedEnvDiff {
     }
 }
 
-/// 绘制 `Env Sync` 视图（支持类型/作用域筛选、固定宽度徽标列与 `Expander` 前后值展开对比）。
 pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &mut UiCanvas<'_>) {
     let s = strings_for(state);
     let top = body_rect.origin.y;
@@ -120,7 +110,6 @@ pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &m
 
     canvas.push_clip(body_rect);
 
-    // 顶部摘要与旧版 YAML 导入预览入口卡片（Gap #6）
     if let Some(preview) = &state.env_preview {
         let parsed: Vec<ParsedEnvDiff> = preview
             .lines
@@ -171,7 +160,6 @@ pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &m
             node_idx += 1;
             y += h + ROW_GAP;
         } else {
-            // 🔴 env-path-segment-diff-viewer 标准控件降级：定宽徽标列 + 原生 Expander 堆叠 Before/After
             for item in &parsed {
                 let expanded = state.env_expanded_keys.contains(&item.key_name)
                     || item.kind == EnvChangeKindFilter::UpdatePath;
@@ -219,7 +207,6 @@ pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &m
                         &SettingsExpanderState::new(expanded),
                     );
 
-                    // 定宽动作徽标列（右侧对齐，避免左基线锯齿）
                     let badge_x = (row_rect.origin.x + width - ENV_BADGE_WIDTH - 44.0)
                         .max(row_rect.origin.x + 120.0);
                     let badge_rect = Rect::new(
@@ -282,7 +269,6 @@ pub fn draw_env_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &m
     canvas.pop_clip();
 }
 
-/// 计算 `Env Sync` 视图内与绘制同源的交互热区（顶部旧 YAML 导入卡片、差异行展开/收起及值复制）。
 #[must_use]
 pub fn compute_env_hit_targets(state: &UiState, body_rect: Rect, scroll_y: f32) -> Vec<HitTarget> {
     let s = strings_for(state);

@@ -1,5 +1,3 @@
-//! 声明式模块化设置中心视图宿主（基于 `unbound-ui` `ViewBuilder::settings_system`）。
-
 use std::path::Path;
 
 use unbound_abi::{Dim, Edges, RawNodeDesc};
@@ -22,7 +20,6 @@ use crate::scene::{
 };
 use crate::state::{UiState, set_store_theme_preference, store_theme_preference};
 
-/// 构建 `pengj-env` 模块化设置注册表（基于标准桌面设置预设 + `pengj-env` 环境概览自定义模块）。
 #[must_use]
 pub fn build_settings_registry() -> SettingsRegistry {
     let mut registry =
@@ -70,25 +67,17 @@ pub fn build_settings_registry() -> SettingsRegistry {
     registry
 }
 
-/// 声明式模块化设置中心状态容器（基于 `unbound-ui` 统一 `ViewBuilder::settings_system`）。
 #[derive(Debug)]
 pub struct PengjEnvSettingsView {
-    /// 持久化设置存储。
     pub state: SettingsStore,
-    /// 设置中心运行态视图状态（活动模块、搜索词、滚动位置与输入缓冲）。
     pub view_state: SettingsViewState,
-    /// 设置模块与搜索索引注册表。
     pub registry: SettingsRegistry,
-    /// 当前操作系统深色模式标志（在 `ThemePreference::System` 下生效）。
     pub system_dark: bool,
-    /// 当前操作系统强调色（在 `AccentMode::System` 下生效）。
     pub system_accent: Option<Color>,
-    /// 当前操作系统透明度特效开关。
     pub system_transparency_enabled: bool,
 }
 
 impl PengjEnvSettingsView {
-    /// 基于初始 [`SettingsStore`] 与 [`SettingsRegistry`] 构建声明式设置视图容器。
     #[must_use]
     pub fn new(state: SettingsStore, registry: SettingsRegistry) -> Self {
         let mut view_state = SettingsViewState::new();
@@ -105,23 +94,19 @@ impl PengjEnvSettingsView {
         }
     }
 
-    /// 计算当前实际生效的主题种类。
     #[must_use]
     pub fn effective_theme_kind(&self) -> ThemeKind {
         store_effective_theme_kind(&self.state, self.system_dark)
     }
 
-    /// 同步操作系统深浅色偏好。
     pub fn apply_system_dark(&mut self, system_dark: bool) {
         self.system_dark = system_dark;
     }
 
-    /// 同步操作系统强调色。
     pub fn apply_system_accent(&mut self, accent: Option<Color>) {
         self.system_accent = accent;
     }
 
-    /// 按三态顺序循环切换主题偏好：`System -> Light -> Dark -> System`。
     pub fn cycle_theme_three_state(&mut self) -> ThemePreference {
         let next = match store_theme_preference(&self.state) {
             ThemePreference::System => ThemePreference::Light,
@@ -132,22 +117,18 @@ impl PengjEnvSettingsView {
         next
     }
 
-    /// 将字符输入追加到设置页全局搜索词（供无头测试与快捷输入复用）。
     pub fn handle_text_input(&mut self, ch: char) {
         if !ch.is_control() {
             self.view_state.search_query.push(ch);
         }
     }
 
-    /// 从设置页全局搜索词末尾删除一个字符。
     pub fn handle_backspace(&mut self) {
         self.view_state.search_query.pop();
     }
 
-    /// 更新设置页垂直滚动偏移（纯状态维护，实际滚动由声明式运行时托管）。
     pub fn handle_scroll(&mut self, _delta_y: f32) {}
 
-    /// 构建与当前设置状态、主题、强调色与透明度一致的 [`SettingsViewConfig`]。
     #[must_use]
     pub fn build_view_config(&self) -> SettingsViewConfig<'static> {
         let active_locale = Locale::from_tag(&self.state.builtin().language.locale);
@@ -158,7 +139,6 @@ impl PengjEnvSettingsView {
             .with_system_transparency(self.system_transparency_enabled)
     }
 
-    /// 在声明式 [`ViewBuilder`] 指定视口矩形内渲染统一设置中心与 `pengj-env` 自定义模块。
     pub fn render_declarative(
         &mut self,
         view: &mut ViewBuilder<'_>,
@@ -178,7 +158,6 @@ impl PengjEnvSettingsView {
             locale: active_locale,
         };
 
-        // 使用绝对定位精确锚定在外层收折导航轨右侧区域，避免 padding/percent 布局穿透至 x=0..48px。
         let offset_left = body_rect.origin.x.max(0.0);
         let offset_top = body_rect.origin.y.max(0.0);
         let host_w = body_rect.size.x.max(0.0);
@@ -203,7 +182,6 @@ impl PengjEnvSettingsView {
     }
 }
 
-/// `pengj-env` 自定义设置模块的声明式渲染钩子实现（零特化复用 `SettingsPage::section` 与 `card`）。
 struct PengjEnvSettingsHooks<'a> {
     ui_state: &'a UiState,
     settings_path: Option<&'a Path>,
@@ -304,7 +282,6 @@ impl SettingsRenderHooks for PengjEnvSettingsHooks<'_> {
     }
 }
 
-/// 使用初始 [`SettingsStore`] 构建开箱即用的 [`PengjEnvSettingsView`]。
 #[must_use]
 pub fn build_settings_canvas_view(settings: SettingsStore) -> PengjEnvSettingsView {
     PengjEnvSettingsView::new(settings, build_settings_registry())

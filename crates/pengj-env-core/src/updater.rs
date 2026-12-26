@@ -1,9 +1,3 @@
-//! 跨平台版本检查、SHA-256 完整性校验与双二进制原子自更新引擎（ADR-0007，工单 #22）。
-//!
-//! 底层 SHA-256 计算、`SHA256SUMS.txt` 解析与校验、SemVer 比较、双二进制（`pengj-env` 与
-//! `pengj-env-gui`）事务性原子替换、失败自动回滚以及旧备份清理均已统一委托给
-//! `pengj-updater` 公共引擎；本模块仅保留 `pengj-env` 对外的领域契约与离线测试接缝。
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,13 +12,10 @@ use unbound_updater_core::{
 
 pub use unbound_updater_core::cleanup_old_backups;
 
-/// 默认公开 GitHub 仓库路径。
 pub const DEFAULT_GITHUB_REPO: &str = "pengjiaxusz/pengj-env";
 
-/// 校验清单文件名（随每次 Release 上传）。
 pub const CHECKSUM_MANIFEST_NAME: &str = unbound_updater_core::CHECKSUM_MANIFEST_NAME;
 
-/// 自更新引擎统一错误类型。
 #[derive(Debug, Error)]
 pub enum UpdateError {
     #[error("invalid semantic version `{0}`")]
@@ -94,7 +85,6 @@ impl From<unbound_updater_core::UpdateError> for UpdateError {
     }
 }
 
-/// 语义化版本号（支持可选前导 `v` 与预发布后缀，底层委托给 `unbound_updater_core::SemVer`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemVer {
     pub major: u64,
@@ -126,19 +116,16 @@ impl From<&SemVer> for unbound_updater_core::SemVer {
 }
 
 impl SemVer {
-    /// 解析 `v0.2.0`、`0.2.0` 或 `0.2.0-rc.1` 格式的语义化版本号。
     pub fn parse(raw: &str) -> Result<Self, UpdateError> {
         unbound_updater_core::SemVer::parse(raw)
             .map(Self::from)
             .map_err(Into::into)
     }
 
-    /// 格式化为不带前导 `v` 的标准版本串。
     pub fn to_version_string(&self) -> String {
         unbound_updater_core::SemVer::from(self).to_version_string()
     }
 
-    /// 格式化为带前导 `v` 的 Git Tag。
     pub fn to_tag(&self) -> String {
         unbound_updater_core::SemVer::from(self).to_tag()
     }
@@ -156,13 +143,11 @@ impl PartialOrd for SemVer {
     }
 }
 
-/// 规范化用户输入的版本或 Tag（统一带前导 `v`）。
 pub fn normalize_tag(raw: &str) -> Result<(String, SemVer), UpdateError> {
     let (tag, ver) = unbound_updater_core::normalize_tag(raw)?;
     Ok((tag, SemVer::from(ver)))
 }
 
-/// 目标平台的预编译压缩包坐标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseTarget {
     pub os: &'static str,
@@ -172,12 +157,10 @@ pub struct ReleaseTarget {
 }
 
 impl ReleaseTarget {
-    /// 返回与 `.github/workflows/release.yml` 完全一致的压缩包资产名。
     pub fn asset_name(&self) -> String {
         format!("pengj-env-{}-{}.{}", self.os, self.arch, self.archive_ext)
     }
 
-    /// 返回该平台下需要成对替换的双二进制文件名（核心 + 桌面客户端）。
     pub fn binary_names(&self) -> [String; 2] {
         [
             format!("pengj-env{}", self.binary_ext),
@@ -185,7 +168,6 @@ impl ReleaseTarget {
         ]
     }
 
-    /// 返回与 `pengj-updater pack-manifest` 对齐的增量清单目标平台标识（如 `linux-x64`、`windows-x64`）。
     pub fn delta_target_id(&self) -> String {
         let arch_id = match self.arch {
             "x86_64" => "x64",
@@ -194,13 +176,11 @@ impl ReleaseTarget {
         format!("{}-{arch_id}", self.os)
     }
 
-    /// 返回随 Release 发布的统一增量清单文件名（`update-manifest-<target>.json`）。
     pub fn delta_manifest_name(&self) -> String {
         format!("update-manifest-{}.json", self.delta_target_id())
     }
 }
 
-/// 探测当前编译目标对应的 GitHub Release 预编译资产坐标。
 pub fn current_release_target() -> Result<ReleaseTarget, UpdateError> {
     let target = PlatformTarget::current()?;
     if target.os != "windows" && target.os != "linux" {
@@ -214,27 +194,22 @@ pub fn current_release_target() -> Result<ReleaseTarget, UpdateError> {
     })
 }
 
-/// 计算字节切片的 64 位小写 SHA-256 十六进制摘要（委托给 `pengj-updater`）。
 pub fn sha256_hex(data: &[u8]) -> String {
     ChecksumVerifier::compute_hex(data)
 }
 
-/// 解析标准 `SHA256SUMS.txt` 清单（委托给 `pengj-updater`）。
 pub fn parse_sha256sums(content: &str) -> BTreeMap<String, String> {
     ChecksumVerifier::parse_manifest(content)
 }
 
-/// 校验字节内容的 SHA-256 是否与预期十六进制摘要完全一致（委托给 `pengj-updater`）。
 pub fn verify_sha256(asset: &str, bytes: &[u8], expected_hex: &str) -> Result<String, UpdateError> {
     ChecksumVerifier::verify_bytes(asset, bytes, expected_hex).map_err(Into::into)
 }
 
-/// 从 GitHub `/releases/latest` 重定向 URL（如 `.../releases/tag/v0.2.0`）提取 Tag。
 pub fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
     unbound_updater_core::extract_tag_from_redirect_url(url)
 }
 
-/// 版本检查返回结果（供人类文本与 `--json` 输出共用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub current: String,
@@ -243,13 +218,10 @@ pub struct UpdateCheckResult {
     pub release_url: String,
 }
 
-/// 远端 Release 查询与下载抽象接缝。
 pub trait ReleaseTransport {
     fn fetch_latest_tag(&self, repo: &str) -> Result<String, UpdateError>;
     fn download_bytes(&self, url: &str) -> Result<Vec<u8>, UpdateError>;
 
-    /// 按必需资产清单查询最新且资产真实存在的发布 Tag；若最新 Release 仍在编译尚未上传对应资产，
-    /// 返回 `Ok(None)` 以避免编译中途报错。默认实现回退至 [`Self::fetch_latest_tag`]。
     fn fetch_latest_ready_tag(
         &self,
         repo: &str,
@@ -259,12 +231,10 @@ pub trait ReleaseTransport {
     }
 }
 
-/// 压缩包解压抽象接缝。
 pub trait ArchiveExtractor {
     fn extract(&self, archive_path: &Path, dest_dir: &Path) -> Result<(), UpdateError>;
 }
 
-/// 基于 `unbound_updater_core::GitHubReleaseSource` 的零重依赖 Release 传输实现。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemReleaseTransport;
 
@@ -298,7 +268,6 @@ impl ReleaseTransport for SystemReleaseTransport {
     }
 }
 
-/// 基于 `unbound_updater_core::SystemArchiveExtractor` 的跨平台归档解压器。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemArchiveExtractor;
 
@@ -313,7 +282,6 @@ impl ArchiveExtractor for SystemArchiveExtractor {
     }
 }
 
-/// 将 `pengj-env` 的 [`ReleaseTransport`] 适配为 `unbound_updater_core::ReleaseSource`。
 struct TransportSourceAdapter<'a, T>(&'a T);
 
 impl<T: ReleaseTransport> ReleaseSource for TransportSourceAdapter<'_, T> {
@@ -349,7 +317,6 @@ impl<T: ReleaseTransport> ReleaseSource for TransportSourceAdapter<'_, T> {
     }
 }
 
-/// 将 `pengj-env` 的 [`ArchiveExtractor`] 适配为 `unbound_updater_core::ArchiveExtractor`。
 struct ExtractorAdapter<'a, E>(&'a E);
 
 impl<E: ArchiveExtractor> unbound_updater_core::ArchiveExtractor for ExtractorAdapter<'_, E> {
@@ -396,7 +363,6 @@ fn to_engine_error(err: UpdateError) -> unbound_updater_core::UpdateError {
     }
 }
 
-/// 检查 GitHub Release 是否存在资产已就绪的更新版本（启用当前平台资产存在性校验，编译中途不报错）。
 pub fn check_for_update<T: ReleaseTransport>(
     transport: &T,
     repo: &str,
@@ -430,7 +396,6 @@ pub fn check_for_update<T: ReleaseTransport>(
     })
 }
 
-/// `pengj-env self update` 执行参数。
 #[derive(Debug, Clone)]
 pub struct SelfUpdateOptions {
     pub repo: String,
@@ -441,7 +406,6 @@ pub struct SelfUpdateOptions {
     pub install_dir: PathBuf,
 }
 
-/// `pengj-env self update` 执行报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfUpdateReport {
     pub current_version: String,
@@ -455,8 +419,6 @@ pub struct SelfUpdateReport {
     pub dry_run: bool,
 }
 
-/// 执行带强制 SHA-256 校验、优先消费统一增量清单（缺失时自动回退完整归档）、
-/// 双二进制事务性原子替换、自动回滚与旧备份清理的自更新流程。
 pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
     transport: &T,
     extractor: &E,
@@ -466,10 +428,6 @@ pub fn execute_self_update<T: ReleaseTransport, E: ArchiveExtractor>(
     execute_self_update_with_verifier(transport, extractor, target, opts, None)
 }
 
-/// 执行带可选 Ed25519 清单验签器、强制 SHA-256 校验与事务性原子替换的自更新流程。
-///
-/// 未传入验签器时保持无签名平滑降级；传入验签器时强制校验 `signature_ed25519_hex`，
-/// 篡改或缺失签名将返回 [`UpdateError::Signature`]。
 pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtractor>(
     transport: &T,
     extractor: &E,
@@ -576,9 +534,7 @@ pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtracto
         Err(
             unbound_updater_core::UpdateError::Transport(_)
             | unbound_updater_core::UpdateError::ReleaseNotFound(_),
-        ) => {
-            // 远端未发布增量清单时无缝回退至完整归档双二进制原子更新
-        }
+        ) => {}
         Err(other) => return Err(other.into()),
     }
 
@@ -622,7 +578,6 @@ pub fn execute_self_update_with_verifier<T: ReleaseTransport, E: ArchiveExtracto
     })
 }
 
-/// 原子替换单个目标二进制（底层委托给 `unbound_updater_core::UpdaterEngine` 的 `SingleBinary` 布局）。
 pub fn swap_binary_atomically(staged: &Path, dest: &Path) -> Result<(), UpdateError> {
     let install_dir = dest
         .parent()
@@ -818,7 +773,6 @@ mod tests {
             ],
         };
 
-        // 预先写入旧版本双二进制与历史残留备份
         fs::write(tmp.path().join("pengj-env"), b"old-cli-v0.2.0").expect("write old cli");
         fs::write(tmp.path().join("pengj-env-gui"), b"old-gui-v0.2.0").expect("write old gui");
         fs::write(tmp.path().join("pengj-env.old-1"), b"stale-backup").expect("write stale backup");
@@ -1225,7 +1179,6 @@ mod tests {
             expected_sig: "ab".repeat(64),
         };
 
-        // 1. Missing signature_ed25519_hex is rejected when verifier is configured
         let mut unsigned_files = HashMap::new();
         unsigned_files.insert(
             format!("{base}/{}", target.delta_manifest_name()),
@@ -1245,7 +1198,6 @@ mod tests {
         .expect_err("unsigned manifest must be rejected when verifier is configured");
         assert!(matches!(err, UpdateError::Signature(_)));
 
-        // 2. Invalid signature is rejected
         let mut bad_manifest = base_manifest.clone();
         bad_manifest.signature_ed25519_hex = Some("cd".repeat(64));
         let mut bad_files = HashMap::new();
@@ -1267,7 +1219,6 @@ mod tests {
         .expect_err("invalid signature must be rejected");
         assert!(matches!(err, UpdateError::Signature(_)));
 
-        // 3. Valid signature passes verification
         let mut good_manifest = base_manifest;
         good_manifest.signature_ed25519_hex = Some("ab".repeat(64));
         let mut good_files = HashMap::new();

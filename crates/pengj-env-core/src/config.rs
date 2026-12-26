@@ -1,8 +1,3 @@
-//! 只读声明式配置引擎（M1）。
-//!
-//! 负责加载主 `config.toml`、`config.d/*.toml` 分片与可选 `local.toml`，
-//! 执行跨平台变量展开、主机/系统/画像过滤以及 DAG 依赖拓扑排序与环检测。
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,7 +12,6 @@ use crate::{
     RuntimeScope, TaskKind, current_platform,
 };
 
-/// 配置加载上下文（可由测试注入，彻底解耦真实环境变量与主机名）。
 #[derive(Debug, Clone)]
 pub struct LoadContext {
     pub platform: PlatformKind,
@@ -31,7 +25,6 @@ pub struct LoadContext {
 }
 
 impl LoadContext {
-    /// 从当前进程运行环境构造默认加载上下文。
     pub fn from_host(config_dir: PathBuf, data_dir: PathBuf) -> Self {
         let mut env_vars: BTreeMap<String, String> = std::env::vars().collect();
         let home_dir = env_vars
@@ -80,7 +73,6 @@ impl LoadContext {
         }
     }
 
-    /// 构造用于变量展开的完整字典（内置变量可被显式环境变量覆盖）。
     fn expansion_vars(&self) -> BTreeMap<String, String> {
         let mut vars = BTreeMap::new();
         vars.insert(
@@ -111,15 +103,12 @@ impl LoadContext {
     }
 }
 
-/// 全局运行时安全与行为选项。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct RuntimeSettings {
-    /// 启用后，`ElevationBroker` 仅接受来自仅管理员可写目录的提权任务声明。
     pub strict_elevated_acl: bool,
 }
 
-/// 本机画像文件 `local.toml`（不参与跨机同步）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct LocalProfileConfig {
@@ -128,7 +117,6 @@ pub struct LocalProfileConfig {
     pub vars: BTreeMap<String, String>,
 }
 
-/// 单个 TOML 配置文件（主文件或 `config.d/*.toml` 分片）的原始结构。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct RawConfigFile {
@@ -139,7 +127,6 @@ struct RawConfigFile {
     pub dotfiles: Vec<RawDotfileSpec>,
 }
 
-/// 原始 TOML 中的 `[[dotfiles]]` 条目声明（支持按 `os`/`hosts`/`users`/`profiles` 过滤）。
 #[derive(Debug, Clone, Deserialize)]
 struct RawDotfileSpec {
     #[serde(default)]
@@ -160,7 +147,6 @@ struct RawDotfileSpec {
     pub profiles: Vec<String>,
 }
 
-/// 原始 TOML 中的 `[env]` 分片声明（支持按 `os`/`hosts`/`profiles` 条件生效）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct RawEnvConfig {
@@ -181,7 +167,6 @@ struct RawEnvScopeConfig {
     pub path: Vec<String>,
 }
 
-/// 原始 TOML 中的 `[shims]` 分片声明（支持按 `os`/`hosts`/`profiles` 条件生效）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct RawShimsConfig {
@@ -199,7 +184,6 @@ struct RawShimsConfig {
     pub extra: BTreeMap<String, String>,
 }
 
-/// 原始 TOML 中的任务声明。
 #[derive(Debug, Clone, Deserialize)]
 struct RawTaskSpec {
     pub name: String,
@@ -264,36 +248,27 @@ struct RawLogConfig {
     pub max_files: Option<usize>,
 }
 
-/// 完成合并、变量展开、条件过滤与拓扑排序后的只读生效配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub runtime: RuntimeSettings,
     pub active_profiles: BTreeSet<String>,
-    /// 已按 DAG 依赖拓扑序排好的本机生效任务列表。
     pub tasks: Vec<ManagedTask>,
-    /// 合并后的生效 `[env]` 声明式环境变量同步配置。
     pub env: EnvSyncConfig,
-    /// 合并后的生效 `[shims]` 声明式应用发现与启动器同步配置。
     pub shims: ShimsConfig,
-    /// 合并后的生效 `[[dotfiles]]` 声明式用户配置文件同步配置。
     pub dotfiles: DotfilesConfig,
-    /// 用于下游模块（如 `EnvSync`/`ShimSync`/`DotfileSync`）展开变量占位符的完整变量上下文。
     pub expansion_vars: BTreeMap<String, String>,
 }
 
 impl LoadedConfig {
-    /// 按名称查找生效任务。
     pub fn find_task(&self, name: &str) -> Option<&ManagedTask> {
         self.tasks.iter().find(|t| t.name == name)
     }
 }
 
-/// 从指定配置目录加载主配置、`config.d/*.toml` 分片与可选 `local.toml`。
 pub fn load_from_dir(ctx: &LoadContext) -> Result<LoadedConfig, CoreError> {
     load_from_dirs(ctx, None)
 }
 
-/// 在 `<config_dir>/hosts/` 下大小写不敏感地定位与当前主机名匹配的子目录。
 pub fn resolve_host_overlay_dir(config_dir: &Path, hostname: &str) -> Option<PathBuf> {
     if hostname.trim().is_empty() {
         return None;
@@ -318,10 +293,6 @@ pub fn resolve_host_overlay_dir(config_dir: &Path, hostname: &str) -> Option<Pat
     None
 }
 
-/// 支持同时从用户配置目录与可选系统仅管理员可写目录加载配置。
-///
-/// 支持 `hosts/<hostname>/local.toml` 与 `hosts/<hostname>/config.d/*.toml` 按主机名叠加：
-/// 根目录 `local.toml` 若存在则覆盖同键主机变量，使多机共享仓库既可开箱即用又保留单机本地覆盖能力。
 pub fn load_from_dirs(
     ctx: &LoadContext,
     system_only_dir: Option<&Path>,
@@ -437,7 +408,6 @@ pub fn load_from_dirs(
                 mode: raw_dotfile.mode,
                 when_parent_exists: raw_dotfile.when_parent_exists,
             };
-            // 后加载的更具体分片（如 `hosts/<hostname>/config.d/*.toml`）按 `id` 覆盖同标识条目
             if let Some(existing) = dotfiles_entries.iter_mut().find(|e| e.id == spec.id) {
                 *existing = spec;
             } else {
@@ -467,8 +437,6 @@ pub fn load_from_dirs(
         }
     }
 
-    // 将 `[env.system.vars]` / `[env.user.vars]` 拓扑展开后并入下游展开上下文，
-    // 使 `[shims]` 可直接引用同配置中声明的 `%GUI%` / `%CLI%`（`local.toml` 仍保持最高优先级）。
     if !env_cfg.is_empty()
         && let Ok(resolved_env) = crate::env_sync::build_expanded_context(&env_cfg, &vars)
     {
@@ -520,7 +488,6 @@ fn collect_fragments(
             entries.push(path);
         }
     }
-    // 按文件名排序保证合并顺序完全确定
     entries.sort();
     for path in entries {
         out.push((path, is_system_only));
@@ -551,7 +518,6 @@ fn matches_users(users: &[String], ctx: &LoadContext) -> bool {
     if users.is_empty() {
         return true;
     }
-    // Windows 用户名忽略大小写，Unix/Linux 区分大小写
     if ctx.platform == PlatformKind::Windows {
         users.iter().any(|u| u.eq_ignore_ascii_case(&ctx.username))
     } else {
@@ -570,7 +536,6 @@ fn matches_filters(
     matches_users(&spec.users, ctx)
 }
 
-/// 解析宿主机「文档」目录（Windows 通过 `SHGetKnownFolderPath(FOLDERID_Documents)` 兼容 OneDrive / 盘符重定向）。
 #[cfg(target_os = "windows")]
 fn resolve_host_documents_dir(home_dir: &Path) -> PathBuf {
     use std::ffi::OsString;
@@ -584,7 +549,6 @@ fn resolve_host_documents_dir(home_dir: &Path) -> PathBuf {
         data4: [u8; 8],
     }
 
-    // FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
     const FOLDERID_DOCUMENTS: Guid = Guid {
         data1: 0xFDD3_9AD0,
         data2: 0x238F,
@@ -634,7 +598,6 @@ fn resolve_host_documents_dir(home_dir: &Path) -> PathBuf {
     home_dir.join("Documents")
 }
 
-/// 解析非 Windows 宿主机默认「文档」目录。
 #[cfg(not(target_os = "windows"))]
 fn resolve_host_documents_dir(home_dir: &Path) -> PathBuf {
     home_dir.join("Documents")
@@ -797,7 +760,6 @@ fn build_managed_task(
     })
 }
 
-/// 展开 `${VAR}` 与 `%VAR%` 两种变量占位符，支持嵌套展开并限制最大递归深度。
 pub fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> Result<String, CoreError> {
     const MAX_DEPTH: usize = 8;
     let mut current = input.to_string();
@@ -824,7 +786,6 @@ fn expand_once(input: &str, vars: &BTreeMap<String, String>) -> String {
     let mut i = 0;
 
     while i < chars.len() {
-        // 识别 `${VAR}` 语法
         if chars[i] == '$'
             && i + 1 < chars.len()
             && chars[i + 1] == '{'
@@ -837,7 +798,6 @@ fn expand_once(input: &str, vars: &BTreeMap<String, String>) -> String {
                 continue;
             }
         }
-        // 识别 `%VAR%` 语法（兼容 Windows 路径习惯）
         if chars[i] == '%'
             && let Some(end) = chars[i + 1..].iter().position(|&c| c == '%')
             && end > 0
@@ -860,13 +820,11 @@ fn lookup_var<'a>(key: &str, vars: &'a BTreeMap<String, String>) -> Option<&'a s
     if let Some(v) = vars.get(key) {
         return Some(v.as_str());
     }
-    // 兼容 Windows 环境变量大小写不敏感习惯
     vars.iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.as_str())
 }
 
-/// 解析简明时长字符串（支持 `ms`、`s`、`m` 后缀）。
 pub fn parse_duration_ms(raw: &str) -> Result<u64, CoreError> {
     let trimmed = raw.trim();
     if let Some(num) = trimmed.strip_suffix("ms") {
@@ -896,7 +854,6 @@ pub fn parse_duration_ms(raw: &str) -> Result<u64, CoreError> {
     })
 }
 
-/// 按 Kahn 算法对任务依赖图进行稳定拓扑排序，并检测未知依赖或环依赖。
 pub fn topological_sort(tasks: Vec<ManagedTask>) -> Result<Vec<ManagedTask>, CoreError> {
     let mut index_by_name: HashMap<String, usize> = HashMap::with_capacity(tasks.len());
     for (idx, task) in tasks.iter().enumerate() {
@@ -1034,7 +991,6 @@ profiles = ["dev"]
 
         assert!(loaded.runtime.strict_elevated_acl);
         assert_eq!(loaded.tasks.len(), 2);
-        // 拓扑排序应确保前置依赖 example-daemon 排在 example-client 之前
         assert_eq!(loaded.tasks[0].name, "example-daemon");
         assert_eq!(loaded.tasks[1].name, "example-client");
         assert_eq!(loaded.tasks[0].command, "/opt/apps/daemon");
@@ -1152,7 +1108,6 @@ ignore = ["Temp"]
         )
         .expect("write config.toml");
 
-        // 仅在 Linux + dev profile 生效的分片
         fs::write(
             tmp.path().join("config.d/10-linux.toml"),
             r#"
@@ -1177,7 +1132,6 @@ helper = "/opt/dev/bin/helper"
         )
         .expect("write linux fragment");
 
-        // 仅在 Windows 生效的分片（在 Linux 上必须被过滤）
         fs::write(
             tmp.path().join("config.d/20-windows.toml"),
             r#"
@@ -1342,14 +1296,12 @@ users = ["bob"]
         )
         .expect("write config.toml");
 
-        // Windows 下忽略大小写：alice 命中 ["Alice"]，空 users 保留，bob-only 过滤
         let mut win_ctx = test_ctx(tmp.path(), PlatformKind::Windows, "pc1");
         win_ctx.username = String::from("alice");
         let win_loaded = load_from_dir(&win_ctx).expect("load windows config");
         let win_names: Vec<&str> = win_loaded.tasks.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(win_names, vec!["all-users", "alice-exact"]);
 
-        // Unix 下区分大小写：alice 不命中 ["Alice"]
         let mut unix_lower_ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
         unix_lower_ctx.username = String::from("alice");
         let unix_lower_loaded = load_from_dir(&unix_lower_ctx).expect("load unix lower config");
@@ -1360,7 +1312,6 @@ users = ["bob"]
             .collect();
         assert_eq!(unix_lower_names, vec!["all-users"]);
 
-        // Unix 下区分大小写：Alice 精确命中 ["Alice"]
         let mut unix_exact_ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
         unix_exact_ctx.username = String::from("Alice");
         let unix_exact_loaded = load_from_dir(&unix_exact_ctx).expect("load unix exact config");
@@ -1407,7 +1358,6 @@ args = ["${HOST_ONLY}"]
 "#,
         )
         .expect("write host config.d");
-        // 根目录 local.toml 仅覆盖 PORT，保留宿主 local.toml 的其余变量
         fs::write(
             tmp.path().join("local.toml"),
             r#"
@@ -1417,7 +1367,6 @@ PORT = "9090"
         )
         .expect("write root local.toml");
 
-        // Windows 下目录名大小写不敏感匹配 Node-Alpha
         let ctx = test_ctx(tmp.path(), PlatformKind::Windows, "node-alpha");
         let loaded = load_from_dir(&ctx).expect("load with host overlay");
 

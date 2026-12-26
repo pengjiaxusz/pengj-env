@@ -1,12 +1,9 @@
-//! 面向 Windows 与 Linux 的平台后端抽象与系统引导计划生成（M3）。
-
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::{PlatformKind, current_platform};
 
-/// 宿主操作系统后端暴露的能力声明。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BackendCapabilities {
     pub platform: PlatformKind,
@@ -15,14 +12,12 @@ pub struct BackendCapabilities {
     pub supports_elevated_broker: bool,
 }
 
-/// 平台标准目录集合（配置目录与状态/日志目录）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformPaths {
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
 }
 
-/// 引导安装产出的单个系统单元或注册步骤描述（便于 `--dry-run` 审阅与 CI 断言）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BootstrapArtifact {
     pub name: String,
@@ -30,7 +25,6 @@ pub struct BootstrapArtifact {
     pub content_or_command: String,
 }
 
-/// 当前平台完整的系统引导安装/卸载计划。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BootstrapPlan {
     pub platform: PlatformKind,
@@ -38,22 +32,16 @@ pub struct BootstrapPlan {
     pub uninstall_steps: Vec<BootstrapArtifact>,
 }
 
-/// 按目标操作系统实现的抽象宿主平台适配器。
 pub trait PlatformBackend {
-    /// 便于人类阅读的后端标识（如 `windows-scm-and-agent` 或 `linux-systemd`）。
     fn name(&self) -> &'static str;
 
-    /// 返回当前平台后端支持的静态能力集合。
     fn capabilities(&self) -> BackendCapabilities;
 
-    /// 解析当前平台的默认配置与状态目录。
     fn default_paths(&self) -> PlatformPaths;
 
-    /// 为给定可执行文件路径生成平台原生的开机引导安装/卸载计划。
     fn bootstrap_plan(&self, binary_path: &Path) -> BootstrapPlan;
 }
 
-/// 当前编译目标对应的宿主平台后端。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostBackend;
 
@@ -100,7 +88,6 @@ impl PlatformBackend for HostBackend {
     }
 }
 
-/// 按目标平台解析标准配置目录与日志/状态目录（支持 `PENGJ_ENV_DIR` 覆盖配置目录）。
 pub fn resolve_default_paths(platform: PlatformKind) -> PlatformPaths {
     let env_override = std::env::var("PENGJ_ENV_DIR")
         .ok()
@@ -142,7 +129,6 @@ pub fn resolve_default_paths(platform: PlatformKind) -> PlatformPaths {
     }
 }
 
-/// 按目标平台解析系统级服务默认配置目录与状态目录。
 pub fn resolve_system_paths(platform: PlatformKind) -> PlatformPaths {
     match platform {
         PlatformKind::Windows => {
@@ -159,7 +145,6 @@ pub fn resolve_system_paths(platform: PlatformKind) -> PlatformPaths {
     }
 }
 
-/// 生成指定平台的系统服务与用户代理引导计划（无副作用，可跨平台全量测试）。
 pub fn build_bootstrap_plan(platform: PlatformKind, binary_path: &Path) -> BootstrapPlan {
     let bin = binary_path.display();
     match platform {

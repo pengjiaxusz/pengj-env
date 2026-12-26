@@ -1,14 +1,8 @@
-//! `pengj-env-ui` 内置 7 语种（`en-US` / `zh-CN` / `zh-TW` / `ja-JP` / `ko-KR` / `de-DE` / `fr-FR`）本地化文案表。
-//!
-//! 词条单一真相源位于 `crates/pengj-env-ui/locales/*.toml`，由 `build.rs` 调用
-//! `unbound-i18n-codegen` 在编译期校验 7 语种完整性与占位符对齐，并生成至 `OUT_DIR`。
-
 use unbound_i18n::Locale;
 use unbound_ui::settings::LocalizedText;
 
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
-/// 将词典字段映射为覆盖全部 7 个内置语种的 [`LocalizedText`]。
 #[must_use]
 pub fn localized_text(select: fn(&PengjEnvStrings) -> &'static str) -> LocalizedText {
     let en = PengjEnvStrings::for_locale(Locale::EnUs);
@@ -22,7 +16,6 @@ pub fn localized_text(select: fn(&PengjEnvStrings) -> &'static str) -> Localized
     text
 }
 
-/// 收集跨全部 7 个内置语种去重后的设置搜索关键词。
 #[must_use]
 pub fn localized_keywords(
     base: &[&str],
@@ -100,9 +93,7 @@ mod tests {
             ("banner_action_dismiss", |s| s.banner_action_dismiss),
         ];
 
-        // 简繁字形天然相同的词条（如“取消”、“立即更新”）。
         let shared_sc_tc_keys = ["banner_action_cancel", "banner_action_update"];
-        // 德语与法语中与英语同形的专有词（如“Offline”、“Online”、“service”）。
         let shared_en_de_keys = ["status_offline", "status_online"];
         let shared_en_fr_keys = ["kw_service"];
 
@@ -140,7 +131,6 @@ mod tests {
             }
         }
 
-        // 带占位符的格式化词条覆盖全部 7 语种并保持简繁隔离。
         let detail_en = en.fmt_control_plane_status_detail("Connected", "Offline", "dev");
         let detail_cn = zh_cn.fmt_control_plane_status_detail("Connected", "Offline", "dev");
         let detail_tw = zh_tw.fmt_control_plane_status_detail("Connected", "Offline", "dev");
@@ -171,7 +161,6 @@ mod tests {
             }
         }
 
-        // 验证 LocalizedText 完整填充 7 语种映射。
         let title = localized_text(|s| s.settings_module_title);
         for locale in Locale::ALL {
             let resolved = title.resolve(locale);

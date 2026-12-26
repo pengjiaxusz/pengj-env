@@ -1,10 +1,3 @@
-//! 任务日志页（Compact 密度）。
-//!
-//! 包含：
-//! - 任务直达信息头卡片（`NODE_LOG_HEADER`）；
-//! - 常驻关键字搜索输入框（`NODE_LOG_SEARCH`，由 `window.rs` 路由键盘文本输入与退格）；
-//! - `TerminalViewDesc`（`NODE_LOG_TERMINAL = 5001`）等宽日志查看器（支持 ANSI 着色与 `\r` 原地覆写）。
-
 use std::sync::Arc;
 
 use unbound_ui::canvas::UiCanvas;
@@ -41,7 +34,6 @@ fn log_task_options(state: &UiState) -> (Vec<String>, Option<usize>) {
     (options, selected_idx)
 }
 
-/// 绘制任务日志工作区（Compact 密度，含任务直达 `SelectDesc`、可见搜索框与终端查看器）。
 pub fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_>) {
     let s = strings_for(state);
     let lines = state.filtered_logs();
@@ -71,7 +63,6 @@ pub fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_
         &SettingsCardState::default(),
     );
 
-    // 标准 SelectDesc 任务直达下拉选择器（Gap #5）
     let select_rect = log_task_select_rect(header_rect);
     let (options, selected_idx) = log_task_options(state);
     let select_desc = SelectDesc::new(select_rect, options)
@@ -90,7 +81,6 @@ pub fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_
         &select_state,
     );
 
-    // 常驻关键字搜索输入框（直接展示当前查询词或占位提示，键盘输入直连 state.log_query）
     let search_y = header_rect.origin.y + header_rect.size.y + ROW_GAP;
     let search_h = 40.0;
     let search_rect = Rect::new(
@@ -153,7 +143,6 @@ pub fn draw_logs_page(state: &UiState, body_rect: Rect, canvas: &mut UiCanvas<'_
     );
 }
 
-/// 计算日志页与绘制同源的交互热区（任务直达下拉展开/选定、搜索清空）。
 #[must_use]
 pub fn compute_logs_hit_targets(state: &UiState, body_rect: Rect) -> Vec<HitTarget> {
     let mut targets = Vec::new();
@@ -165,7 +154,6 @@ pub fn compute_logs_hit_targets(state: &UiState, body_rect: Rect) -> Vec<HitTarg
     );
     let select_rect = log_task_select_rect(header_rect);
 
-    // 若任务下拉已展开，优先登记下拉项热区（覆盖在搜索框之上）
     if state.log_task_select_open {
         let (options, _) = log_task_options(state);
         for (idx, name) in options.into_iter().enumerate() {

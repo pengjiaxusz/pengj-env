@@ -1,12 +1,3 @@
-//! 声明式用户级 Dotfiles 增量对账引擎（`DotfileSync`，ADR-0009）。
-//!
-//! 负责将 `config.d/*.toml` 中的 `[[dotfiles]]` 声明与宿主机用户目录进行三方状态对账：
-//! - 严格限定在 User 作用域运行，受管清单持久化于 `<user_state_dir>/dotfiles-manifest.json`；
-//! - 支持 `symlink`（默认，适合纯静态手工维护文件）与 `copy`（适合会被应用原子重写的文件）两种模式；
-//! - 通过记录上次落盘时的 `source_hash` 与 `target_hash` 实现三方对账，绝不在无 `--force` 时
-//!   静默覆盖本机新改配置（`LocalModified` / `Conflict`），并提供 `collect` 命令将本机改动回写进配置仓；
-//! - 所有文件系统副作用收口在 [`DotfileStore`] trait 边界之后，支持跨平台 CI 零副作用确定性测试（ADR-0005）。
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,24 +7,18 @@ use serde::{Deserialize, Serialize};
 use crate::config::expand_vars;
 use crate::{CoreError, PlatformKind, current_platform};
 
-/// 受管清单文件名（存放于当前用户的 `state_dir` 下，绝不跨用户混用）。
 pub const DOTFILES_MANIFEST_FILENAME: &str = "dotfiles-manifest.json";
-/// 受管清单格式版本号。
 const MANIFEST_VERSION: u32 = 1;
 
-/// 单个受管配置文件的落盘同步模式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DotfileMode {
-    /// 符号链接指向配置仓源文件（默认，原地编辑即生效，无需 `re-add`）。
     #[default]
     Symlink,
-    /// 按内容拷贝落盘并由三方哈希对账保护（适合会被应用原子重写的配置文件）。
     Copy,
 }
 
 impl DotfileMode {
-    /// 返回小写模式名称。
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -43,24 +28,17 @@ impl DotfileMode {
     }
 }
 
-/// 合并并过滤后的单条受管 Dotfile 声明（尚未展开 `${VAR}` 路径）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotfileSpec {
-    /// 条目唯一标识（缺省时取规范化 `source` 路径）。
     pub id: String,
-    /// 配置仓内的源文件路径（相对 `config_dir` 或绝对路径）。
     pub source: String,
-    /// 宿主机目标文件路径（支持 `${HOME}` / `${DOCUMENTS}` / `${APPDATA}` 等变量）。
     pub target: String,
-    /// 同步模式（`symlink` 或 `copy`）。
     #[serde(default)]
     pub mode: DotfileMode,
-    /// 若为 `true`，当目标父目录不存在时静默跳过而非自动建目录。
     #[serde(default)]
     pub when_parent_exists: bool,
 }
 
-/// 聚合后的生效 `[dotfiles]` 配置集合。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DotfilesConfig {
@@ -68,27 +46,22 @@ pub struct DotfilesConfig {
 }
 
 impl DotfilesConfig {
-    /// 判断是否未声明任何受管配置文件。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
 
-/// 单条受管文件的持久化对账记录（用于三方哈希判定）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedDotfileRecord {
     pub id: String,
     pub source: PathBuf,
     pub target: PathBuf,
     pub mode: DotfileMode,
-    /// 上次同步或回流时源文件的 SHA-256 十六进制摘要。
     pub source_hash: String,
-    /// 上次同步或回流时目标文件的 SHA-256 十六进制摘要。
     pub target_hash: String,
 }
 
-/// 持久化于用户 `state_dir` 下的受管文件清单。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotfileManifest {
     pub version: u32,
@@ -104,56 +77,39 @@ impl Default for DotfileManifest {
     }
 }
 
-/// 宿主机目标路径当前探测到的实体状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetState {
-    /// 目标路径不存在。
     Missing,
-    /// 目标为普通文件（携带原始字节与 SHA-256 摘要）。
-    File { bytes: Vec<u8>, hash: String },
-    /// 目标为符号链接（携带链接目标路径与可读目标内容摘要）。
+    File {
+        bytes: Vec<u8>,
+        hash: String,
+    },
     Symlink {
         link_target: PathBuf,
         target_hash: Option<String>,
     },
-    /// 目标为目录（拒绝覆盖目录）。
     Directory,
 }
 
-/// 单个受管条目的对账动作分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DotfileActionKind {
-    /// 已完全一致，无需变更。
     Keep,
-    /// 目标不存在，新建软链或拷贝。
     Create,
-    /// 源已更新且目标未在本地被改写，安全快进更新。
     Update,
-    /// 目标已存在且内容与源完全一致，直接纳管进清单而不改磁盘。
     Adopt,
-    /// 目标已存在但未纳管且内容不同，先备份 `.bak` 再落盘。
     BackupAndWrite,
-    /// 拷贝模式下源未变而本机目标被修改，默认保护不覆盖（建议 `collect` 或 `--force`）。
     LocalModified,
-    /// 拷贝模式下源与目标同时偏离上次基线，默认保护不覆盖（需人工核对或 `--force`）。
     Conflict,
-    /// 软链模式下目标被替换为普通文件或指向其他路径的链接，默认保护不覆盖（需 `--force`）。
     SymlinkReplaced,
-    /// 配置启用 `when_parent_exists` 且父目录不存在，按预期跳过。
     SkipMissingParent,
-    /// 配置仓源文件缺失，跳过并报错提示。
     MissingSource,
-    /// 目标路径是目录，无法覆盖。
     TargetIsDirectory,
-    /// 已从配置移除且开启 `--prune`，目标未被本地改动，安全清理。
     Prune,
-    /// 已从配置移除且开启 `--prune`，但目标在本地被修改过，默认拒绝删除。
     PruneSkippedModified,
 }
 
 impl DotfileActionKind {
-    /// 返回简短状态标签。
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -173,7 +129,6 @@ impl DotfileActionKind {
         }
     }
 
-    /// 判断该状态是否属于需要用户关注的漂移或冲突。
     #[must_use]
     pub const fn is_attention_needed(self) -> bool {
         matches!(
@@ -188,7 +143,6 @@ impl DotfileActionKind {
     }
 }
 
-/// 单条受管文件的对账计划或执行结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotfileAction {
     pub id: String,
@@ -201,14 +155,12 @@ pub struct DotfileAction {
     pub applied: bool,
 }
 
-/// `plan_dotfiles_sync` 产出的完整对账计划（可直接用于 CLI 展示或 GUI 预览）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotfilesPlan {
     pub manifest_path: PathBuf,
     pub actions: Vec<DotfileAction>,
 }
 
-/// `apply_dotfiles_sync` 产出的执行报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotfilesSyncReport {
     pub dry_run: bool,
@@ -222,7 +174,6 @@ pub struct DotfilesSyncReport {
     pub conflict_count: usize,
 }
 
-/// `collect_dotfiles` 产出的单条回流结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotfileCollectItem {
     pub id: String,
@@ -232,7 +183,6 @@ pub struct DotfileCollectItem {
     pub reason: String,
 }
 
-/// `collect_dotfiles` 产出的完整回流报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotfilesCollectReport {
     pub dry_run: bool,
@@ -241,42 +191,30 @@ pub struct DotfilesCollectReport {
     pub collected_count: usize,
 }
 
-/// 隔离真实文件系统副作用的平台存储 trait（ADR-0005）。
 pub trait DotfileStore {
-    /// 读取目标路径当前状态（不跟随目标本身软链以识别链接指向）。
     fn inspect_target(&self, path: &Path) -> Result<TargetState, CoreError>;
 
-    /// 读取配置仓源文件内容；不存在时返回 `Ok(None)`。
     fn read_source(&self, path: &Path) -> Result<Option<Vec<u8>>, CoreError>;
 
-    /// 判断路径的父目录当前是否存在。
     fn parent_exists(&self, path: &Path) -> bool;
 
-    /// 写入普通文件（自动建父目录、清除只读属性并尽量原子替换）。
     fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<(), CoreError>;
 
-    /// 创建文件符号链接（自动建父目录，并在需要时替换旧目标）。
     fn create_symlink(&self, link_path: &Path, source_path: &Path) -> Result<(), CoreError>;
 
-    /// 删除受管普通文件或符号链接。
     fn remove_file_or_link(&self, path: &Path) -> Result<(), CoreError>;
 
-    /// 备份既有未纳管文件为 `<path>.bak`（若已存在则递增后缀，绝不覆盖旧备份）。
     fn backup_file(&self, path: &Path) -> Result<PathBuf, CoreError>;
 
-    /// 读取持久化受管清单；不存在时返回空清单。
     fn load_manifest(&self, path: &Path) -> Result<DotfileManifest, CoreError>;
 
-    /// 原子保存受管清单。
     fn save_manifest(&self, path: &Path, manifest: &DotfileManifest) -> Result<(), CoreError>;
 }
 
-/// 面向真实操作系统的默认 [`DotfileStore`] 实现。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemDotfileStore;
 
 impl SystemDotfileStore {
-    /// 构造默认宿主机存储实例。
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -328,7 +266,6 @@ impl DotfileStore for SystemDotfileStore {
             fs::create_dir_all(parent)?;
         }
 
-        // 若目标原为软链，先移除软链再写新文件，避免穿透写入软链指向的源文件
         if let Ok(meta) = fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 fs::remove_file(path)?;
@@ -345,7 +282,6 @@ impl DotfileStore for SystemDotfileStore {
         let tmp_path = parent.join(format!(".{file_name}.pengj-env.tmp"));
         fs::write(&tmp_path, bytes)?;
         if let Err(err) = fs::rename(&tmp_path, path) {
-            // Windows 上若目标仍存在且 rename 受限，回退为移除后重命名
             if path.exists() {
                 let _ = fs::remove_file(path);
                 fs::rename(&tmp_path, path).map_err(|_| CoreError::Io(err))?;
@@ -433,7 +369,6 @@ impl DotfileStore for SystemDotfileStore {
     }
 }
 
-/// 安全地为只读文件补充当前所有者写权限（Unix 避免 `set_readonly(false)` 放大到全局可写）。
 fn make_file_writable(path: &Path, meta: &fs::Metadata) -> Result<(), CoreError> {
     let mut perms = meta.permissions();
     #[cfg(unix)]
@@ -450,7 +385,6 @@ fn make_file_writable(path: &Path, meta: &fs::Metadata) -> Result<(), CoreError>
     Ok(())
 }
 
-/// 生成不覆盖既有备份文件的 `.bak` 路径。
 fn append_backup_suffix(path: &Path, index: Option<u32>) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     match index {
@@ -460,7 +394,6 @@ fn append_backup_suffix(path: &Path, index: Option<u32>) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 规范化展开后的单条配置路径。
 struct ResolvedEntry {
     id: String,
     source: PathBuf,
@@ -469,7 +402,6 @@ struct ResolvedEntry {
     when_parent_exists: bool,
 }
 
-/// 将单条 [`DotfileSpec`] 展开为绝对源路径与目标路径。
 fn resolve_entry(
     spec: &DotfileSpec,
     expansion_vars: &BTreeMap<String, String>,
@@ -495,7 +427,6 @@ fn resolve_entry(
     })
 }
 
-/// 支持 `~/...` 与 `~\...` 简写展开为 `${HOME}` 下的路径。
 fn expand_leading_tilde(raw: &str, vars: &BTreeMap<String, String>) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
         && let Some(home) = vars.get("HOME")
@@ -505,7 +436,6 @@ fn expand_leading_tilde(raw: &str, vars: &BTreeMap<String, String>) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// 判断软链指向是否等价于期望的源路径（兼容相对软链、Windows `\\?\` 前缀与大小写）。
 fn symlink_points_to(link_path: &Path, link_target: &Path, expected_source: &Path) -> bool {
     let resolved_link = if link_target.is_absolute() {
         link_target.to_path_buf()
@@ -519,7 +449,6 @@ fn symlink_points_to(link_path: &Path, link_target: &Path, expected_source: &Pat
         return true;
     }
 
-    // 若磁盘上两侧均可 canonicalize，再做一次权威比对
     match (
         fs::canonicalize(&resolved_link),
         fs::canonicalize(expected_source),
@@ -529,7 +458,6 @@ fn symlink_points_to(link_path: &Path, link_target: &Path, expected_source: &Pat
     }
 }
 
-/// 规范化路径字符串用于跨平台等价比较。
 fn normalize_path_for_compare(path: &Path) -> String {
     let mut s = path.to_string_lossy().into_owned();
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
@@ -546,7 +474,6 @@ fn normalize_path_for_compare(path: &Path) -> String {
     }
 }
 
-/// 计算对账计划（无任何磁盘写入，支持 `status` 与 `sync --dry-run` 复用）。
 pub fn plan_dotfiles_sync(
     config: &DotfilesConfig,
     expansion_vars: &BTreeMap<String, String>,
@@ -610,7 +537,6 @@ pub fn plan_dotfiles_sync(
         });
     }
 
-    // 处理已从配置中移除的旧受管条目
     if prune {
         for (id, rec) in &manifest.entries {
             if active_ids.contains(id) {
@@ -680,7 +606,6 @@ pub fn plan_dotfiles_sync(
     })
 }
 
-/// 对单个条目执行三方哈希分类判定。
 fn classify_entry(
     entry: &ResolvedEntry,
     source_hash: &str,
@@ -830,13 +755,10 @@ fn classify_entry(
                                 )
                             }
                         }
-                        (false, false) => {
-                            // 理论上 hash != source_hash 时不会走到此分支，保守按冲突处理
-                            (
-                                DotfileActionKind::Conflict,
-                                String::from("target differs from source; manual review required"),
-                            )
-                        }
+                        (false, false) => (
+                            DotfileActionKind::Conflict,
+                            String::from("target differs from source; manual review required"),
+                        ),
                     }
                 } else {
                     (
@@ -849,7 +771,6 @@ fn classify_entry(
     }
 }
 
-/// 执行声明式 Dotfiles 增量同步（支持 `--dry-run` / `--force` / `--prune`）。
 #[allow(clippy::too_many_arguments)]
 pub fn apply_dotfiles_sync(
     config: &DotfilesConfig,
@@ -883,7 +804,6 @@ pub fn apply_dotfiles_sync(
         match action.kind {
             DotfileActionKind::Keep => {
                 kept_count += 1;
-                // 若磁盘已是正确 symlink 但清单尚未记录，顺手补齐清单
                 if !dry_run
                     && !manifest.entries.contains_key(&action.id)
                     && let Some(bytes) = store.read_source(&action.source)?
@@ -1010,7 +930,6 @@ pub fn apply_dotfiles_sync(
     })
 }
 
-/// 将本机目标文件的改动回流写回配置仓（适用于 `copy` 模式或被软件替换为普通文件的条目）。
 pub fn collect_dotfiles(
     config: &DotfilesConfig,
     expansion_vars: &BTreeMap<String, String>,
@@ -1129,7 +1048,6 @@ pub fn collect_dotfiles(
     })
 }
 
-/// 纯 Rust 零依赖 SHA-256 摘要（FIPS 180-4），返回 64 位小写十六进制字符串。
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -1263,7 +1181,6 @@ mod tests {
         };
         let store = SystemDotfileStore::new();
 
-        // 1. 首次同步：Create
         let first = apply_dotfiles_sync(
             &cfg, &vars, &cfg_dir, &state_dir, false, false, false, &store,
         )
@@ -1275,7 +1192,6 @@ mod tests {
             r#"{"fontSize": 12}"#
         );
 
-        // 2. 再次同步：Keep
         let second = apply_dotfiles_sync(
             &cfg, &vars, &cfg_dir, &state_dir, false, false, false, &store,
         )
@@ -1283,7 +1199,6 @@ mod tests {
         assert_eq!(second.kept_count, 1);
         assert_eq!(second.actions[0].kind, DotfileActionKind::Keep);
 
-        // 3. 源更新而本机未改：安全快进 Update
         fs::write(&source, r#"{"fontSize": 13}"#).expect("update source");
         let third = apply_dotfiles_sync(
             &cfg, &vars, &cfg_dir, &state_dir, false, false, false, &store,
@@ -1296,7 +1211,6 @@ mod tests {
             r#"{"fontSize": 13}"#
         );
 
-        // 4. 本机被软件改写而源未变：必须保护为 LocalModified，绝不覆盖
         fs::write(&target, r#"{"fontSize": 16}"#).expect("local edit");
         let fourth = apply_dotfiles_sync(
             &cfg, &vars, &cfg_dir, &state_dir, false, false, false, &store,
@@ -1309,7 +1223,6 @@ mod tests {
             r#"{"fontSize": 16}"#
         );
 
-        // 5. collect 回流：把本机改动写回配置仓并刷新 manifest
         let collected = collect_dotfiles(
             &cfg,
             &vars,
@@ -1326,14 +1239,12 @@ mod tests {
             r#"{"fontSize": 16}"#
         );
 
-        // 6. 回流后再次同步：Keep
         let fifth = apply_dotfiles_sync(
             &cfg, &vars, &cfg_dir, &state_dir, false, false, false, &store,
         )
         .expect("fifth sync");
         assert_eq!(fifth.kept_count, 1);
 
-        // 7. 两侧同时改动：Conflict，加 --force 才备份并覆盖
         fs::write(&source, r#"{"fontSize": 18}"#).expect("src edit");
         fs::write(&target, r#"{"fontSize": 20}"#).expect("tgt edit");
         let conflict = apply_dotfiles_sync(
@@ -1417,7 +1328,6 @@ mod tests {
                 .is_symlink()
         );
 
-        // 从配置移除后开启 --prune，安全移除受管软链
         let empty = DotfilesConfig::default();
         let pruned = apply_dotfiles_sync(
             &empty, &vars, &cfg_dir, &state_dir, false, false, true, &store,

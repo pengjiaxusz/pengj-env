@@ -1,9 +1,3 @@
-//! GitHub 配置仓库同步引擎（绑定、安全拉取、校验推送与状态探测）。
-//!
-//! 遵循 ADR-0005，所有外部 `git` 命令调用统一收口在 [`CommandExecutor`] trait 边界之后，
-//! 并在拉取远端更新前通过临时 staging 目录结合当前本机 `local.toml` 执行完整的
-//! [`load_from_dir`] 校验，防止错误提交通过热重载破坏运行中的系统服务。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,14 +7,10 @@ use crate::CoreError;
 use crate::bootstrap::{CommandExecutor, CommandInvocation};
 use crate::config::{LoadContext, load_from_dir};
 
-/// 默认远端名称。
 const DEFAULT_REMOTE: &str = "origin";
-/// 默认配置仓库分支。
 pub const DEFAULT_REPO_BRANCH: &str = "main";
-/// 默认提交信息。
 pub const DEFAULT_PUSH_COMMIT_MESSAGE: &str = "chore(config): sync pengj-env configuration";
 
-/// 本机配置目录当前的 Git 仓库同步状态快照。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoStatusReport {
     pub config_dir: PathBuf,
@@ -36,7 +26,6 @@ pub struct RepoStatusReport {
     pub summary: String,
 }
 
-/// 单次仓库绑定、拉取或推送操作的执行与预演报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoSyncReport {
     pub action: String,
@@ -51,7 +40,6 @@ pub struct RepoSyncReport {
     pub summary: String,
 }
 
-/// 规范化 GitHub 简写（`owner/repo`）或完整 Git URL，并拒绝携带明文凭据的链接。
 pub fn normalize_repo_url(raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -60,7 +48,6 @@ pub fn normalize_repo_url(raw: &str) -> Result<String, CoreError> {
         )));
     }
 
-    // 严禁在持久化 remote URL 中内嵌明文账号密码或 Token
     if let Some(after_scheme) = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
@@ -84,7 +71,6 @@ pub fn normalize_repo_url(raw: &str) -> Result<String, CoreError> {
         return Ok(trimmed.to_owned());
     }
 
-    // 支持直接传入本地路径（主要用于测试或内网裸仓库）
     if Path::new(trimmed).exists()
         || trimmed.starts_with('/')
         || trimmed.starts_with("./")
@@ -94,7 +80,6 @@ pub fn normalize_repo_url(raw: &str) -> Result<String, CoreError> {
         return Ok(trimmed.to_owned());
     }
 
-    // 识别 `owner/repo` 简写并自动补全为 GitHub HTTPS 地址
     let mut parts = trimmed.split('/');
     let owner = parts.next().unwrap_or_default();
     let repo = parts.next().unwrap_or_default();
@@ -120,7 +105,6 @@ fn is_valid_slug_segment(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// 探测指定配置目录的 Git 同步状态与 `local.toml` 忽略状态。
 pub fn query_repo_status(config_dir: &Path, executor: &dyn CommandExecutor) -> RepoStatusReport {
     let local_toml_exists = config_dir.join("local.toml").exists();
     if !config_dir.join(".git").exists() {
@@ -177,7 +161,6 @@ pub fn query_repo_status(config_dir: &Path, executor: &dyn CommandExecutor) -> R
     }
 }
 
-/// 将指定配置目录绑定到目标 GitHub/Git 配置仓库，并在切换前执行临时目录配置校验。
 pub fn bind_repo(
     config_dir: &Path,
     slug_or_url: &str,
@@ -277,7 +260,6 @@ pub fn bind_repo(
     })
 }
 
-/// 从远端安全拉取配置更新：先在临时 staging 目录结合当前 `local.toml` 校验通过，再快进合并。
 pub fn pull_repo(
     config_dir: &Path,
     dry_run: bool,
@@ -318,7 +300,6 @@ pub fn pull_repo(
     })
     .unwrap_or_default();
 
-    // 无论是否 dry-run，均先在临时目录结合本机 local.toml 校验目标提交
     let validated_tasks = validate_ref_in_staging(config_dir, &upstream_ref, executor)?;
 
     if dry_run {
@@ -379,7 +360,6 @@ pub fn pull_repo(
     })
 }
 
-/// 校验当前配置并通过 Git 提交推送共享配置变更（禁止提交 `local.toml`）。
 pub fn push_repo(
     config_dir: &Path,
     message: &str,
@@ -409,7 +389,6 @@ pub fn push_repo(
     let status_out = run_git(config_dir, &["status", "--porcelain=v1", "-b"], executor)?;
     let (ahead, _behind, dirty_files) = parse_porcelain_status(&status_out);
 
-    // 安全守卫：拒绝将 local.toml 纳入版本控制
     if dirty_files
         .iter()
         .any(|f| f.eq_ignore_ascii_case("local.toml"))
@@ -488,7 +467,6 @@ pub fn push_repo(
     })
 }
 
-/// 在临时目录检出目标 Git 引用并复制当前 `local.toml`，执行完整的配置加载与变量展开校验。
 fn validate_ref_in_staging(
     config_dir: &Path,
     git_ref: &str,
@@ -501,7 +479,6 @@ fn validate_ref_in_staging(
     let dir_str = config_dir.to_string_lossy().into_owned();
     let stage_str = stage_path.to_string_lossy().into_owned();
 
-    // 先解析目标引用的精确提交哈希，再在临时仓库按 SHA 检出，兼容尚无本地分支的初次绑定场景
     let target_sha = run_git_trim(config_dir, &["rev-parse", git_ref], executor)
         .ok_or_else(|| CoreError::Process(format!("failed to resolve git ref `{git_ref}`")))?;
     let _ = stage_str;
@@ -529,7 +506,6 @@ fn validate_ref_in_staging(
         stage_path.to_path_buf(),
         stage_path.to_path_buf(),
     ))?;
-    // 检查展开结果中是否残留未解析的 `${...}` 变量占位符
     for task in &loaded.tasks {
         if task.command.contains("${") {
             return Err(CoreError::Process(format!(
@@ -550,7 +526,6 @@ fn validate_ref_in_staging(
     Ok(loaded.tasks.len())
 }
 
-/// 幂等登记 Git `safe.directory`，避免 Windows `LocalSystem` 与普通用户跨身份操作报 dubious ownership。
 fn ensure_git_safe_directory(config_dir: &Path, executor: &dyn CommandExecutor) {
     let normalized = config_dir.to_string_lossy().replace('\\', "/");
     let check_sys =
@@ -567,7 +542,6 @@ fn ensure_git_safe_directory(config_dir: &Path, executor: &dyn CommandExecutor) 
     if executor.run(&add_sys).is_ok() {
         return;
     }
-    // 非管理员环境降级到 --global
     let check_global =
         CommandInvocation::new("git", ["config", "--global", "--get-all", "safe.directory"]);
     if let Ok(out) = executor.run(&check_global)
@@ -601,7 +575,6 @@ fn run_git_trim(dir: &Path, args: &[&str], executor: &dyn CommandExecutor) -> Op
         .filter(|s| !s.is_empty())
 }
 
-/// 解析 `git status --porcelain=v1 -b` 输出，提取 ahead/behind 计数与变更文件列表。
 fn parse_porcelain_status(output: &str) -> (u32, u32, Vec<String>) {
     let mut ahead = 0u32;
     let mut behind = 0u32;
@@ -676,7 +649,6 @@ mod tests {
     #[test]
     fn local_bare_repo_bind_pull_reject_bad_and_push_end_to_end() {
         let exec = SystemCommandExecutor;
-        // 若测试环境缺少 git，则直接跳过
         if exec
             .run(&CommandInvocation::new("git", ["--version"]))
             .is_err()
@@ -739,7 +711,6 @@ mod tests {
         ))
         .unwrap();
 
-        // 预先写入本机 local.toml
         fs::create_dir_all(&host_cfg).unwrap();
         fs::write(host_cfg.join("local.toml"), "[vars]\nDEMO_BIN = \"echo\"\n").unwrap();
 
@@ -752,7 +723,6 @@ mod tests {
         assert!(st.local_toml_ignored);
         assert!(st.dirty_files.is_empty());
 
-        // 远端推送破坏性未展开变量，pull 必须在 staging 阶段拦截且不污染工作区
         fs::write(
             seed.join("config.d/demo.toml"),
             "[[tasks]]\nname = \"demo\"\ncommand = \"${MISSING_VAR}\"\nkind = \"oneshot_script\"\n",
@@ -770,7 +740,6 @@ mod tests {
         .unwrap();
         assert!(pull_repo(&host_cfg, false, &exec).is_err());
 
-        // 远端修复配置后，pull 应校验通过并快进
         fs::write(
             seed.join("config.d/demo.toml"),
             "[[tasks]]\nname = \"demo\"\ncommand = \"${DEMO_BIN}\"\nargs = [\"ok\"]\nkind = \"oneshot_script\"\n",
@@ -790,7 +759,6 @@ mod tests {
         assert_eq!(pulled.validated_tasks, 1);
         assert!(pulled.changed_files.iter().any(|f| f.contains("demo.toml")));
 
-        // 配置本机 git 作者后测试 push
         exec.run(&CommandInvocation::new(
             "git",
             [

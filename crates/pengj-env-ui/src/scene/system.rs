@@ -1,11 +1,3 @@
-//! 系统诊断与更新页（Spacious 卡片密度）。
-//!
-//! - `DescriptionsDesc` 展示宿主平台、能力矩阵与双端 IPC 端点；
-//! - 诊断信息摘要一键复制卡片（Gap #19）；
-//! - `Service` 离线态排查引导与独立事件/错误历史（Gap #17）；
-//! - 统一系统页与设置页的自更新状态展示与受管只读指引（Gap #18）；
-//! - 全部面向用户文案通过 `strings_for(state)` 从 7 语种 TOML 读取，支持 `scroll_y` 垂直滚动。
-
 use unbound_ui::canvas::UiCanvas;
 use unbound_ui::icons::FluentIcon;
 use unbound_ui::math::Rect;
@@ -25,7 +17,6 @@ use crate::scene::{
 use crate::state::UiState;
 use crate::updater::unified_update_status_summary;
 
-/// 绘制 `System & Updates` 视图（含诊断摘要复制、Service 离线引导/历史与统一更新状态）。
 pub fn draw_system_page(
     state: &UiState,
     body_rect: Rect,
@@ -75,7 +66,6 @@ pub fn draw_system_page(
 
     canvas.push_clip(rest_rect);
 
-    // 1. 诊断信息摘要一键复制卡片（Gap #19）
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         let rect = Rect::new(rest_rect.origin.x, y, width, INFO_ROW_HEIGHT);
         let card = SettingsCardDesc::new(rect, s.system_copy_diagnostics)
@@ -96,7 +86,6 @@ pub fn draw_system_page(
     node_idx += 1;
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 2. Service 独离线态排查引导（当全局离线横幅已显示时不再重复发声，遵循单一发声层原则）
     if !state.service_online() && !state.offline_fallback {
         let h = BANNER_HEIGHT + 12.0;
         if y + h >= top && y <= bottom {
@@ -115,7 +104,6 @@ pub fn draw_system_page(
         y += h + ROW_GAP;
     }
 
-    // 3. 统一更新状态卡片与受管只读指引（Gap #18）
     let channel = format!("{:?}", state.settings.builtin().updates.channel);
     let unified_summary = unified_update_status_summary(
         &doc.version,
@@ -219,7 +207,6 @@ pub fn draw_system_page(
         y += INFO_ROW_HEIGHT + ROW_GAP;
     }
 
-    // 4. Service 独立事件与错误历史（Gap #17）
     if !state.service_feedback_history.is_empty() {
         let items: Vec<SettingsExpanderItem> = state
             .service_feedback_history
@@ -265,7 +252,6 @@ pub fn draw_system_page(
     canvas.pop_clip();
 }
 
-/// 计算 `System & Updates` 视图内与绘制同源的交互热区（诊断信息复制、检查更新）。
 #[must_use]
 pub fn compute_system_hit_targets(
     state: &UiState,
@@ -285,7 +271,6 @@ pub fn compute_system_hit_targets(
     let mut y = rest_y - scroll_y.max(0.0);
     let mut targets = Vec::new();
 
-    // 1. 诊断信息摘要一键复制卡片
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         targets.push(HitTarget {
             rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
@@ -294,12 +279,10 @@ pub fn compute_system_hit_targets(
     }
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 2. Service 独离线态排查引导（与绘制保持同源偏移）
     if !state.service_online() && !state.offline_fallback {
         y += BANNER_HEIGHT + 12.0 + ROW_GAP;
     }
 
-    // 3. 统一更新状态卡片
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         targets.push(HitTarget {
             rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),

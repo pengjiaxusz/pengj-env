@@ -1,9 +1,3 @@
-//! 基于 `unbound-ui` 高层入口与异步后台线程的原生桌面窗口宿主。
-//!
-//! 全部 IPC 状态拉取、日志读取、控制命令、开机引导与自更新均在独立后台线程异步执行，
-//! 仅在数据就绪时通过 `WakeHandle::wake()` 唤醒 `FramePacer` 重绘；
-//! 并在 `poll_updates` 中推进 `NavigationShell::tick_now()` 弹簧动效实现丝滑侧栏折叠。
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -61,23 +55,19 @@ use crate::state::{
 };
 use crate::updater::{BannerActionOutcome, PengjEnvUpdater, open_external_url};
 
-/// 将文本写入操作系统剪贴板。
 fn copy_to_system_clipboard(text: &str) -> Result<(), String> {
     let mut clipboard = SystemClipboard::new();
     clipboard.write_text(text).map_err(|err| err.to_string())
 }
 
-/// 桌面端模块化设置持久化文件名（位于 `pengj-env` 配置目录下）。
 pub const UI_SETTINGS_FILE_NAME: &str = "ui-settings.json";
 
-/// 原生窗口宿主启动参数。
 #[derive(Debug, Clone)]
 pub struct WindowHostConfig {
     pub title: String,
     pub width: u32,
     pub height: u32,
     pub refresh_interval: Duration,
-    /// 可选 UI 设置 JSON 文件路径；为 `None` 时默认落盘至 `pengj-env` 配置目录下的 `ui-settings.json`。
     pub settings_path: Option<PathBuf>,
 }
 
@@ -93,7 +83,6 @@ impl Default for WindowHostConfig {
     }
 }
 
-/// 将设置系统的后景材质偏好与透明开关映射为 `AppConfig::backdrop`。
 #[must_use]
 pub const fn resolve_backdrop_preference(
     kind: BackdropPreference,
@@ -105,7 +94,6 @@ pub const fn resolve_backdrop_preference(
     kind
 }
 
-/// 后台工作线程发回 UI 线程的非阻塞增量更新。
 enum WorkerUpdate {
     StatusAndLogs {
         status: Box<AggregatedStatus>,
@@ -127,7 +115,6 @@ enum WorkerUpdate {
     LegacyYamlPreview(Result<String, String>),
 }
 
-/// UI 线程发往后台工作线程的异步指令。
 enum WorkerCommand {
     FetchLogs {
         task: String,
@@ -199,13 +186,11 @@ enum WorkerCommand {
     },
 }
 
-/// 构造 `pengj-env` 专属多分辨率应用图标（同时用于任务栏、标题栏与启动画面）。
 #[must_use]
 pub fn load_app_icon() -> Option<AppIcon> {
     AppIcon::from_png_frames(&[crate::icon::ICON_256_PNG, crate::icon::ICON_32_PNG]).ok()
 }
 
-/// 实现 `unbound_ui::UnboundApp` 的桌面客户端应用。
 pub struct PengjEnvDesktopApp<C: ControlPlaneClient + 'static> {
     client: Arc<C>,
     state: UiState,
@@ -237,12 +222,10 @@ impl<C: ControlPlaneClient + 'static> Drop for PengjEnvDesktopApp<C> {
 }
 
 impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
-    /// 构建桌面客户端应用；真实 IPC 轮询将在后台线程非阻塞运行。
     pub fn new(client: C, state: UiState, refresh_interval: Duration) -> Self {
         Self::with_settings_store(client, state, refresh_interval, None)
     }
 
-    /// 构建带可选 [`FileSettingsPersistence`] 持久化适配器的桌面客户端应用。
     pub fn with_settings_store(
         client: C,
         state: UiState,
@@ -258,7 +241,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         )
     }
 
-    /// 构建带可选持久化适配器与自定义 [`PengjEnvUpdater`] 的桌面客户端应用（便于测试注入离线后端）。
     pub fn with_settings_store_and_updater(
         client: C,
         mut state: UiState,
@@ -303,17 +285,14 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 返回自应用启动以来的单调毫秒时间戳，供 `NavigationShell` 拖拽守卫使用。
     fn monotonic_now_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// 只读访问统一自更新控制器。
     pub fn updater(&self) -> &PengjEnvUpdater {
         &self.updater
     }
 
-    /// 返回是否已触发应用退出交接请求（供无头测试断言）。
     pub fn exit_requested(&self) -> bool {
         self.exit_requested
     }
@@ -327,35 +306,29 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         let _ = self.updater.on_exit();
     }
 
-    /// 进程级退出前同步收尾：持久化设置、停止后台线程并执行幂等延迟更新交接。
     pub fn on_app_exit(&mut self) {
         self.persist_settings();
         self.stop_worker_and_updater_exit();
     }
 
-    /// 只读访问当前视图状态（便于单元测试）。
     pub fn state(&self) -> &UiState {
         &self.state
     }
 
-    /// 只读访问模块化设置画布视图（便于单元测试与状态检视）。
     pub fn settings_view(&self) -> &PengjEnvSettingsView {
         &self.settings_view
     }
 
-    /// 可变访问模块化设置画布视图。
     pub fn settings_view_mut(&mut self) -> &mut PengjEnvSettingsView {
         &mut self.settings_view
     }
 
-    /// 将运行时已解析的 [`MotionPolicy`] 同步至侧栏 [`NavigationShell`]。
     pub fn sync_motion_policy(&mut self, policy: MotionPolicy) {
         if self.nav_shell.motion_policy() != policy {
             self.nav_shell.set_motion_policy(policy);
         }
     }
 
-    /// 只读访问当前 [`NavigationShell`] 生效的 [`MotionPolicy`]（便于测试断言）。
     #[must_use]
     pub const fn nav_shell_motion_policy(&self) -> MotionPolicy {
         self.nav_shell.motion_policy()
@@ -384,7 +357,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 响应操作系统深浅色主题切换（在 `ThemePreference::System` 下实时生效）。
     pub fn handle_system_theme_changed(&mut self, system_dark: bool, ctx: Option<&mut AppContext>) {
         self.settings_view.apply_system_dark(system_dark);
         let desired = self.settings_view.effective_theme_kind();
@@ -395,7 +367,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页字符输入（全局搜索框 / Hex 颜色输入框）路由至 [`PengjEnvSettingsView`]。
     pub fn handle_settings_text_input(&mut self, ch: char, ctx: Option<&mut AppContext>) {
         if self.state.page == NavPage::Settings {
             self.settings_view.handle_text_input(ch);
@@ -405,7 +376,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页退格键路由至 [`PengjEnvSettingsView`]。
     pub fn handle_settings_backspace(&mut self, ctx: Option<&mut AppContext>) {
         if self.state.page == NavPage::Settings {
             self.settings_view.handle_backspace();
@@ -415,7 +385,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页垂直滚轮增量路由至 [`PengjEnvSettingsView`]。
     pub fn handle_settings_scroll(&mut self, delta_y: f32, ctx: Option<&mut AppContext>) {
         if self.state.page == NavPage::Settings {
             self.settings_view.handle_scroll(delta_y);
@@ -502,7 +471,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 同步后台安装产物桥接器的最新探测/变更状态到设置视图与根状态。
     fn sync_install_artifacts_to_state(&mut self, ctx: Option<&mut AppContext>) {
         let rev = self.install_artifacts.revision();
         if rev != self.install_artifacts_rev {
@@ -519,7 +487,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将设置页点击路由至 [`PengjEnvSettingsView`] 与 [`PengjEnvUpdater`]（兼容旧无头测试入口）。
     pub fn handle_settings_click(
         &mut self,
         _pos: Vec2,
@@ -531,7 +498,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         Vec::new()
     }
 
-    /// 将声明式设置中心节点点击/拖拽事件解码并归约至 [`PengjEnvSettingsView`] 与 [`PengjEnvUpdater`]。
     pub fn handle_settings_node_click(&mut self, node: u64, ctx: &mut RuntimeAppContext) -> bool {
         let config = self.settings_view.build_view_config();
         SettingsActionDecoder::sync_text_inputs(
@@ -592,7 +558,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         true
     }
 
-    /// 同步声明式设置视图内的文本输入框（搜索框、Hex、代理与离线包路径）最新缓冲值。
     pub fn sync_settings_text_inputs(&mut self, ctx: &RuntimeAppContext) -> bool {
         let prev_query = self.settings_view.view_state.search_query.clone();
         let prev_hex = self.settings_view.view_state.hex_input.clone();
@@ -648,7 +613,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
             || self.settings_view.view_state.local_package_sha256_input != prev_local_sha
     }
 
-    /// 在声明式 [`ViewBuilder`] 中挂载统一设置中心（占据外层紧凑导航轨右侧全出血区域）。
     pub fn render_declarative_settings(&mut self, view: &mut ViewBuilder<'_>, content_rect: Rect) {
         if self.state.page != NavPage::Settings {
             return;
@@ -740,7 +704,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 处理声明式模态确认框、任务详情抽屉、聚合告警弹窗与业务弹窗上的按钮/遮罩点击事件。
     pub fn handle_declarative_node_click(&mut self, node: u64) -> bool {
         match node {
             NODE_CONFIRM_CANCEL => {
@@ -870,7 +833,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 统一处理 `Esc` 按键：按 Z 序无损关闭确认框、详情抽屉、聚合告警弹窗或业务弹窗。
     pub fn handle_escape_key(&mut self) -> bool {
         if self.state.pending_confirm.is_some() {
             reduce(&mut self.state, UiAction::CancelConfirm);
@@ -899,7 +861,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         false
     }
 
-    /// 在 `repo_bind_modal` 打开时响应 `Tab` 键，在 `target` 与 `branch` 输入框间切换焦点。
     pub fn handle_modal_tab(&mut self) -> bool {
         if let Some(modal) = &self.state.repo_bind_modal {
             let next = match modal.focused_field {
@@ -912,7 +873,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         false
     }
 
-    /// 将字符输入路由至当前激活的业务弹窗文本字段（旧 YAML 导入 / Repo Bind / Repo Push）。
     pub fn handle_modal_text_input(&mut self, text: &str) -> bool {
         let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
         if filtered.is_empty() {
@@ -955,7 +915,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         false
     }
 
-    /// 将退格键路由至当前激活的业务弹窗文本字段。
     pub fn handle_modal_backspace(&mut self) -> bool {
         if let Some(modal) = self.state.legacy_yaml_modal.clone() {
             if modal.input.is_empty() {
@@ -1010,7 +969,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         false
     }
 
-    /// 在日志页且无浮层时将字符输入路由至关键字搜索框（`Gap #4`）。
     pub fn handle_logs_text_input(&mut self, text: &str) -> bool {
         if self.state.page != NavPage::Logs
             || self.state.pending_confirm.is_some()
@@ -1029,7 +987,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         true
     }
 
-    /// 在日志页且无浮层时处理退格键删除搜索框末尾字符。
     pub fn handle_logs_backspace(&mut self) -> bool {
         if self.state.page != NavPage::Logs
             || self.state.pending_confirm.is_some()
@@ -1045,7 +1002,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         true
     }
 
-    /// 更新主内容区垂直滚动偏移（支持 120+ 条目顺滑滚动，避免硬截断）。
     pub fn scroll_content_by(&mut self, delta_y: f32) -> bool {
         if self.state.page == NavPage::Settings
             || self.state.pending_confirm.is_some()
@@ -1063,7 +1019,6 @@ impl<C: ControlPlaneClient + 'static> PengjEnvDesktopApp<C> {
         }
     }
 
-    /// 将内容区命中的交互动作派发至状态机与异步工作线程。
     pub fn handle_hit_action(&mut self, action: HitAction, ctx: Option<&mut AppContext>) {
         match action {
             HitAction::Navigate(page) => {
@@ -1929,17 +1884,13 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
         }
         self.sync_updater_to_state(Some(ctx));
         self.sync_install_artifacts_to_state(Some(ctx));
-        // 同步操作系统强调色至模块化设置视图。
         if self.settings_view.system_accent != ctx.system_accent() {
             self.settings_view.apply_system_accent(ctx.system_accent());
             ctx.invalidate();
         }
-        // 捕获操作系统深浅色切换（RunnerHost 在 System 模式下更新 ctx.theme），
-        // 同步刷新 system_dark 并按当前 ThemePreference 施加目标主题。
         if ctx.theme() != self.last_applied_theme {
             self.handle_system_theme_changed(ctx.theme() == ThemeKind::Dark, Some(ctx));
         }
-        // 持续推进 NavigationShell 侧栏折叠与指示条弹簧动画，收敛后自动恢复零重绘。
         if self.nav_shell.tick_now() {
             ctx.request_animation_frame();
         }
@@ -2044,7 +1995,6 @@ impl<C: ControlPlaneClient + 'static> UnboundApp for PengjEnvDesktopApp<C> {
     }
 }
 
-/// 启动原生跨平台窗口（默认 Mica 云母、正式自绘标题栏、专属图标与启动画面）。
 pub fn run_windowed<C: ControlPlaneClient + 'static>(
     client: C,
     initial_state: UiState,
@@ -2066,8 +2016,6 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
         width: config.width,
         height: config.height,
         initial_theme: initial_state.theme.resolve(true),
-        // 宿主始终保持 System 监听以接收平台 ThemeChanged 事件，
-        // 由 PengjEnvDesktopApp 按用户 ThemePreference 精确裁决最终生效主题。
         theme_preference: ThemePreference::System,
         backdrop,
         icon: load_app_icon(),
@@ -2100,15 +2048,12 @@ pub fn run_windowed<C: ControlPlaneClient + 'static>(
     .map_err(|err| err.to_string())
 }
 
-/// 将 [`PengjEnvDesktopApp`] 通过 [`FacadeAppAdapter`] 挂载至声明式 [`Application`] 运行时，
-/// 在设置页直接叠加 `ViewBuilder::settings_system` 统一声明式设置中心。
 pub struct PengjEnvApplication<C: ControlPlaneClient + 'static> {
     facade: FacadeAppAdapter<PengjEnvDesktopApp<C>>,
     last_content_rect: Rect,
 }
 
 impl<C: ControlPlaneClient + 'static> PengjEnvApplication<C> {
-    /// 构建声明式桌面应用外壳。
     #[must_use]
     pub fn new(config: AppConfig, app: PengjEnvDesktopApp<C>) -> Self {
         Self {
@@ -2545,7 +2490,6 @@ mod tests {
         app.handle_hit_action(HitAction::Navigate(NavPage::Logs), None);
         assert_eq!(app.state().page, NavPage::Logs);
 
-        // 默认 ThemePreference::System -> Light -> Dark -> System
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::Light);
         assert_eq!(
@@ -2566,7 +2510,6 @@ mod tests {
             None,
         );
 
-        // 二次确认防误触：首次点击仅进入 pending_confirm，不立即派发 shutdown
         app.handle_hit_action(
             HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
             None,
@@ -2596,7 +2539,6 @@ mod tests {
         assert!(calls.iter().any(|c| c == "launch_elevated:example-daemon"));
         assert!(calls.iter().any(|c| c == "shutdown:User"));
 
-        // 覆盖 Env 与 Shims 页面导航、预览、扫描与二次确认同步
         app.handle_hit_action(HitAction::Navigate(NavPage::Env), None);
         app.handle_hit_action(HitAction::SetEnvScope(EnvScope::User), None);
         app.handle_hit_action(
@@ -2652,7 +2594,6 @@ mod tests {
             Some(store),
         );
 
-        // 三态切换：System -> Light -> Dark -> System，每次均实时落盘 ui-settings.json
         assert_eq!(app.state().theme, ThemePreference::System);
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::Light);
@@ -2668,18 +2609,15 @@ mod tests {
             ThemePreference::Dark
         );
 
-        // 固定 Dark 模式下，系统切换为浅色不应改变有效主题
         app.handle_system_theme_changed(false, None);
         assert_eq!(app.settings_view().effective_theme_kind(), ThemeKind::Dark);
 
-        // 切回 System 模式后立即跟随最新记录的 system_dark=false（Light）
         app.handle_hit_action(HitAction::ToggleTheme, None);
         assert_eq!(app.state().theme, ThemePreference::System);
         assert_eq!(app.settings_view().effective_theme_kind(), ThemeKind::Light);
         app.handle_system_theme_changed(true, None);
         assert_eq!(app.settings_view().effective_theme_kind(), ThemeKind::Dark);
 
-        // 导航至 Settings 页并验证文本输入（搜索）、退格与滚轮路由
         app.handle_hit_action(HitAction::Navigate(NavPage::Settings), None);
         assert_eq!(app.state().page, NavPage::Settings);
         app.handle_settings_text_input('m', None);
@@ -2689,7 +2627,6 @@ mod tests {
         assert_eq!(app.settings_view().view_state.search_query, "m");
         app.handle_settings_scroll(48.0, None);
 
-        // 验证后景材质映射
         assert_eq!(
             resolve_backdrop_preference(BackdropPreference::Mica, true),
             BackdropPreference::Mica
@@ -2809,7 +2746,6 @@ mod tests {
             updater,
         );
 
-        // 1. NavPage::System 工具栏不再保留旧 3 按钮，收敛为 Check Updates + Update Settings + Agent/Service 控制
         let mut system_state = app.state().clone();
         system_state.page = NavPage::System;
         let buttons = crate::scene::compute_page_toolbar_buttons(
@@ -2823,7 +2759,6 @@ mod tests {
         assert!(!labels.contains(&"Dry-Run Update"));
         assert!(!labels.contains(&"Self Update"));
 
-        // 2. 点击 OpenUpdateSettings 应跳转到 Settings -> Updates 模块
         app.handle_hit_action(HitAction::OpenUpdateSettings, None);
         assert_eq!(app.state().page, NavPage::Settings);
         assert_eq!(
@@ -2831,7 +2766,6 @@ mod tests {
             SettingsModuleId::Builtin(BuiltinSettingsModule::Updates)
         );
 
-        // 3. 模拟 Network 连通性测试事件通过 UpdateSettingsBridge 回写至 SettingsViewState
         let mut settings = clone_settings_store(&app.settings_view().state);
         let mut view_state = app.settings_view().view_state.clone();
         let _ = app.updater.handle_settings_event(
@@ -2849,7 +2783,6 @@ mod tests {
                 .is_some_and(|s| s.contains("Reachable"))
         );
 
-        // 4. 触发检查更新后等待后台线程收敛并同步到横幅状态（离线 stub 会进入 Failed 横幅与 Error 徽标）
         app.handle_hit_action(HitAction::CheckUpdate, None);
         thread::sleep(Duration::from_millis(120));
         app.sync_updater_to_state(None);
@@ -2859,7 +2792,6 @@ mod tests {
         ));
         assert_eq!(app.state().update_badge, UpdateStatusBadgeState::Failed);
 
-        // 5. 关闭横幅后当前会话隐藏，但徽标保持可见
         app.handle_hit_action(HitAction::UpdateBanner(UpdateBannerAction::Dismiss), None);
         assert_eq!(app.state().update_banner, None);
         assert_eq!(app.state().update_badge, UpdateStatusBadgeState::Failed);
@@ -2881,7 +2813,6 @@ mod tests {
         let store = FileSettingsPersistence::new(&settings_path);
         let pipeline = MigrationPipeline::default();
 
-        // 1. 持久化四分类动效配置并通过 FileSettingsPersistence 回读
         let mut persisted = SettingsStore::new();
         let mut view_state = SettingsViewState::new();
         let mut motion = MotionSettings {
@@ -2906,7 +2837,6 @@ mod tests {
             store_motion_settings(&persisted)
         );
 
-        // 2. 启动 PengjEnvApplication 并验证 init 经 apply_motion_settings 同步至 Runtime 与 NavigationShell
         let expected = store_motion_settings(&persisted).resolve_policy(false);
         let state = UiState {
             settings: loaded,
@@ -2932,7 +2862,6 @@ mod tests {
         assert!(!policy.category(MotionCategory::Scrolling).enabled);
         assert!(!policy.category(MotionCategory::Decorative).enabled);
 
-        // 3. 验证统一 SettingsStore JSON 反序列化 anim_scrolling=false 并经 init 闭环同步
         let v1_path = tmp.path().join("v1-motion-settings.json");
         std::fs::write(
             &v1_path,
@@ -2972,7 +2901,6 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        // Esc 应按优先级关闭确认弹窗、任务详情抽屉与聚合告警弹窗。
         app.handle_hit_action(
             HitAction::RequestConfirm(ConfirmAction::ShutdownAgent),
             None,
@@ -2997,14 +2925,12 @@ mod tests {
         assert!(app.handle_escape_key());
         assert!(!app.state().aggregated_alerts_open);
 
-        // 日志页搜索输入与退格。
         app.handle_hit_action(HitAction::Navigate(NavPage::Logs), None);
         assert!(app.handle_logs_text_input("err"));
         assert_eq!(app.state().log_query, "err");
         assert!(app.handle_logs_backspace());
         assert_eq!(app.state().log_query, "er");
 
-        // 滚动偏移更新并在切换页面时复位。
         assert!(app.scroll_content_by(64.0));
         assert!(app.content_scroll_y > 0.0);
         app.handle_hit_action(HitAction::Navigate(NavPage::Tasks), None);
@@ -3040,7 +2966,6 @@ mod tests {
 
         let mut app = PengjEnvDesktopApp::new(MockClient::new(), state, Duration::from_secs(10));
 
-        // 1. 窄窗 780x720 下左侧导航栏应自动收折至紧凑轨（<= 48px）。
         let narrow_rect = Rect::new(0.0, 0.0, 780.0, 720.0);
         sync_navigation_shell_for_width(&mut app.nav_shell, &app.state, narrow_rect.size.x);
         let narrow_layout = app.nav_shell.sync_bounds(narrow_rect);
@@ -3051,7 +2976,6 @@ mod tests {
         );
         assert!(!app.nav_shell.is_pane_open());
 
-        // 2. Settings 页外层导航栏收折且 content_rect.origin.x 留出紧凑轨宽度。
         let wide_rect = Rect::new(0.0, 0.0, 1120.0, 720.0);
         app.handle_hit_action(HitAction::Navigate(NavPage::Settings), None);
         sync_navigation_shell_for_width(&mut app.nav_shell, &app.state, wide_rect.size.x);
@@ -3062,7 +2986,6 @@ mod tests {
             settings_layout.content_rect.origin.x
         );
 
-        // 3. 切回 Tasks 并模拟点击 Details 按钮热区 -> 打开右侧详情抽屉 -> 按 Esc 关闭。
         app.handle_hit_action(HitAction::Navigate(NavPage::Tasks), None);
         sync_navigation_shell_for_width(&mut app.nav_shell, &app.state, wide_rect.size.x);
         let tasks_nav = app.nav_shell.sync_bounds(wide_rect);

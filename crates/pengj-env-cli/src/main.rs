@@ -1,5 +1,3 @@
-//! `pengj-env` 跨 Windows 与 Linux 的统一命令行与运行时入口。
-
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -53,10 +51,8 @@ use pengj_env_core::updater::{
 };
 use pengj_env_core::{PlatformKind, current_platform};
 
-/// 常驻 Agent/Service 主循环的单步调度间隔。
 const AGENT_STEP_INTERVAL: Duration = Duration::from_millis(50);
 
-/// 支持的一级子命令及其参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Help,
@@ -236,7 +232,6 @@ enum Command {
     Doctor,
 }
 
-/// 解析命令行参数为内部子命令结构。
 fn parse_command(args: &[&str]) -> Result<Command, String> {
     let Some(&head) = args.first() else {
         return Ok(Command::Help);
@@ -327,7 +322,6 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
     }
 }
 
-/// 解析 `pengj-env cred <set|remove|list>` 子命令参数。
 fn parse_cred_subcommand(args: &[&str]) -> Result<Command, String> {
     let Some(&sub) = args.first() else {
         return Err(String::from(
@@ -423,7 +417,6 @@ fn parse_cred_subcommand(args: &[&str]) -> Result<Command, String> {
     }
 }
 
-/// 读取账户密码（支持 `--password-stdin` 管道输入或 Windows 交互终端隐藏回显输入）。
 fn read_account_password(account: &str, password_stdin: bool) -> Result<String, String> {
     use std::io::{self, BufRead, Write};
 
@@ -503,7 +496,6 @@ fn read_windows_password_no_echo() -> Result<String, String> {
     Ok(line)
 }
 
-/// 解析 `pengj-env repo <status|bind|pull|push>` 子命令参数。
 fn parse_repo_subcommand(args: &[&str]) -> Result<Command, String> {
     let Some(&sub) = args.first() else {
         return Err(String::from(
@@ -1321,7 +1313,6 @@ fn parse_shims_subcommand(args: &[&str]) -> Result<Command, String> {
     }
 }
 
-/// 解析 `pengj-env dotfiles <status|sync|collect>` 子命令参数。
 fn parse_dotfiles_subcommand(args: &[&str]) -> Result<Command, String> {
     let Some(&sub) = args.first() else {
         return Err(String::from(
@@ -1611,7 +1602,6 @@ fn format_shims_report(report: &ShimSyncReport, json: bool) -> Result<String, St
     ))
 }
 
-/// 返回命令行帮助文案。
 fn usage() -> &'static str {
     "pengj-env - Cross-platform environment orchestrator\n\
      \n\
@@ -1667,7 +1657,6 @@ fn usage() -> &'static str {
        help                                          Print this help message"
 }
 
-/// 向运行中的 Agent 或 Service 发送控制命令并格式化响应。
 fn send_control_command(
     default_scope: &str,
     ipc: Option<String>,
@@ -1683,7 +1672,6 @@ fn send_control_command(
     }
 }
 
-/// 格式化原生开机引导安装/卸载报告（纯文本或 JSON）。
 fn format_bootstrap_report(
     action: &str,
     report: &BootstrapExecutionReport,
@@ -1710,7 +1698,6 @@ fn format_bootstrap_report(
     Ok(lines.join("\n"))
 }
 
-/// 格式化双模式开机引导的当前安装与运行状态（纯文本或 JSON）。
 fn format_bootstrap_status(report: &BootstrapStatusReport, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
@@ -1729,7 +1716,6 @@ fn format_bootstrap_status(report: &BootstrapStatusReport, json: bool) -> Result
     ))
 }
 
-/// 运行 System 作用域常驻服务主循环（可由 Windows SCM 或命令行前台驱动）。
 fn run_service_loop(
     cfg_dir: PathBuf,
     system_dir: Option<PathBuf>,
@@ -1797,7 +1783,6 @@ fn run_service_loop(
     Ok(format!("service stopped gracefully (ipc={bound})"))
 }
 
-/// 执行对应子命令并返回标准输出文本。
 fn execute(command: Command) -> Result<String, String> {
     let backend = HostBackend;
     let caps = backend.capabilities();
@@ -1850,7 +1835,6 @@ fn execute(command: Command) -> Result<String, String> {
                 Ok(_) | Err(_) => {}
             }
 
-            // 本机 Agent 未运行或无法连接时，优雅回退至离线配置视图
             let cfg_dir = config_dir.unwrap_or(paths.config_dir);
             let ctx = LoadContext::from_host(cfg_dir.clone(), paths.state_dir.clone());
             let loaded = load_from_dir(&ctx).map_err(|e| e.to_string())?;
@@ -1954,7 +1938,6 @@ fn execute(command: Command) -> Result<String, String> {
                 Ok(_) | Err(_) => {}
             }
 
-            // 本机 Agent 不可连时，优雅回退至本地日志文件尾部读取
             let base = state_dir.unwrap_or(paths.state_dir);
             let log_path = base.join("logs").join(format!("{task}.log"));
             let content = read_tail_lines(&log_path, lines).map_err(|e| e.to_string())?;
@@ -2464,7 +2447,6 @@ fn execute(command: Command) -> Result<String, String> {
     }
 }
 
-/// 格式化 `pengj-env dotfiles status` 输出。
 fn format_dotfiles_plan(plan: &DotfilesPlan, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(plan).map_err(|e| e.to_string());
@@ -2487,7 +2469,6 @@ fn format_dotfiles_plan(plan: &DotfilesPlan, json: bool) -> Result<String, Strin
     Ok(lines.join("\n"))
 }
 
-/// 格式化 `pengj-env dotfiles sync` 输出。
 fn format_dotfiles_sync_report(report: &DotfilesSyncReport, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
@@ -2518,7 +2499,6 @@ fn format_dotfiles_sync_report(report: &DotfilesSyncReport, json: bool) -> Resul
     Ok(lines.join("\n"))
 }
 
-/// 格式化 `pengj-env dotfiles collect` 输出。
 fn format_dotfiles_collect_report(
     report: &DotfilesCollectReport,
     json: bool,
@@ -2544,7 +2524,6 @@ fn format_dotfiles_collect_report(
     Ok(lines.join("\n"))
 }
 
-/// 格式化 `pengj-env repo status` 输出。
 fn format_repo_status(report: &RepoStatusReport, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
@@ -2564,7 +2543,6 @@ fn format_repo_status(report: &RepoStatusReport, json: bool) -> Result<String, S
     Ok(lines.join("\n"))
 }
 
-/// 格式化 `pengj-env repo bind/pull/push` 输出。
 fn format_repo_sync(report: &RepoSyncReport, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
@@ -2572,7 +2550,6 @@ fn format_repo_sync(report: &RepoSyncReport, json: bool) -> Result<String, Strin
     Ok(report.summary.clone())
 }
 
-/// 按平台查找与 `pengj-env` 同目录的独立桌面二进制 `pengj-env-gui`，找不到时回退 PATH 名称。
 fn resolve_gui_binary(current_exe: Option<&Path>) -> PathBuf {
     let bin_name = if cfg!(target_os = "windows") {
         "pengj-env-gui.exe"
@@ -2590,7 +2567,6 @@ fn resolve_gui_binary(current_exe: Option<&Path>) -> PathBuf {
     PathBuf::from(bin_name)
 }
 
-/// 按需拉起独立桌面二进制 `pengj-env-gui` 并透传全部参数（ADR-0006）。
 fn launch_gui_binary(pass_args: &[String]) -> Result<String, String> {
     let current = env::current_exe().ok();
     let gui_bin = resolve_gui_binary(current.as_deref());
@@ -2616,44 +2592,36 @@ fn launch_gui_binary(pass_args: &[String]) -> Result<String, String> {
     }
 }
 
-/// Windows 标准系统级可执行文件安装目录。
 const WINDOWS_SYSTEM_BIN_DIR: &str = r"C:\ProgramData\pengj-env\bin";
-/// Windows 通过 PowerShell 触发 UAC 提权重启系统服务的命令脚本。
 const WINDOWS_UAC_RESTART_SERVICE_SCRIPT: &str = "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile -NonInteractive -Command Restart-Service -Name pengj-env -Force'";
 
-/// Windows 双安装目录防漂移同步结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MirrorSyncOutcome {
-    /// 非 Windows 或主安装目录不属于标准双安装目录之一。
     NotApplicable,
-    /// 镜像目录不存在，或其中未检测到旧的 `pengj-env.exe`。
-    SkippedMissing { mirror_dir: PathBuf },
-    /// 已将更新后的可执行文件同步到镜像目录。
+    SkippedMissing {
+        mirror_dir: PathBuf,
+    },
     Synced {
         mirror_dir: PathBuf,
         files: Vec<String>,
     },
-    /// 镜像同步失败（例如无权限或文件被占用），不影响已完成的主更新。
-    Failed { mirror_dir: PathBuf, reason: String },
+    Failed {
+        mirror_dir: PathBuf,
+        reason: String,
+    },
 }
 
-/// 系统服务重启结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ServiceRestartOutcome {
-    /// 直接重启成功（无需 UAC）。
     RestartedDirect,
-    /// 直接重启因权限不足失败，已通过 Windows UAC 提权完成重启。
     RestartedElevated,
-    /// 重启失败（含用户取消 UAC 或其他错误）。
     Failed {
         reason: String,
         elevation_attempted: bool,
     },
-    /// 当前平台暂不支持自动重启系统服务，需手动提权重启。
     ManualRequired,
 }
 
-/// 根据当前安装目录与 `%LOCALAPPDATA%` 推导另一处 Windows 标准镜像安装目录。
 fn resolve_windows_mirror_bin_dir(
     primary_install_dir: &Path,
     local_app_data: Option<&str>,
@@ -2683,7 +2651,6 @@ fn resolve_windows_mirror_bin_dir(
     None
 }
 
-/// 使用临时文件与 `.old` 备份替换方式将单个二进制写入镜像目录，避免直接截断覆写。
 fn sync_binary_with_old_backup(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let file_name = dest
@@ -2716,7 +2683,6 @@ fn sync_binary_with_old_backup(src: &Path, dest: &Path) -> Result<(), std::io::E
     Ok(())
 }
 
-/// 在镜像目录已存在且包含旧的 `pengj-env.exe` 时，同步覆写更新后的主/GUI 二进制。
 fn sync_windows_mirror_dir(primary_dir: &Path, mirror_dir: &Path) -> MirrorSyncOutcome {
     let mirror_cli = mirror_dir.join("pengj-env.exe");
     if !mirror_dir.is_dir() || !mirror_cli.is_file() {
@@ -2754,7 +2720,6 @@ fn sync_windows_mirror_dir(primary_dir: &Path, mirror_dir: &Path) -> MirrorSyncO
     }
 }
 
-/// 判断命令错误文本是否表示权限不足或需要提权。
 fn is_access_denied_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     [
@@ -2773,9 +2738,7 @@ fn is_access_denied_error(msg: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Windows 上 IPC 重启失败时，尝试通过 `schtasks.exe /End` 与 `/Run` 兜底重启用户态 Agent。
 fn restart_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
-    // `/End` 在任务未运行时可能返回非零，故忽略其失败并继续执行 `/Run`。
     let _ = executor.run(&CommandInvocation::new(
         "schtasks.exe",
         ["/End", "/TN", WINDOWS_AGENT_TASK_NAME],
@@ -2789,7 +2752,6 @@ fn restart_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<
         .map_err(|err| err.to_string())
 }
 
-/// 在 Windows 上重启系统级 Service：先直接尝试，权限不足时自动发起 UAC 提权重启。
 fn restart_windows_service(executor: &dyn CommandExecutor) -> ServiceRestartOutcome {
     let direct_script = format!("Restart-Service -Name {WINDOWS_SERVICE_NAME} -Force");
     let direct_cmd = CommandInvocation::new(
@@ -2832,7 +2794,6 @@ fn restart_windows_service(executor: &dyn CommandExecutor) -> ServiceRestartOutc
     }
 }
 
-/// 兼容默认宿主依赖的自更新收尾辅助函数。
 #[cfg(test)]
 fn finalize_self_update_output(
     report: &SelfUpdateReport,
@@ -2858,7 +2819,6 @@ fn finalize_self_update_output(
     )
 }
 
-/// 根据自更新报告、镜像目录同步结果与后台运行态生成最终输出与重启回执。
 fn finalize_self_update_output_with_deps(
     report: &SelfUpdateReport,
     restart: bool,
@@ -2916,7 +2876,6 @@ fn finalize_self_update_output_with_deps(
 
     if agent_online {
         if restart {
-            // 优先发送 ShutdownPreserve 保留已运行守护进程；若旧版 Agent 不识别再回退 Shutdown
             let preserve_res = send_ipc_request(agent_endpoint, &IpcRequest::ShutdownPreserve);
             let final_res = match preserve_res {
                 Ok(IpcResponse::Ack { .. }) => preserve_res,
@@ -2961,7 +2920,6 @@ fn finalize_self_update_output_with_deps(
     if service_online {
         if restart {
             let outcome = if platform == PlatformKind::Windows {
-                // 在触发 SCM Restart-Service 前写入 120s TTL 保留标记，避免重启期间误杀常驻守护进程
                 let marker_dir = (platform == current_platform())
                     .then(|| resolve_system_paths(platform).state_dir);
                 if let Some(ref sys_state_dir) = marker_dir {
@@ -3369,11 +3327,9 @@ after = ["example-daemon"]
         .expect("uninstall dry-run succeeds");
         assert!(uninstall_out.contains("uninstall plan (dry-run)"));
 
-        // dry-run 绝不应实际创建单元文件
         assert!(!bootstrap_root.exists());
     }
 
-    /// CLI 与真实 `AgentRuntime` + 本机 IPC 的端到端控制流及离线回退验证。
     #[test]
     fn cli_controls_live_agent_over_ipc_and_falls_back_offline() {
         let tmp = TempDir::new().expect("create temp dir");
@@ -3415,7 +3371,6 @@ kind = "daemon"
             .expect("spawn ipc server");
         let endpoint = server.bound_endpoint().to_string();
 
-        // 实时 status（纯文本与 JSON）
         let live_status = execute(Command::Status {
             config_dir: None,
             ipc: Some(endpoint.clone()),
@@ -3436,7 +3391,6 @@ kind = "daemon"
         assert_eq!(status_val["mode"], "live");
         assert_eq!(status_val["task_count"], 1);
 
-        // 实时 logs
         let live_logs = execute(Command::Logs {
             task: String::from("example-daemon"),
             lines: 2,
@@ -3446,7 +3400,6 @@ kind = "daemon"
         .expect("live logs succeeds");
         assert_eq!(live_logs, "[2][stdout] beta\n[3][stdout] gamma");
 
-        // 实时 reload / stop / restart / shutdown
         let reload_out = execute(Command::Reload {
             ipc: Some(endpoint.clone()),
         })
@@ -3475,7 +3428,6 @@ kind = "daemon"
         assert!(stop.load(Ordering::SeqCst));
         server.join();
 
-        // Agent 退出后，status 应优雅回退至离线配置视图
         let offline_status = execute(Command::Status {
             config_dir: Some(cfg_dir),
             ipc: Some(endpoint),
@@ -3486,7 +3438,6 @@ kind = "daemon"
         assert!(!offline_status.contains("mode=live"));
     }
 
-    /// CLI `launch-elevated` 与真实 `service` 作用域 + `ElevationBroker` 的端到端委托验证。
     #[test]
     fn cli_delegates_elevated_launch_to_live_service_over_ipc() {
         let tmp = TempDir::new().expect("create temp dir");
@@ -3555,7 +3506,6 @@ privilege = "elevated"
             .expect("spawn service ipc server");
         let endpoint = server.bound_endpoint().to_string();
 
-        // 1. system-only 目录声明的提权任务放行并返回 pid
         let launch_ok = execute(Command::LaunchElevated {
             task: String::from("example-admin"),
             ipc: Some(endpoint.clone()),
@@ -3563,7 +3513,6 @@ privilege = "elevated"
         .expect("elevated launch should succeed");
         assert!(launch_ok.contains("launched elevated task `example-admin` pid="));
 
-        // 2. 开启 strict_elevated_acl 时用户目录中的任务必须被拒绝
         let launch_denied = execute(Command::LaunchElevated {
             task: String::from("example-daemon"),
             ipc: Some(endpoint.clone()),
@@ -3571,7 +3520,6 @@ privilege = "elevated"
         .expect_err("user-dir elevated task must be denied under strict acl");
         assert!(launch_denied.contains("elevation_denied"));
 
-        // 3. 优雅关闭服务
         let shutdown_out = execute(Command::Shutdown {
             ipc: Some(endpoint),
         })
@@ -3620,7 +3568,6 @@ privilege = "elevated"
             parse_command(&["check-update", "--json"]),
             Ok(Command::CheckUpdate { json: true })
         );
-        // 默认开启自动重启
         assert_eq!(
             parse_command(&["self", "update"]),
             Ok(Command::SelfUpdate {
@@ -3631,7 +3578,6 @@ privilege = "elevated"
                 ipc: None,
             })
         );
-        // 新增 --no-restart 显式关闭自动重启
         assert_eq!(
             parse_command(&["self", "update", "--no-restart"]),
             Ok(Command::SelfUpdate {
@@ -3642,7 +3588,6 @@ privilege = "elevated"
                 ipc: None,
             })
         );
-        // 兼容旧参数 --restart
         assert_eq!(
             parse_command(&[
                 "self",
@@ -3663,7 +3608,6 @@ privilege = "elevated"
                 ipc: Some(String::from("tcp://127.0.0.1:19999")),
             })
         );
-        // 帮助文本包含 --no-restart 与 --restart
         assert!(usage().contains("--no-restart"));
         assert!(usage().contains("--restart"));
         assert!(parse_command(&["self"]).is_err());
@@ -3705,13 +3649,11 @@ privilege = "elevated"
             dry_run: false,
         };
 
-        // 传入 --no-restart 时不打断在线 Agent，并输出明确回执
         let hint_out = finalize_self_update_output(&report, false, &endpoint, "tcp://127.0.0.1:1");
         assert!(hint_out.contains("agent restart: skipped (--no-restart)"));
         assert!(hint_out.contains("service restart: not running"));
         assert!(!stop.load(Ordering::SeqCst));
 
-        // 开启自动重启时向在线 Agent 发送优雅关闭信号
         let restart_out =
             finalize_self_update_output(&report, true, &endpoint, "tcp://127.0.0.1:1");
         assert!(restart_out.contains("agent restart: restarted running agent"));
@@ -3768,7 +3710,6 @@ privilege = "elevated"
 
     #[test]
     fn windows_mirror_dir_resolution_and_sync_prevent_drift() {
-        // 标准双安装目录互为镜像
         assert_eq!(
             resolve_windows_mirror_bin_dir(
                 Path::new(r"C:\ProgramData\pengj-env\bin"),
@@ -3798,7 +3739,6 @@ privilege = "elevated"
         fs::write(primary.join("pengj-env.exe"), b"new-cli").expect("write new cli");
         fs::write(primary.join("pengj-env-gui.exe"), b"new-gui").expect("write new gui");
 
-        // 镜像目录不存在时跳过
         assert_eq!(
             sync_windows_mirror_dir(&primary, &mirror),
             MirrorSyncOutcome::SkippedMissing {
@@ -3806,7 +3746,6 @@ privilege = "elevated"
             }
         );
 
-        // 镜像目录存在但不含旧的 pengj-env.exe 时跳过
         fs::create_dir_all(&mirror).expect("create mirror");
         assert_eq!(
             sync_windows_mirror_dir(&primary, &mirror),
@@ -3815,7 +3754,6 @@ privilege = "elevated"
             }
         );
 
-        // 镜像目录存在旧的 pengj-env.exe 时同步主/GUI 两个二进制
         fs::write(mirror.join("pengj-env.exe"), b"old-cli").expect("write old cli");
         fs::write(mirror.join("pengj-env-gui.exe"), b"old-gui").expect("write old gui");
         assert_eq!(
@@ -3840,7 +3778,6 @@ privilege = "elevated"
 
     #[test]
     fn windows_service_restart_handles_direct_and_uac_fallback() {
-        // 直接重启成功时不应发起 UAC
         let direct_exec = FakeCommandExecutor::new(vec![Ok(())]);
         assert_eq!(
             restart_windows_service(&direct_exec),
@@ -3848,7 +3785,6 @@ privilege = "elevated"
         );
         assert_eq!(direct_exec.recorded().len(), 1);
 
-        // 权限不足时自动发起 UAC 提权重启并成功
         let uac_ok_exec = FakeCommandExecutor::new(vec![Err("Access is denied"), Ok(())]);
         assert_eq!(
             restart_windows_service(&uac_ok_exec),
@@ -3858,7 +3794,6 @@ privilege = "elevated"
         assert_eq!(calls.len(), 2);
         assert!(calls[1].args.iter().any(|a| a.contains("-Verb RunAs")));
 
-        // 用户取消 UAC 时降级返回失败（标记 elevation_attempted=true）
         let uac_cancel_exec = FakeCommandExecutor::new(vec![
             Err("permission denied"),
             Err("The operation was canceled by the user"),
@@ -3871,7 +3806,6 @@ privilege = "elevated"
             }
         );
 
-        // 非权限类错误直接失败，不弹 UAC
         let other_err_exec = FakeCommandExecutor::new(vec![Err("service does not exist")]);
         assert_eq!(
             restart_windows_service(&other_err_exec),
@@ -3930,7 +3864,6 @@ privilege = "elevated"
                 String::from("pengj-env-gui.exe"),
             ],
         };
-        // 调用顺序：schtasks /End（失败被忽略）、schtasks /Run（成功）、service 直接重启（拒绝）、service UAC（成功）
         let exec = FakeCommandExecutor::new(vec![
             Err("not running"),
             Ok(()),
@@ -4241,7 +4174,6 @@ output_dir = "{}"
         assert!(sync_out.contains("applied=1"));
         assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "v=1\n");
 
-        // 本地修改后，status 必须识别为 local_modified，collect 将其回流进配置仓
         std::fs::write(&target_file, "v=2\n").unwrap();
         let drifted = execute(Command::DotfilesStatus {
             config_dir: Some(cfg_dir.clone()),

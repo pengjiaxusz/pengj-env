@@ -1,11 +1,3 @@
-//! 开机引导（Bootstrap）页（Spacious 卡片分区密度）。
-//!
-//! - 支持 `User` / `System` / `Both` 三模式切换与 4 种动作（`Install` / `Uninstall` / `Start` / `Stop`）
-//!   的独立 Dry-Run 预览展示（Gap #15）；
-//! - 正向操作区（`Install` / `Start`）与高危操作区（`Stop` / `Uninstall`）物理隔离
-//!   （间距 `>= 20px`，高危区附 Warning `AlertDesc` 与防误触提示，Gap #16）；
-//! - 全部面向用户文案通过 `strings_for(state)` 从 7 语种 TOML 读取，支持 `scroll_y` 垂直滚动。
-
 use pengj_env_core::bootstrap::BootstrapMode;
 use unbound_ui::canvas::UiCanvas;
 use unbound_ui::icons::FluentIcon;
@@ -25,7 +17,6 @@ use crate::scene::{
 };
 use crate::state::{ConfirmAction, UiState};
 
-/// 正向操作区与高危操作区之间的物理隔离间距（像素）。
 const DANGER_SECTION_GAP: f32 = 24.0;
 const DANGER_BTN_HEIGHT: f32 = 32.0;
 const DANGER_BTN_GAP: f32 = 10.0;
@@ -135,7 +126,6 @@ fn danger_button_rects(x: f32, y: f32, width: f32) -> (Rect, Rect) {
     (uninstall_rect, stop_rect)
 }
 
-/// 绘制 `Bootstrap` 视图（双分区物理隔离 + 多行 unit 展开防叠压 + 4 动作预览展示 + 垂直滚动）。
 pub fn draw_bootstrap_page(
     state: &UiState,
     body_rect: Rect,
@@ -157,7 +147,6 @@ pub fn draw_bootstrap_page(
         BootstrapMode::Both => s.filter_both,
     };
 
-    // 当前模式卡片
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
         let card = SettingsCardDesc::new(rect, format!("{}: {mode_label}", s.bootstrap_title))
@@ -178,7 +167,6 @@ pub fn draw_bootstrap_page(
     node_idx += 1;
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 在线/已安装状态卡片
     if let Some(st) = &state.bootstrap_status {
         let user_status = match (st.user.installed, st.user.running) {
             (true, true) => s.filter_running,
@@ -223,7 +211,6 @@ pub fn draw_bootstrap_page(
         }
     }
 
-    // 分区一：正向标准操作（Install / Start）
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
         let card = SettingsCardDesc::new(rect, s.bootstrap_section_safe)
@@ -241,7 +228,6 @@ pub fn draw_bootstrap_page(
     node_idx += 1;
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 4 动作 Dry-Run 预览结果（多行自动以 SettingsExpanderDesc 逐行渲染，杜绝叠压与溢出）
     if let Some(preview) = &state.bootstrap_preview {
         let mode_tag = if preview.dry_run {
             s.action_preview
@@ -289,10 +275,8 @@ pub fn draw_bootstrap_page(
         }
     }
 
-    // 物理隔离间距（>= 20px）
     y += DANGER_SECTION_GAP;
 
-    // 分区二：高危操作区（Stop / Uninstall，物理隔离于页面底部，走统一模态二次确认）
     let warn_h = BANNER_HEIGHT + 16.0;
     if y + warn_h >= top && y <= bottom {
         let rect = Rect::new(body_rect.origin.x, y, width, warn_h);
@@ -341,7 +325,6 @@ pub fn draw_bootstrap_page(
     canvas.pop_clip();
 }
 
-/// 计算 `Bootstrap` 视图内与绘制同源的交互热区（含底部 Danger Zone 的 Uninstall / Stop）。
 #[must_use]
 pub fn compute_bootstrap_hit_targets(
     state: &UiState,
@@ -354,7 +337,6 @@ pub fn compute_bootstrap_hit_targets(
     let mut y = body_rect.origin.y - scroll_y.max(0.0);
     let mut targets = Vec::new();
 
-    // 当前模式卡片
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         targets.push(HitTarget {
             rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
@@ -365,12 +347,10 @@ pub fn compute_bootstrap_hit_targets(
     }
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 在线/已安装状态卡片（User / System）
     if state.bootstrap_status.is_some() {
         y += (INFO_ROW_HEIGHT + ROW_GAP) * 2.0;
     }
 
-    // 分区一：正向标准操作（Install / Start）预览卡片
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         targets.push(HitTarget {
             rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
@@ -381,7 +361,6 @@ pub fn compute_bootstrap_hit_targets(
     }
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 步骤/预览行动态高度推进（与绘制严格同源）
     if let Some(preview) = &state.bootstrap_preview {
         for (idx, line) in preview.lines.iter().enumerate() {
             let title = format!("{} #{}", preview.action, idx + 1);
@@ -395,7 +374,6 @@ pub fn compute_bootstrap_hit_targets(
         }
     }
 
-    // 分区二：底部高危操作区按钮热区
     y += DANGER_SECTION_GAP + BANNER_HEIGHT + 16.0 + ROW_GAP;
     if y + DANGER_BTN_HEIGHT >= top && y <= bottom {
         let (uninstall_rect, stop_rect) = danger_button_rects(body_rect.origin.x, y, width);

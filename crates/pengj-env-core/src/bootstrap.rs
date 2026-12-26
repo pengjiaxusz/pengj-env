@@ -1,12 +1,3 @@
-//! Windows 与 Linux 原生双模式开机引导安装、卸载、状态探测与手动启停执行器。
-//!
-//! 遵循 ADR-0005，将外部系统命令调用收口在 [`CommandExecutor`] trait 边界之后，
-//! 使 Linux `systemd`（`--user` / system）与 Windows `schtasks.exe` / `sc.exe` 命令编排
-//! 均可在无真机与无管理员权限的 CI 环境中确定性验证。
-//!
-//! 设计约束：安装操作仅注册开机引导项（并配置无超时限制与故障自恢复），
-//! **默认不立即启动**，需由用户通过 CLI 或 GUI 显式触发启动。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,46 +6,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CoreError, PlatformKind};
 
-/// Linux 用户态代理的 systemd 单元文件名。
 const LINUX_USER_UNIT_NAME: &str = "pengj-env-agent.service";
-/// Linux 系统态服务的 systemd 单元文件名。
 const LINUX_SYSTEM_UNIT_NAME: &str = "pengj-env.service";
-/// Linux 默认系统态 systemd 单元目录。
 const LINUX_DEFAULT_SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
-/// Windows 用户态计划任务全名。
 pub const WINDOWS_AGENT_TASK_NAME: &str = r"\pengj-env\Agent";
-/// Windows 系统态 SCM 服务名。
 pub const WINDOWS_SERVICE_NAME: &str = "pengj-env";
-/// Windows 用户态计划任务调优脚本（移除默认 72h 限制、允许电池运行并启用崩溃自重启）。
 const WINDOWS_AGENT_TASK_TUNE_SCRIPT: &str = "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Set-ScheduledTask -TaskPath '\\pengj-env\\' -TaskName 'Agent' -Settings $s | Out-Null";
 
-/// 开机引导的目标运行模式（支持用户按需单选或双开）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BootstrapMode {
-    /// 仅用户态：Windows 登录计划任务 / Linux `systemd --user`（免管理员，支持桌面 GUI 应用）。
     #[default]
     User,
-    /// 仅系统态：Windows SCM 系统服务 / Linux `systemd` 系统服务（开机未登录即可运行）。
     System,
-    /// 同时安装或控制用户态与系统态。
     Both,
 }
 
 impl BootstrapMode {
-    /// 是否包含用户态模式。
     #[must_use]
     pub const fn includes_user(self) -> bool {
         matches!(self, Self::User | Self::Both)
     }
 
-    /// 是否包含系统态模式。
     #[must_use]
     pub const fn includes_system(self) -> bool {
         matches!(self, Self::System | Self::Both)
     }
 
-    /// 返回小写模式名称。
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -64,7 +42,6 @@ impl BootstrapMode {
         }
     }
 
-    /// 解析命令行模式参数（`user` / `system` / `both`）。
     pub fn parse_mode(raw: &str) -> Result<Self, String> {
         match raw {
             "user" => Ok(Self::User),
@@ -77,7 +54,6 @@ impl BootstrapMode {
     }
 }
 
-/// 单次外部命令调用描述，用于审计输出、预演报告与测试断言。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandInvocation {
     pub program: String,
@@ -85,7 +61,6 @@ pub struct CommandInvocation {
 }
 
 impl CommandInvocation {
-    /// 构造一条带程序名与参数列表的命令调用描述。
     pub fn new(
         program: impl Into<String>,
         args: impl IntoIterator<Item = impl Into<String>>,
@@ -97,7 +72,6 @@ impl CommandInvocation {
     }
 }
 
-/// 外部命令执行完成后捕获的退出码与标准输出/错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
     pub status_code: i32,
@@ -105,13 +79,10 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
-/// 外部系统命令执行器抽象（ADR-0005）。
 pub trait CommandExecutor: Send + Sync {
-    /// 执行单条外部命令；若进程无法拉起或返回非 0 退出码则返回 [`CoreError::Process`]。
     fn run(&self, cmd: &CommandInvocation) -> Result<CommandOutput, CoreError>;
 }
 
-/// 调用宿主操作系统 [`std::process::Command`] 的真实命令执行器。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandExecutor;
 
@@ -154,26 +125,17 @@ impl CommandExecutor for SystemCommandExecutor {
     }
 }
 
-/// 开机引导安装、卸载与手动启停的执行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapOptions {
-    /// 当前 `pengj-env` 可执行文件的绝对路径。
     pub binary_path: PathBuf,
-    /// 目标开机引导模式（用户态、系统态或双模式）。
     pub mode: BootstrapMode,
-    /// 仅生成预演报告，不写入/删除文件，也不调用外部命令。
     pub dry_run: bool,
-    /// 可选根目录覆盖，主要用于 Linux 单元文件落盘与测试隔离。
     pub root_override: Option<PathBuf>,
-    /// 可选系统服务配置目录（传入后显式写入 Windows `binPath` 与 Linux `ExecStart` 的 `--config`）。
     pub config_dir: Option<PathBuf>,
-    /// 可选系统服务状态目录（传入后显式写入 `--state-dir`）。
     pub state_dir: Option<PathBuf>,
-    /// 可选目标登录用户名（仅在 Windows 用户态 `install` 时生效，传入后通过 PowerShell `Register-ScheduledTask` 注册）。
     pub target_user: Option<String>,
 }
 
-/// 开机引导安装、卸载或启停完成后返回的确定性执行报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BootstrapExecutionReport {
     pub platform: PlatformKind,
@@ -184,7 +146,6 @@ pub struct BootstrapExecutionReport {
     pub commands: Vec<CommandInvocation>,
 }
 
-/// 单个开机引导模式当前的安装与运行状态快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapUnitStatus {
     pub mode: BootstrapMode,
@@ -194,7 +155,6 @@ pub struct BootstrapUnitStatus {
     pub detail: String,
 }
 
-/// 宿主双模式（User 与 System）开机引导的实时状态报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapStatusReport {
     pub platform: PlatformKind,
@@ -202,7 +162,6 @@ pub struct BootstrapStatusReport {
     pub system: BootstrapUnitStatus,
 }
 
-/// 按目标平台执行原生开机引导安装（仅注册开机项，默认不立即启动）。
 pub fn execute_install(
     platform: PlatformKind,
     opts: &BootstrapOptions,
@@ -217,7 +176,6 @@ pub fn execute_install(
     }
 }
 
-/// 按目标平台执行原生开机引导卸载。
 pub fn execute_uninstall(
     platform: PlatformKind,
     opts: &BootstrapOptions,
@@ -232,7 +190,6 @@ pub fn execute_uninstall(
     }
 }
 
-/// 手动开启已注册的开机引导项（计划任务 / 系统服务 / systemd 单元）。
 pub fn execute_start(
     platform: PlatformKind,
     opts: &BootstrapOptions,
@@ -291,7 +248,6 @@ pub fn execute_start(
     })
 }
 
-/// 手动停止运行中的开机引导项（计划任务 / 系统服务 / systemd 单元）。
 pub fn execute_stop(
     platform: PlatformKind,
     opts: &BootstrapOptions,
@@ -350,7 +306,6 @@ pub fn execute_stop(
     })
 }
 
-/// 查询当前宿主双模式（User 与 System）开机引导的安装与运行状态。
 pub fn query_bootstrap_status(
     platform: PlatformKind,
     root_override: Option<&Path>,
@@ -416,7 +371,6 @@ fn query_windows_user_status(executor: &dyn CommandExecutor) -> BootstrapUnitSta
     match executor.run(&cmd) {
         Ok(out) => {
             let lower = out.stdout.to_ascii_lowercase();
-            // 兼容英文 Windows（"Running"）与简体中文 Windows（Unicode 转义保持纯 ASCII 源码）
             let running = lower.contains("running")
                 || out.stdout.contains("\u{6b63}\u{5728}\u{8fd0}\u{884c}");
             let detail = if running {
@@ -501,7 +455,6 @@ fn query_linux_unit_status(
     }
 }
 
-/// 执行 Linux `systemd` 单元安装（仅注册开机自启，不附带 `--now` 立即启动）。
 fn execute_linux_install(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
@@ -561,7 +514,6 @@ fn execute_linux_install(
     })
 }
 
-/// 执行 Linux `systemd` 单元卸载：先停用禁用，再删除已存在单元文件，最后重新加载配置。
 fn execute_linux_uninstall(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
@@ -627,7 +579,6 @@ fn execute_linux_uninstall(
     })
 }
 
-/// 执行 Windows 计划任务与/或 SCM 系统服务注册（仅注册并配置自恢复，默认不立即启动）。
 fn execute_windows_install(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
@@ -643,7 +594,6 @@ fn execute_windows_install(
                 ["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
             ));
         } else {
-            // 使用 Windows 原生无头宿主 conhost.exe --headless，杜绝登录与后台拉起时弹出控制台黑框
             let agent_task_run = format!("conhost.exe --headless \"{bin}\" agent");
             commands.push(CommandInvocation::new(
                 "schtasks.exe",
@@ -720,7 +670,6 @@ fn execute_windows_install(
     })
 }
 
-/// 执行 Windows 计划任务与/或 SCM 系统服务的卸载。
 fn execute_windows_uninstall(
     opts: &BootstrapOptions,
     executor: &dyn CommandExecutor,
@@ -761,7 +710,6 @@ fn execute_windows_uninstall(
     })
 }
 
-/// 解析 Linux 用户态 systemd 单元目标路径。
 fn resolve_linux_user_unit_path(opts: &BootstrapOptions) -> PathBuf {
     if let Some(root) = &opts.root_override {
         return root.join("user").join(LINUX_USER_UNIT_NAME);
@@ -786,7 +734,6 @@ fn resolve_linux_user_unit_path(opts: &BootstrapOptions) -> PathBuf {
         .join(LINUX_USER_UNIT_NAME)
 }
 
-/// 解析 Linux 系统态 systemd 单元目标路径。
 fn resolve_linux_system_unit_path(opts: &BootstrapOptions) -> PathBuf {
     if let Some(root) = &opts.root_override {
         return root.join("system").join(LINUX_SYSTEM_UNIT_NAME);
@@ -795,7 +742,6 @@ fn resolve_linux_system_unit_path(opts: &BootstrapOptions) -> PathBuf {
     PathBuf::from(LINUX_DEFAULT_SYSTEM_UNIT_DIR).join(LINUX_SYSTEM_UNIT_NAME)
 }
 
-/// 生成 Linux 用户态 `pengj-env-agent.service` 单元文件内容。
 fn render_linux_user_unit(binary_path: &Path) -> String {
     let bin = binary_path.display();
     format!(
@@ -803,7 +749,6 @@ fn render_linux_user_unit(binary_path: &Path) -> String {
     )
 }
 
-/// 生成 Linux 系统态 `pengj-env.service` 单元文件内容。
 fn render_linux_system_unit(binary_path: &Path) -> String {
     let bin = binary_path.display();
     format!(
@@ -811,12 +756,10 @@ fn render_linux_system_unit(binary_path: &Path) -> String {
     )
 }
 
-/// 转义 PowerShell 单引号字符串中的单引号字面量。
 fn escape_ps_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-/// 转义 PowerShell 双引号字符串中的特殊字符。
 fn escape_ps_double_quoted(value: &str) -> String {
     value
         .replace('`', "``")
@@ -824,7 +767,6 @@ fn escape_ps_double_quoted(value: &str) -> String {
         .replace('$', "`$")
 }
 
-/// 构造在 Windows 上以指定登录用户身份注册 `\pengj-env\Agent` 计划任务的 PowerShell 脚本。
 fn build_windows_register_task_script(binary_path: &Path, user: &str) -> String {
     let bin = escape_ps_single_quoted(&binary_path.display().to_string());
     let escaped_user = escape_ps_double_quoted(user);
@@ -1029,7 +971,6 @@ mod tests {
         assert_eq!(install_report.platform, PlatformKind::Windows);
         assert_eq!(install_report.commands, expected_install_cmds);
         assert_eq!(install_executor.recorded_commands(), expected_install_cmds);
-        // 确认安装阶段绝不自动启动计划任务或系统服务
         assert!(install_report.commands.iter().all(|cmd| {
             !(cmd.program == "sc.exe" && cmd.args.first().map(String::as_str) == Some("start"))
                 && !(cmd.program == "schtasks.exe"

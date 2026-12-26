@@ -1,8 +1,3 @@
-//! 本机账户凭据文件读写与 Windows 用户态进程启动辅助。
-//!
-//! 将 `run_as` 账户密码以纯文本 UTF-8 存放在 `<state_dir>/credentials/<account>.txt`，
-//! 便于本机管理员直接查看或修改，同时供系统服务在无人登录桌面时拉起目标用户进程。
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,15 +5,12 @@ use std::path::{Path, PathBuf};
 use crate::platform::resolve_system_paths;
 use crate::{CoreError, current_platform};
 
-/// 凭据文件扩展名（纯文本 UTF-8，可直接查看与编辑）。
 const CREDENTIAL_EXT: &str = "txt";
 
-/// 返回指定状态目录下的凭据子目录路径。
 pub fn credentials_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("credentials")
 }
 
-/// 校验并规范化账户名为安全的文件名主干（小写，将 `DOMAIN\user` 转为 `domain__user`）。
 pub fn normalize_account_key(account: &str) -> Result<String, CoreError> {
     let trimmed = account.trim();
     if trimmed.is_empty() {
@@ -56,7 +48,6 @@ pub fn normalize_account_key(account: &str) -> Result<String, CoreError> {
     Ok(normalized)
 }
 
-/// 解析 Windows 账户标识为 `(domain, username)`；无域前缀时域返回 `"."`。
 pub fn parse_windows_account(account: &str) -> Result<(String, String), CoreError> {
     let trimmed = account.trim();
     if trimmed.is_empty() {
@@ -78,13 +69,11 @@ pub fn parse_windows_account(account: &str) -> Result<(String, String), CoreErro
     }
 }
 
-/// 解析指定账户对应的凭据文件路径（`<state_dir>/credentials/<account>.txt`）。
 pub fn credential_file_path(state_dir: &Path, account: &str) -> Result<PathBuf, CoreError> {
     let key = normalize_account_key(account)?;
     Ok(credentials_dir(state_dir).join(format!("{key}.{CREDENTIAL_EXT}")))
 }
 
-/// 将账户密码以纯文本原子写入 `<state_dir>/credentials/<account>.txt`。
 pub fn store_credential(
     state_dir: &Path,
     account: &str,
@@ -100,7 +89,6 @@ pub fn store_credential(
     Ok(path)
 }
 
-/// 从指定状态目录（未命中时回退系统默认状态目录）读取账户纯文本密码。
 pub fn load_credential(state_dir: Option<&Path>, account: &str) -> Result<String, CoreError> {
     let mut candidates = Vec::new();
     if let Some(dir) = state_dir {
@@ -127,7 +115,6 @@ pub fn load_credential(state_dir: Option<&Path>, account: &str) -> Result<String
     )))
 }
 
-/// 删除指定账户的已存凭据文件；若原本存在返回 `Ok(true)`。
 pub fn remove_credential(state_dir: &Path, account: &str) -> Result<bool, CoreError> {
     let path = credential_file_path(state_dir, account)?;
     if !path.exists() {
@@ -137,7 +124,6 @@ pub fn remove_credential(state_dir: &Path, account: &str) -> Result<bool, CoreEr
     Ok(true)
 }
 
-/// 列出指定状态目录下已存放的账户键名列表（按字典序排列）。
 pub fn list_credentials(state_dir: &Path) -> Result<Vec<String>, CoreError> {
     let dir = credentials_dir(state_dir);
     if !dir.is_dir() {
@@ -158,12 +144,10 @@ pub fn list_credentials(state_dir: &Path) -> Result<Vec<String>, CoreError> {
     Ok(accounts)
 }
 
-/// 将字符串编码为以 NUL 结尾的 UTF-16 宽字符数组（供 Win32 API 使用）。
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 按 Windows `CommandLineToArgvW` 规则拼接可执行文件路径与参数为单条命令行字符串。
 pub fn build_windows_command_line(command: &str, args: &[String]) -> String {
     let mut out = quote_windows_arg(command);
     for arg in args {
@@ -208,9 +192,7 @@ fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-/// 解析 Windows 双 NUL 结尾的 UTF-16 环境变量块，合并任务级覆盖项并重新编码。
 pub fn merge_env_block_utf16(base_block: &[u16], overrides: &BTreeMap<String, String>) -> Vec<u16> {
-    // 以小写键名去重（遵循 Windows 环境变量大小写不敏感语义），保留原始大小写键名
     let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
 
     let mut start = 0usize;
@@ -222,7 +204,6 @@ pub fn merge_env_block_utf16(base_block: &[u16], overrides: &BTreeMap<String, St
             break;
         }
         let entry = String::from_utf16_lossy(&base_block[start..start + rel_end]);
-        // 忽略前导 `=C:=...` 驱动器隐藏项外的正常键值拆分
         let split_pos = entry
             .char_indices()
             .skip(usize::from(entry.starts_with('=')))

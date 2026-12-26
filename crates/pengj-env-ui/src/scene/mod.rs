@@ -1,13 +1,3 @@
-//! 桌面客户端交互命中路由与基于 `unbound-ui` / `unbound-widgets` 标准组件的模块化场景绘制器。
-//!
-//! 本模块拆分为独立子模块以便多工单零冲突演进：
-//! - `shell`：Variant A 全局壳层（左侧分组 `NavigationView`、单源离线告警、聚合告警降级条、可关闭反馈条与垂直滚动容器）；
-//! - `modals`：统一模态二次确认框（`StandardAlertDialog`）、聚合告警详情弹窗及为 `#220` 预留的业务弹窗槽位；
-//! - `tasks`：受管任务总览页（Balanced 密度）与右侧只读任务详情抽屉（`ViewBuilder::drawer_right`）；
-//! - `logs`：任务日志页（Compact 密度、常驻搜索框、任务直达、行数切换、复制与清空视图）；
-//! - `settings_view`：模块化设置中心宿主（`ViewBuilder::settings_system`）；
-//! - `env` / `shims` / `config` / `bootstrap` / `system`：五页独立模块（由 `#220` 接管深度重构）。
-
 pub mod bootstrap;
 pub mod config;
 pub mod env;
@@ -58,47 +48,29 @@ pub use shell::{
 };
 pub use tasks::{build_task_detail_rows, draw_task_detail_drawer_declarative};
 
-/// 导航项 ID：Tasks。
 pub const NAV_ID_TASKS: u64 = 1;
-/// 导航项 ID：Logs。
 pub const NAV_ID_LOGS: u64 = 2;
-/// 导航项 ID：Config & Plan。
 pub const NAV_ID_CONFIG: u64 = 3;
-/// 导航项 ID：OS Bootstrap。
 pub const NAV_ID_BOOTSTRAP: u64 = 4;
-/// 导航项 ID：System & Updates。
 pub const NAV_ID_SYSTEM: u64 = 5;
-/// 导航项 ID：Environment Variables。
 pub const NAV_ID_ENV: u64 = 6;
-/// 导航项 ID：App Shims。
 pub const NAV_ID_SHIMS: u64 = 7;
-/// 页脚导航项 ID：三态主题切换（Light -> Dark -> System）。
 pub const NAV_ID_THEME: u64 = 100;
-/// `pengj-env` 自定义设置模块标识（展示环境目录与设置持久化概览）。
 pub const SETTINGS_MODULE_PENGJ_ENV: &str = "pengj-env";
 
-/// 离线只读降级横幅默认英文文案（向后兼容无头检查与锚点常量）。
 pub const OFFLINE_BANNER_TEXT: &str = "Offline read-only mode — Agent and Service are stopped";
 
-/// 离线提示横幅标准高度（对齐 `AlertDesc` 默认高度）。
 pub const BANNER_HEIGHT: f32 = 44.0;
 pub(crate) const BANNER_GAP: f32 = 12.0;
-/// 反馈提示横幅标准高度（对齐 `AlertDesc` 默认高度）。
 pub const FEEDBACK_HEIGHT: f32 = 44.0;
 pub(crate) const FEEDBACK_GAP: f32 = 10.0;
 pub(crate) const RELOAD_WIDTH: f32 = 104.0;
 pub(crate) const RELOAD_HEIGHT: f32 = 32.0;
-/// 工具栏默认高度。
 pub const TOOLBAR_HEIGHT: f32 = 32.0;
-/// 工具栏与内容主体间距。
 pub const TOOLBAR_GAP: f32 = 12.0;
-/// 任务卡片标准行高（对齐 `SettingsCardDesc` 双行默认高度 68px）。
 pub const TASK_ROW_HEIGHT: f32 = SETTINGS_CARD_MIN_HEIGHT;
-/// 信息卡片标准行高（对齐 `SettingsCardDesc` 紧凑/双行默认高度）。
 pub const INFO_ROW_HEIGHT: f32 = SETTINGS_CARD_MIN_HEIGHT;
-/// 紧凑单行信息卡片高度（56px）。
 pub const COMPACT_ROW_HEIGHT: f32 = SETTINGS_CARD_COMPACT_HEIGHT;
-/// 卡片垂直间距。
 pub const ROW_GAP: f32 = 8.0;
 
 pub(crate) const NODE_DIVIDER: u64 = 1_000;
@@ -119,14 +91,10 @@ pub(crate) const NODE_LOG_SEARCH: u64 = 5_002;
 pub(crate) const NODE_LOG_TASK_SELECT: u64 = 5_003;
 pub(crate) const NODE_INFO_ROW_BASE: u64 = 6_000;
 
-/// 声明式设置中心外层宿主容器节点键。
 pub(crate) const SETTINGS_VIEW_HOST_KEY: u64 = 0x5E77_9E01;
-/// 声明式设置中心根节点键（传入 `ViewBuilder::settings_system`）。
 pub(crate) const SETTINGS_VIEW_ROOT_KEY: u64 = 0x5E77_9E02;
-/// `pengj-env` 自定义设置模块信息卡片键前缀。
 pub(crate) const SETTINGS_CUSTOM_CARD_KEY_BASE: u64 = 0x5E77_9E10;
 
-/// 用户点击内容区某热区后触发的高层交互意图。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitAction {
     Navigate(NavPage),
@@ -178,14 +146,12 @@ pub enum HitAction {
     ClearLogQuery,
 }
 
-/// 逻辑像素空间下的单个可点击热区。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HitTarget {
     pub rect: Rect,
     pub action: HitAction,
 }
 
-/// 单个工具栏控件描述（供绘制与无头几何验证共享）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolbarButton {
     pub rect: Rect,
@@ -198,7 +164,6 @@ pub struct ToolbarButton {
     pub action: HitAction,
 }
 
-/// 右侧主内容区在 [`unbound_ui::navigation::NavigationShell`] 内的同源几何布局。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContentRegionLayout {
     pub header_rect: Option<Rect>,
@@ -211,7 +176,6 @@ pub struct ContentRegionLayout {
     pub page_body_rect: Rect,
 }
 
-/// 将 [`NavPage`] 映射为 [`unbound_ui::navigation::NavigationShell`] 导航项 ID。
 #[must_use]
 pub const fn nav_page_to_id(page: NavPage) -> u64 {
     match page {
@@ -226,7 +190,6 @@ pub const fn nav_page_to_id(page: NavPage) -> u64 {
     }
 }
 
-/// 将导航项 ID 反向映射为 [`NavPage`]（非主导航项返回 `None`）。
 #[must_use]
 pub const fn id_to_nav_page(id: u64) -> Option<NavPage> {
     match id {
@@ -242,7 +205,6 @@ pub const fn id_to_nav_page(id: u64) -> Option<NavPage> {
     }
 }
 
-/// 返回侧栏页脚三态主题切换项的文本标签。
 #[must_use]
 pub const fn theme_footer_label(theme: ThemePreference) -> &'static str {
     match theme {
@@ -253,7 +215,6 @@ pub const fn theme_footer_label(theme: ThemePreference) -> &'static str {
     }
 }
 
-/// 返回侧栏页脚三态主题切换项的矢量图标。
 #[must_use]
 pub const fn theme_footer_icon(theme: ThemePreference) -> FluentIcon {
     match theme {
@@ -264,7 +225,6 @@ pub const fn theme_footer_icon(theme: ThemePreference) -> FluentIcon {
     }
 }
 
-/// 返回页面主标题（默认英文静态签名，供 `layout.rs` 等无状态调用方兼容）。
 #[must_use]
 pub const fn page_header_title(page: NavPage) -> &'static str {
     match page {
@@ -279,14 +239,12 @@ pub const fn page_header_title(page: NavPage) -> &'static str {
     }
 }
 
-/// 按当前设置语种解析 `PengjEnvStrings` 词典。
 #[must_use]
 pub(crate) fn strings_for(state: &UiState) -> PengjEnvStrings {
     let locale = Locale::from_tag(&state.settings.builtin().language.locale);
     PengjEnvStrings::for_locale(locale)
 }
 
-/// 返回按当前语种本地化的页面主标题。
 #[must_use]
 pub fn localized_page_header_title(state: &UiState, page: NavPage) -> &'static str {
     let locale = Locale::from_tag(&state.settings.builtin().language.locale);
@@ -303,7 +261,6 @@ pub fn localized_page_header_title(state: &UiState, page: NavPage) -> &'static s
     }
 }
 
-/// 在命中热区表中执行从顶层到底层的点命中检测（后压入的按钮优先于底层整行）。
 pub fn hit_test(targets: &[HitTarget], x: f32, y: f32) -> Option<HitAction> {
     targets.iter().rev().find_map(|target| {
         if point_in_rect(Vec2::new(x, y), target.rect) {

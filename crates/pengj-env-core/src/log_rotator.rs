@@ -1,12 +1,9 @@
-//! 单任务独立轮转日志写入与末尾读取模块（M2）。
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{CoreError, LogConfig};
 
-/// 面向单个受管任务的轮转日志写入器。
 pub struct RotatingLogWriter {
     base_path: PathBuf,
     config: LogConfig,
@@ -15,7 +12,6 @@ pub struct RotatingLogWriter {
 }
 
 impl RotatingLogWriter {
-    /// 打开或创建指定任务的日志文件，并自动补齐父目录。
     pub fn open(base_path: PathBuf, config: LogConfig) -> Result<Self, CoreError> {
         if let Some(parent) = base_path.parent() {
             fs::create_dir_all(parent)?;
@@ -33,7 +29,6 @@ impl RotatingLogWriter {
         })
     }
 
-    /// 写入带时间戳与流标识（`stdout` / `stderr` / `system`）的一行日志，必要时自动轮转。
     pub fn write_line(
         &mut self,
         timestamp_ms: u64,
@@ -56,7 +51,6 @@ impl RotatingLogWriter {
         Ok(())
     }
 
-    /// 返回当前主日志文件路径。
     pub fn path(&self) -> &Path {
         &self.base_path
     }
@@ -74,7 +68,6 @@ impl RotatingLogWriter {
             return Ok(());
         }
 
-        // 从最旧备份往新备份顺序顺移，超出 max_files 的自动覆盖淘汰
         for idx in (1..=self.config.max_files).rev() {
             let src = if idx == 1 {
                 self.base_path.clone()
@@ -100,18 +93,12 @@ impl RotatingLogWriter {
     }
 }
 
-/// 生成第 `index` 份轮转备份路径（如 `example.log.1`）。
 pub fn rotated_path(base_path: &Path, index: usize) -> PathBuf {
     let mut name = base_path.as_os_str().to_os_string();
     name.push(format!(".{index}"));
     PathBuf::from(name)
 }
 
-/// 为解耦守护进程打开直接重定向日志文件句柄（启动前按需轮转，运行期内核级原子追加）。
-///
-/// 相比父进程管道 + 后台日志泵，直接句柄重定向可保证父进程（Service/Agent）升级重启时
-/// 子进程不会遭遇 `ERROR_BROKEN_PIPE` / `SIGPIPE`。Windows 上显式开启读写删共享模式，
-/// 避免日志查看与后续维护操作命中 Sharing Violation。
 pub fn open_detached_log_file(base_path: &Path, config: &LogConfig) -> Result<File, CoreError> {
     if let Some(parent) = base_path.parent() {
         fs::create_dir_all(parent)?;
@@ -137,7 +124,6 @@ pub fn open_detached_log_file(base_path: &Path, config: &LogConfig) -> Result<Fi
                 let dst = rotated_path(base_path, idx);
                 if src.exists() {
                     let _ = fs::remove_file(&dst);
-                    // Windows 上若旧进程仍持有句柄，重命名可能失败；此时跳过启动前轮转并继续追加
                     let _ = fs::rename(&src, &dst);
                 }
             }
@@ -149,13 +135,11 @@ pub fn open_detached_log_file(base_path: &Path, config: &LogConfig) -> Result<Fi
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ (0x1) | FILE_SHARE_WRITE (0x2) | FILE_SHARE_DELETE (0x4)
         opts.share_mode(0x1 | 0x2 | 0x4);
     }
     Ok(opts.open(base_path)?)
 }
 
-/// 读取任务主日志文件的末尾 `max_lines` 行。
 pub fn read_tail_lines(path: &Path, max_lines: usize) -> Result<Vec<String>, CoreError> {
     if !path.exists() || max_lines == 0 {
         return Ok(Vec::new());
@@ -197,7 +181,6 @@ mod tests {
         assert!(log_path.exists());
         assert!(rotated_path(&log_path, 1).exists());
         assert!(rotated_path(&log_path, 2).exists());
-        // 超过 max_files=2 的第 3 份不应存在
         assert!(!rotated_path(&log_path, 3).exists());
 
         let tail = read_tail_lines(&log_path, 2).expect("read tail");

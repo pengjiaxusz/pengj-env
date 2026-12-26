@@ -1,9 +1,3 @@
-//! `pengj-env-gui` 独立桌面客户端二进制入口（工单 #13 / #18，ADR-0006）。
-//!
-//! 本进程按需启动、关闭即退出，通过本机 NDJSON IPC 聚合连接 `Agent` 与 `Service`，
-//! 并在无后台运行时自动进入 `OfflineFallback` 离线只读模式；默认启动原生跨平台窗口，
-//! `--headless-check` 用于无显示服务器的 CI 布局几何校验。
-
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 use std::env;
@@ -23,7 +17,6 @@ use unbound_ui::settings::{
 };
 use unbound_ui::theme::ThemePreference;
 
-/// `pengj-env-gui` 命令行运行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GuiArgs {
     config_dir: Option<PathBuf>,
@@ -187,7 +180,6 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
     if let Some(theme_override) = args.theme {
         set_store_theme_preference(&mut persisted_settings, theme_override);
     }
-    // 启动首次水合完成后锚定 SoftRestart 基线，避免非默认持久化值触发虚假重启提示条。
     persisted_settings.capture_soft_restart_baseline();
 
     let status = client.fetch_status();
@@ -259,7 +251,6 @@ fn run_gui(args: GuiArgs) -> Result<Option<String>, String> {
         ));
     }
 
-    // 默认路径：启动原生可交互桌面窗口（Windows Win32 / Linux Wayland+X11 + Vulkan 1.3）
     let window_cfg = WindowHostConfig {
         settings_path: Some(settings_path),
         ..WindowHostConfig::default()

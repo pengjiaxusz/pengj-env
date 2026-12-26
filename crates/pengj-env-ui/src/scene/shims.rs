@@ -1,11 +1,3 @@
-//! 应用启动器（App Shims）页。
-//!
-//! - 扫描评分视图（`ShimsViewTab::ScanScores`）与同步差异视图（`ShimsViewTab::SyncDiff`）独立渲染（Gap #9）；
-//! - 固定宽度动作/评分徽标列，低分/`0 分` 统一使用 `BadgeVariant::Neutral`（绝不使用蓝标）；
-//! - `🔴 shims-inline-score-breakdown-bar` 安全降级：使用中性 `BadgeDesc` 总分 + 单条标准线性
-//!   `ProgressDesc` + 原生 `SettingsExpanderDesc` 展开评分依据与完整路径；
-//! - 全部面向用户文案通过 `strings_for(state)` 从 7 语种 TOML 读取，支持 `scroll_y` 垂直滚动。
-
 use unbound_ui::canvas::UiCanvas;
 use unbound_ui::icons::FluentIcon;
 use unbound_ui::math::Rect;
@@ -96,7 +88,6 @@ fn parse_shim_line(raw: &str) -> ParsedShimLine {
     }
 }
 
-/// 绘制 `App Shims` 视图（双视图独立切换、低分中性灰徽标与 `Expander` + `ProgressDesc` 降级）。
 pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: &mut UiCanvas<'_>) {
     let s = strings_for(state);
     let top = body_rect.origin.y;
@@ -113,7 +104,6 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
     };
 
     if let Some(preview) = &state.shims_preview {
-        // 顶部摘要卡片：明确标识当前所处独立视图（ScanScores vs SyncDiff）
         if y + INFO_ROW_HEIGHT >= top && y <= bottom {
             let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
             let card =
@@ -198,7 +188,6 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
                 let score_val = item.score.unwrap_or(0);
                 let (badge_label, badge_variant) = match state.shims_view_tab {
                     ShimsViewTab::ScanScores => {
-                        // 低分 / 0 分强制中性灰，绝不使用蓝色 Primary
                         let variant = if score_val == 0 || score_val < 50 {
                             BadgeVariant::Neutral
                         } else if score_val >= 80 {
@@ -216,7 +205,6 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
                     ShimsViewTab::SyncDiff => (item.badge_label, item.badge_variant),
                 };
 
-                // 🔴 shims-inline-score-breakdown-bar 标准控件降级：Expander 文本依据 + 可选单条 ProgressBar
                 let mut expander_items =
                     vec![SettingsExpanderItem::new(&item.detail).with_action_label(s.action_copy)];
                 if let Some(sc) = item.score {
@@ -251,7 +239,6 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
                         &SettingsExpanderState::new(expanded),
                     );
 
-                    // 在 ScanScores 视图中渲染单条标准线性总分进度条
                     if state.shims_view_tab == ShimsViewTab::ScanScores && item.score.is_some() {
                         let bar_w = 88.0;
                         let bar_x = (row_rect.origin.x + width - SHIM_BADGE_WIDTH - bar_w - 58.0)
@@ -337,7 +324,6 @@ pub fn draw_shims_page(state: &UiState, body_rect: Rect, scroll_y: f32, canvas: 
     canvas.pop_clip();
 }
 
-/// 计算 `App Shims` 视图内与绘制同源的交互热区（扫描、动作筛选与评分/差异行展开）。
 #[must_use]
 pub fn compute_shims_hit_targets(
     state: &UiState,

@@ -1,10 +1,3 @@
-//! 受管任务总览页（Balanced 密度）与右侧只读任务详情抽屉。
-//!
-//! - 单屏至多 1 个 `Primary` 主按钮（位于壳层页头 `Reload` 或离线 `Start Agent`）；
-//! - 行内操作统一退回 `Secondary` / `Subtle` / `Danger`，区分 `Start` / `Resume`（熔断恢复）/ `Restart` / `Stop`（触发模态确认）/ `Details` / `Elevated`；
-//! - 离线只读态保留禁用态在线按钮并展示明确原因提示，同时不暴露可执行命中热区；
-//! - 支持垂直滚动裁剪（120+ 条目零截断）与右侧 `ViewBuilder::drawer_right` 只读详情抽屉（`Esc` 关闭）。
-
 use pengj_env_core::supervisor::TaskState;
 use pengj_env_core::{PrivilegeLevel, TaskKind};
 use unbound_abi::{Dim, RawNodeDesc};
@@ -29,7 +22,6 @@ use crate::scene::{
 };
 use crate::state::{UiState, pending_op_restart_key, pending_op_stop_key};
 
-/// 构造单个受管任务的行内操作按钮槽位矩形（供绘制与命中检测共享）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskRowActionRects {
     pub details_rect: Rect,
@@ -38,7 +30,6 @@ pub(crate) struct TaskRowActionRects {
     pub stop_rect: Rect,
 }
 
-/// 根据任务行矩形计算行内操作按钮同源几何。
 #[must_use]
 pub(crate) fn compute_task_row_action_rects(
     row_rect: Rect,
@@ -84,7 +75,6 @@ pub(crate) fn compute_task_row_action_rects(
     }
 }
 
-/// 绘制受管任务总览页列表（支持垂直滚动、离线禁用态原因提示与忙碌锁 spinner）。
 pub fn draw_tasks_page(
     state: &UiState,
     body_rect: Rect,
@@ -214,7 +204,6 @@ pub fn draw_tasks_page(
         let busy_restart = state.is_op_pending(&pending_op_restart_key(&task.name, task.scope));
         let busy_stop = state.is_op_pending(&pending_op_stop_key(&task.name, task.scope));
 
-        // 详情按钮（只读，离线亦可打开）
         let details_btn = ButtonDesc::label(s.action_details)
             .variant(ButtonVariant::Subtle)
             .size(ButtonSize::Sm);
@@ -226,7 +215,6 @@ pub fn draw_tasks_page(
             &SpinnerState::default(),
         );
 
-        // 提权启动按钮（仅限 Elevated 任务且 Service 在线）
         if let Some(elev_rect) = action_rects.elevated_rect {
             let elev_btn = ButtonDesc::label(s.tasks_action_elevated)
                 .variant(ButtonVariant::Secondary)
@@ -241,7 +229,6 @@ pub fn draw_tasks_page(
             );
         }
 
-        // 状态感知启停/恢复熔断按钮（行内统一 Secondary，严禁抢占页面 Primary CTA）
         let primary_label = match task.state {
             TaskState::CircuitOpen => s.tasks_action_resume,
             TaskState::Stopped | TaskState::Pending | TaskState::Failed => s.tasks_action_start,
@@ -267,7 +254,6 @@ pub fn draw_tasks_page(
             &SpinnerState::default(),
         );
 
-        // 停止按钮（触发统一模态二次确认；离线或已停止时置灰降权，避免无意义的红框强调）
         let stop_disabled = !online || busy_stop || task.state == TaskState::Stopped;
         let stop_variant = if stop_disabled {
             ButtonVariant::Secondary
@@ -289,7 +275,6 @@ pub fn draw_tasks_page(
     canvas.pop_clip();
 }
 
-/// 生成只读任务详情抽屉展示的键值对清单（供声明式渲染与单元测试共享）。
 #[must_use]
 pub fn build_task_detail_rows(
     task: &TaskViewItem,
@@ -326,7 +311,6 @@ pub fn build_task_detail_rows(
     ]
 }
 
-/// 在声明式 [`ViewBuilder`] 上渲染右侧滑出只读任务详情抽屉（`Esc` 关闭）。
 pub fn draw_task_detail_drawer_declarative(view: &mut ViewBuilder<'_>, state: &UiState) -> bool {
     let Some((name, scope)) = state.detail_task.as_ref() else {
         return false;

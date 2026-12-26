@@ -1,8 +1,3 @@
-//! 提权代理安全边界（ADR-0003）。
-//!
-//! `ElevationBroker` 仅接受经本机 ACL 鉴权的具名提权任务请求，
-//! 严禁透传任意未声明命令或参数覆盖。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -12,34 +7,26 @@ use crate::config::LoadedConfig;
 use crate::supervisor::{ProcessSpawner, SystemProcessSpawner};
 use crate::{CoreError, ManagedTask, PrivilegeLevel};
 
-/// 经本机 IPC 传输层鉴权后提取的调用方身份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerIdentity {
-    /// 平台原生用户标识（Windows SID 或 Linux UID 字符串）。
     pub principal_id: String,
 }
 
-/// 具名提权启动请求（编译期仅允许携带任务名，杜绝任意命令透传）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElevatedLaunchRequest {
     pub task_name: String,
 }
 
-/// 底层提权拉起执行器抽象（用于隔离 Windows Token 切换与 Linux 提权执行）。
 pub trait ElevatedLauncher: Send + Sync {
     fn launch_elevated(&self, task: &ManagedTask) -> Result<u32, CoreError>;
 }
 
-/// 基于 `SystemProcessSpawner` 的默认跨平台提权执行器。
-///
-/// 经 `ElevationBroker` 白名单与 ACL 校验通过后，由本执行器拉起受控任务进程并返回其 PID。
 #[derive(Debug, Default, Clone)]
 pub struct SystemElevatedLauncher {
     spawner: SystemProcessSpawner,
 }
 
 impl SystemElevatedLauncher {
-    /// 构造带独立日志落盘目录的提权任务执行器。
     pub fn with_log_dir(log_dir: PathBuf) -> Self {
         Self {
             spawner: SystemProcessSpawner::with_log_dir(log_dir),
@@ -51,7 +38,6 @@ impl ElevatedLauncher for SystemElevatedLauncher {
     fn launch_elevated(&self, task: &ManagedTask) -> Result<u32, CoreError> {
         let mut child = self.spawner.spawn(task)?;
         let pid = child.pid();
-        // 在独立收割线程中回收退出状态，防止 Linux 下残留僵尸进程（<defunct>）
         let _ = thread::Builder::new()
             .name(format!("pengj-env-reap-{pid}"))
             .spawn(move || {
@@ -63,7 +49,6 @@ impl ElevatedLauncher for SystemElevatedLauncher {
     }
 }
 
-/// 生成或读取本机提权 IPC 共享鉴权令牌（落盘于 `<state_dir>/service.token`，Unix 权限 0600）。
 pub fn load_or_create_ipc_token(state_dir: &Path) -> Result<String, CoreError> {
     if let Some(existing) = read_ipc_token(state_dir) {
         return Ok(existing);
@@ -86,7 +71,6 @@ pub fn load_or_create_ipc_token(state_dir: &Path) -> Result<String, CoreError> {
     Ok(token)
 }
 
-/// 读取 `<state_dir>/service.token` 中的本机鉴权令牌（不存在或为空时返回 None）。
 pub fn read_ipc_token(state_dir: &Path) -> Option<String> {
     let content = fs::read_to_string(state_dir.join("service.token")).ok()?;
     let trimmed = content.trim();
@@ -97,10 +81,6 @@ pub fn read_ipc_token(state_dir: &Path) -> Option<String> {
     }
 }
 
-/// 跨平台获取当前进程所属的用户主标识。
-///
-/// 优先读取 `USER`、`USERNAME`、`LOGNAME` 环境变量的非空值；若均缺失则兜底返回 `"local-user"`，
-/// 确保 Linux 与 Windows CI 环境下均可稳定复现与测试。
 pub fn current_principal_id() -> String {
     for key in ["USER", "USERNAME", "LOGNAME"] {
         if let Ok(val) = std::env::var(key) {
@@ -113,14 +93,12 @@ pub fn current_principal_id() -> String {
     String::from("local-user")
 }
 
-/// 受控提权代理：负责 ACL 校验、具名白名单匹配与 `strict_elevated_acl` 检查。
 pub struct ElevationBroker<L: ElevatedLauncher> {
     allowed_principal_id: String,
     launcher: L,
 }
 
 impl<L: ElevatedLauncher> ElevationBroker<L> {
-    /// 绑定唯一允许连接的用户身份与底层提权执行器。
     pub fn new(allowed_principal_id: impl Into<String>, launcher: L) -> Self {
         Self {
             allowed_principal_id: allowed_principal_id.into(),
@@ -128,7 +106,6 @@ impl<L: ElevatedLauncher> ElevationBroker<L> {
         }
     }
 
-    /// 校验调用方身份与任务白名单，通过后委派底层执行器拉起提权进程。
     pub fn handle_request(
         &self,
         caller: &CallerIdentity,

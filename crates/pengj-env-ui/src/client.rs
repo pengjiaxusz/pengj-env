@@ -1,9 +1,3 @@
-//! 双作用域本机控制面聚合客户端与离线只读降级层。
-//!
-//! 负责聚合本机 `Agent`（`User`）与 `Service`（`System`）两个 NDJSON IPC 端点，
-//! 在两者均不可连时自动进入 `OfflineFallback` 离线只读模式，并完整覆盖
-//! `pengj-env-cli` 全部操作能力（状态、日志、启停/提权、校验/计划、开机引导、诊断与自更新）。
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -35,7 +29,6 @@ use pengj_env_core::updater::{
 };
 use pengj_env_core::{PrivilegeLevel, ReadinessProbe, RuntimeScope, TaskKind};
 
-/// 单个作用域控制面端点的连接状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScopeConnectionState {
@@ -43,7 +36,6 @@ pub enum ScopeConnectionState {
     Offline,
 }
 
-/// 面向桌面界面的受管任务视图项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskViewItem {
     pub name: String,
@@ -71,7 +63,6 @@ pub struct TaskViewItem {
     pub last_exit_code: Option<i32>,
 }
 
-/// 面向配置与启动计划页的拓扑任务项（对应 `pengj-env plan`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanItemView {
     pub name: String,
@@ -85,7 +76,6 @@ pub struct PlanItemView {
     pub source_label: String,
 }
 
-/// 将核心 `ReadinessProbe` 格式化为面向任务详情抽屉的只读摘要文本。
 #[must_use]
 pub fn format_readiness_probe(probe: &ReadinessProbe) -> String {
     match probe {
@@ -93,7 +83,6 @@ pub fn format_readiness_probe(probe: &ReadinessProbe) -> String {
     }
 }
 
-/// 面向配置与引导页的只读配置概览。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigOverview {
     pub config_dir: String,
@@ -104,14 +93,12 @@ pub struct ConfigOverview {
     pub validation_error: Option<String>,
 }
 
-/// 面向配置与引导页的开机引导步骤预览项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapStepView {
     pub name: String,
     pub detail: String,
 }
 
-/// 面向开机引导页的操作类型（与 CLI `install` / `uninstall` / `bootstrap start|stop` 对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BootstrapOperation {
@@ -122,7 +109,6 @@ pub enum BootstrapOperation {
 }
 
 impl BootstrapOperation {
-    /// 返回用于报告与反馈提示的操作名称。
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -134,7 +120,6 @@ impl BootstrapOperation {
     }
 }
 
-/// 面向开机引导页的 Dry-Run 预览或实际执行报告（对应 `install` / `uninstall` / `bootstrap start|stop`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapPreviewView {
     pub action: String,
@@ -143,7 +128,6 @@ pub struct BootstrapPreviewView {
     pub lines: Vec<String>,
 }
 
-/// 面向系统与更新页的宿主环境诊断摘要（对应 `doctor` 与 `version`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorSummary {
     pub version: String,
@@ -158,7 +142,6 @@ pub struct DoctorSummary {
     pub service_endpoint: String,
 }
 
-/// 面向系统与更新页的新版本检查结果（对应 `check-update`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckView {
     pub current: String,
@@ -167,7 +150,6 @@ pub struct UpdateCheckView {
     pub release_url: String,
 }
 
-/// 面向环境变量页的差异预览或同步执行摘要（对应 `env plan` / `env sync`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvSyncPreviewView {
     pub scope: EnvScope,
@@ -178,7 +160,6 @@ pub struct EnvSyncPreviewView {
     pub warnings: Vec<String>,
 }
 
-/// 面向应用启动器页的扫描或增量同步摘要（对应 `shims scan` / `shims sync`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimsPreviewView {
     pub dry_run: bool,
@@ -188,7 +169,6 @@ pub struct ShimsPreviewView {
     pub warnings: Vec<String>,
 }
 
-/// 面向配置页的 GitHub 配置仓库状态视图（对应 `pengj-env repo status`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoStatusView {
     pub is_git_repo: bool,
@@ -223,7 +203,6 @@ impl From<RepoStatusReport> for RepoStatusView {
     }
 }
 
-/// 面向配置页的 GitHub 配置仓库拉取或推送预览/结果视图（对应 `pengj-env repo pull|push`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoSyncView {
     pub action: String,
@@ -245,12 +224,10 @@ impl From<RepoSyncReport> for RepoSyncView {
     }
 }
 
-/// 聚合 `Agent` + `Service` 与本地只读配置后的完整快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AggregatedStatus {
     pub agent_connection: ScopeConnectionState,
     pub service_connection: ScopeConnectionState,
-    /// 当 `Agent` 与 `Service` 均离线时为 `true`（`OfflineFallback`）。
     pub offline_fallback: bool,
     pub tasks: Vec<TaskViewItem>,
     pub config_overview: ConfigOverview,
@@ -265,7 +242,6 @@ pub struct AggregatedStatus {
     pub repo_status: RepoStatusView,
 }
 
-/// 高层测试接缝 1：桌面客户端访问后台控制面与本机 CLI 能力的统一抽象。
 pub trait ControlPlaneClient: Send + Sync {
     fn fetch_status(&self) -> AggregatedStatus;
     fn fetch_logs(
@@ -278,29 +254,24 @@ pub trait ControlPlaneClient: Send + Sync {
     fn stop_task(&self, task: &str, scope: RuntimeScope) -> Result<String, String>;
     fn reload(&self, scope: RuntimeScope) -> Result<String, String>;
 
-    /// 优雅停止运行中的 `Agent` 或 `Service`（对应 `pengj-env shutdown`）。
     fn shutdown(&self, _scope: RuntimeScope) -> Result<String, String> {
         Err(String::from("shutdown is not supported by this client"))
     }
 
-    /// 通过 `Service` 内置的 `ElevationBroker` 启动白名单提权任务（对应 `launch-elevated`）。
     fn launch_elevated(&self, _task: &str) -> Result<String, String> {
         Err(String::from(
             "launch-elevated is not supported by this client",
         ))
     }
 
-    /// 后台独立拉起用户态 `pengj-env agent` 进程。
     fn start_agent(&self) -> Result<String, String> {
         Err(String::from("start-agent is not supported by this client"))
     }
 
-    /// 校验 `config.toml`、`config.d/*.toml` 与依赖 DAG（对应 `pengj-env validate`）。
     fn validate_config(&self) -> Result<String, String> {
         Err(String::from("validate is not supported by this client"))
     }
 
-    /// 预览或执行 OS 开机引导安装/卸载/手动启停（对应 `install` / `uninstall` / `bootstrap start|stop`）。
     fn run_bootstrap(
         &self,
         _op: BootstrapOperation,
@@ -310,37 +281,30 @@ pub trait ControlPlaneClient: Send + Sync {
         Err(String::from("bootstrap is not supported by this client"))
     }
 
-    /// 检查 GitHub Releases 是否存在更新版本（对应 `check-update`）。
     fn check_update(&self) -> Result<UpdateCheckView, String> {
         Err(String::from("check-update is not supported by this client"))
     }
 
-    /// 预览或执行原子自更新（对应 `self update`）。
     fn self_update(&self, _dry_run: bool, _force: bool, _restart: bool) -> Result<String, String> {
         Err(String::from("self-update is not supported by this client"))
     }
 
-    /// 预览声明式 `[env]` 变更计划（对应 `pengj-env env plan`）。
     fn preview_env_sync(&self, _scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
         Err(String::from("env preview is not supported by this client"))
     }
 
-    /// 执行声明式 `[env]` 同步（对应 `pengj-env env sync`）。
     fn apply_env_sync(&self, _scope: EnvScope) -> Result<EnvSyncPreviewView, String> {
         Err(String::from("env sync is not supported by this client"))
     }
 
-    /// 扫描便携应用目录并输出可解释评分（对应 `pengj-env shims scan --explain`）。
     fn scan_shims(&self) -> Result<ShimsPreviewView, String> {
         Err(String::from("shims scan is not supported by this client"))
     }
 
-    /// 预览或执行增量启动器同步（对应 `pengj-env shims sync`）。
     fn sync_shims(&self, _dry_run: bool) -> Result<ShimsPreviewView, String> {
         Err(String::from("shims sync is not supported by this client"))
     }
 
-    /// 探测本机配置目录绑定的 GitHub 仓库状态（对应 `pengj-env repo status`）。
     fn query_repo_status(&self) -> RepoStatusView {
         RepoStatusView {
             summary: String::from("Not bound to a Git repository"),
@@ -348,17 +312,14 @@ pub trait ControlPlaneClient: Send + Sync {
         }
     }
 
-    /// 预览或执行安全拉取并热重载（对应 `pengj-env repo pull`）。
     fn pull_repo(&self, _dry_run: bool) -> Result<RepoSyncView, String> {
         Err(String::from("repo pull is not supported by this client"))
     }
 
-    /// 预览或执行校验后提交推送（对应 `pengj-env repo push`）。
     fn push_repo(&self, _dry_run: bool) -> Result<RepoSyncView, String> {
         Err(String::from("repo push is not supported by this client"))
     }
 
-    /// 预览或执行带自定义提交消息的配置仓库推送（对应 `pengj-env repo push --message`）。
     fn push_repo_with_message(
         &self,
         dry_run: bool,
@@ -367,14 +328,12 @@ pub trait ControlPlaneClient: Send + Sync {
         self.push_repo(dry_run)
     }
 
-    /// 将旧版 `environment_variables.yaml` 文本转换为 `[env]` TOML 预览（不落盘）。
     fn import_legacy_yaml(&self, _yaml_content: &str) -> Result<String, String> {
         Err(String::from(
             "legacy YAML import is not supported by this client",
         ))
     }
 
-    /// 绑定本机配置目录到目标 Git 仓库（支持 Dry-Run 与分支指定）。
     fn bind_repo(
         &self,
         _target: &str,
@@ -385,7 +344,6 @@ pub trait ControlPlaneClient: Send + Sync {
     }
 }
 
-/// 生产环境双作用域本机 IPC 聚合客户端。
 #[derive(Debug, Clone)]
 pub struct LocalControlPlaneClient {
     pub config_dir: PathBuf,
@@ -395,7 +353,6 @@ pub struct LocalControlPlaneClient {
 }
 
 impl LocalControlPlaneClient {
-    /// 使用当前平台默认路径与默认本机 IPC 端点构造客户端。
     pub fn from_defaults() -> Self {
         let paths = HostBackend.default_paths();
         Self {
@@ -422,7 +379,6 @@ impl LocalControlPlaneClient {
         }
     }
 
-    /// 查找与当前可执行文件同目录的 `pengj-env` CLI 二进制路径，缺失时回退 PATH 名称。
     fn resolve_cli_binary() -> PathBuf {
         let cli_name = if cfg!(target_os = "windows") {
             "pengj-env.exe"
@@ -742,7 +698,6 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             return Ok(content);
         }
 
-        // 后台离线时自动降级读取磁盘历史轮转日志
         let log_path = self.state_dir.join("logs").join(format!("{task}.log"));
         read_tail_lines(&log_path, lines).map_err(|e| e.to_string())
     }
@@ -797,7 +752,6 @@ impl ControlPlaneClient for LocalControlPlaneClient {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // Windows 后台拉起用户态 Agent 时隐藏控制台窗口，杜绝闪黑框
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -1271,7 +1225,6 @@ HKEY_CURRENT_USER:
         let toml_out = client.import_legacy_yaml(yaml).expect("import legacy yaml");
         assert!(toml_out.contains("FOO"), "expected FOO in {toml_out}");
 
-        // 合法 slug 在 dry-run 模式下应返回预览且不写入 .git
         let bind_preview = client
             .bind_repo("owner/repo", Some("main"), true)
             .expect("bind dry-run");
@@ -1279,7 +1232,6 @@ HKEY_CURRENT_USER:
         assert_eq!(bind_preview.action, "bind");
         assert!(bind_preview.summary.contains("owner/repo"));
 
-        // 严禁在仓库 URL 中内嵌凭据
         let err = client
             .bind_repo("https://user:secret@github.com/owner/repo.git", None, true)
             .expect_err("must reject embedded credentials");

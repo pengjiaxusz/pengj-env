@@ -1,10 +1,3 @@
-//! 统一模态二次确认弹窗、聚合告警详情弹窗与 `#220` 业务弹窗预留槽位。
-//!
-//! 严格使用 `unbound-app` 标准 `StandardAlertDialog` 与 `StandardModal`：
-//! - 破坏性操作强制安全默认焦点（`AlertFocus::Cancel`）与显式「取消」按钮；
-//! - 统一支持 `Esc` 无损回滚（`escape_dismissible(true)`）；
-//! - 忙碌锁定态（`pending_ops`）自动显示加载指示并禁止重复提交。
-
 use unbound_abi::{Dim, RawNodeDesc};
 use unbound_app::{
     AlertFocus, ModalSizePreset, StandardAlertDialog, StandardModal, ViewBuilder, mix_key,
@@ -18,28 +11,18 @@ use unbound_ui::widgets::text_input::{TextInputDesc, ValidationState};
 use crate::scene::strings_for;
 use crate::state::{ConfirmAction, UiState};
 
-/// 统一模态二次确认弹窗根键。
 pub const NODE_CONFIRM_DIALOG: u64 = 0xC04F_0001;
-/// 统一模态二次确认弹窗「取消」按钮键。
 pub const NODE_CONFIRM_CANCEL: u64 = 0xC04F_0002;
-/// 统一模态二次确认弹窗「确认」按钮键。
 pub const NODE_CONFIRM_OK: u64 = 0xC04F_0003;
 
-/// 右侧只读任务详情抽屉遮罩层键。
 pub const NODE_DETAIL_DRAWER_SCRIM: u64 = 0xD7A1_0001;
-/// 右侧只读任务详情抽屉容器键。
 pub const NODE_DETAIL_DRAWER: u64 = 0xD7A1_0002;
-/// 右侧只读任务详情抽屉关闭按钮键。
 pub const NODE_DETAIL_DRAWER_CLOSE: u64 = 0xD7A1_0003;
 
-/// 聚合告警详情弹窗遮罩层键。
 pub const NODE_ALERTS_MODAL_SCRIM: u64 = 0xA1E7_0001;
-/// 聚合告警详情弹窗容器键。
 pub const NODE_ALERTS_MODAL: u64 = 0xA1E7_0002;
-/// 聚合告警详情弹窗关闭按钮键。
 pub const NODE_ALERTS_MODAL_CLOSE: u64 = 0xA1E7_0003;
 
-/// 构造统一 [`StandardAlertDialog`] 描述符（供声明式渲染与单元测试共享）。
 #[must_use]
 pub fn build_confirm_alert_dialog(state: &UiState, confirm: &ConfirmAction) -> StandardAlertDialog {
     let s = strings_for(state);
@@ -76,7 +59,6 @@ pub fn build_confirm_alert_dialog(state: &UiState, confirm: &ConfirmAction) -> S
     dialog
 }
 
-/// 在声明式 [`ViewBuilder`] 上渲染统一模态二次确认弹窗。
 pub fn draw_confirm_dialog_declarative(view: &mut ViewBuilder<'_>, state: &UiState) -> bool {
     let Some(confirm) = state.pending_confirm.as_ref() else {
         return false;
@@ -86,7 +68,6 @@ pub fn draw_confirm_dialog_declarative(view: &mut ViewBuilder<'_>, state: &UiSta
     true
 }
 
-/// 汇总当前需要关注的全局告警条目（供顶部聚合条与详情弹窗共享）。
 #[must_use]
 pub fn collect_aggregated_alerts(state: &UiState) -> Vec<String> {
     let s = strings_for(state);
@@ -109,7 +90,6 @@ pub fn collect_aggregated_alerts(state: &UiState) -> Vec<String> {
     alerts
 }
 
-/// 在声明式 [`ViewBuilder`] 上渲染聚合告警详情弹窗（顶部单条聚合条的降级展开目标）。
 pub fn draw_aggregated_alerts_declarative(view: &mut ViewBuilder<'_>, state: &UiState) -> bool {
     if !state.aggregated_alerts_open {
         return false;
@@ -154,39 +134,22 @@ pub fn draw_aggregated_alerts_declarative(view: &mut ViewBuilder<'_>, state: &Ui
     true
 }
 
-/// 旧版 YAML 导入预览弹窗根键。
 pub const NODE_YAML_MODAL: u64 = 0x7A31_0001;
-/// 旧版 YAML 导入预览弹窗取消按钮键。
 pub const NODE_YAML_MODAL_CANCEL: u64 = 0x7A31_0002;
-/// 旧版 YAML 导入预览弹窗转换按钮键。
 pub const NODE_YAML_MODAL_CONVERT: u64 = 0x7A31_0003;
-/// 旧版 YAML 导入预览弹窗复制 TOML 按钮键。
 pub const NODE_YAML_MODAL_COPY: u64 = 0x7A31_0004;
 
-/// 配置仓库绑定弹窗根键。
 pub const NODE_REPO_BIND_MODAL: u64 = 0xB14D_0001;
-/// 配置仓库绑定弹窗取消按钮键。
 pub const NODE_REPO_BIND_MODAL_CANCEL: u64 = 0xB14D_0002;
-/// 配置仓库绑定弹窗提交按钮键。
 pub const NODE_REPO_BIND_MODAL_SUBMIT: u64 = 0xB14D_0003;
-/// 配置仓库绑定弹窗目标地址输入框键。
 pub const NODE_REPO_BIND_TARGET_INPUT: u64 = 0xB14D_0004;
-/// 配置仓库绑定弹窗分支输入框键。
 pub const NODE_REPO_BIND_BRANCH_INPUT: u64 = 0xB14D_0005;
 
-/// 配置仓库推送提交消息弹窗根键。
 pub const NODE_REPO_PUSH_MODAL: u64 = 0x9054_0001;
-/// 配置仓库推送弹窗取消按钮键。
 pub const NODE_REPO_PUSH_MODAL_CANCEL: u64 = 0x9054_0002;
-/// 配置仓库推送弹窗预览按钮键。
 pub const NODE_REPO_PUSH_MODAL_PREVIEW: u64 = 0x9054_0003;
-/// 配置仓库推送弹窗确认推送按钮键。
 pub const NODE_REPO_PUSH_MODAL_SUBMIT: u64 = 0x9054_0004;
 
-/// 渲染 `#220` 页面专属业务弹窗槽位（旧 YAML 导入 / 仓库绑定 / 自定义提交推送）。
-///
-/// 全部弹窗采用标准 `StandardModal`、`escape_dismissible(true)` 与显式「取消」按钮，
-/// 校验失败时原样保留用户输入并在内联 `AlertDesc` 提示原因。
 pub fn draw_page_modals_slot(view: &mut ViewBuilder<'_>, state: &UiState) -> bool {
     let s = strings_for(state);
     let mut rendered = false;

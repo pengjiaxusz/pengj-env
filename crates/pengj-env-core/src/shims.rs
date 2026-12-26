@@ -1,12 +1,3 @@
-//! 主程序启发式发现（`AppDiscovery`）与 Manifest 增量启动器同步引擎（`ShimSync`，ADR-0008）。
-//!
-//! 彻底淘汰分散的 `exe_list.txt` / `exe_white_list.txt` / `exe_startup_list.txt` 中间名单
-//! 与每次暴力清空重建 `_Shims` 的做法：
-//! - `AppDiscovery` 结合纯 Rust PE 子系统/图标特征、规范化目录名相似度、路径深度、体积信号
-//!   与声明式 `pin` / `ignore` / `extra` 覆盖自动锁定主程序并输出可解释评分；
-//! - `ShimSync` 基于 `<state_dir>/shims-manifest.json` 计算最小增量 `DiffReconcile`
-//!   （Create / Update / Remove / Keep），绝不误删用户在 `_Shims` 目录手工放入的其他文件。
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,13 +8,10 @@ use crate::config::expand_vars;
 use crate::pe_inspect::{PeMachine, PeSubsystem, inspect_pe_file};
 use crate::{CoreError, PlatformKind, current_platform};
 
-/// 判定为“程序文件夹”的特征文件扩展名。
 const PROGRAM_FILE_EXTS: &[&str] = &[
     "exe", "ahk", "ahk2", "dll", "bat", "cmd", "msi", "lnk", "py", "sh", "appimage",
 ];
-/// 判定为“程序文件夹”的特征子目录名（小写）。
 const PROGRAM_SUBFOLDERS: &[&str] = &["release", "build", "bin"];
-/// 扫描主程序时自动跳过的噪音子目录（小写）。
 const SKIP_SUBDIRS: &[&str] = &[
     "site-packages",
     "lib",
@@ -48,7 +36,6 @@ const SKIP_SUBDIRS: &[&str] = &[
     "__pycache__",
     ".git",
 ];
-/// 明确排除的辅助/卸载可执行文件名片段（小写）。
 const HARD_EXCLUDED_STEMS: &[&str] = &[
     "unins000",
     "unins001",
@@ -57,7 +44,6 @@ const HARD_EXCLUDED_STEMS: &[&str] = &[
     "notification_helper",
     "elevation_service",
 ];
-/// 启发式降权的辅助/安装关键词（小写）。
 const PENALTY_NAME_KEYWORDS: &[&str] = &[
     "uninstall",
     "setup",
@@ -75,29 +61,20 @@ const PENALTY_NAME_KEYWORDS: &[&str] = &[
     "daemon",
     "console",
 ];
-/// 启发式降权的辅助路径词（小写）。
 const PENALTY_PATH_SEGMENTS: &[&str] = &["utility", "tools", "assets", "helpers", "redist"];
 
-/// 受管启动器输出类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LauncherType {
-    /// Windows `.lnk` 原生快捷方式（Windows 默认）。
     Lnk,
-    /// Windows `.cmd` 批处理封装。
     Cmd,
-    /// Windows `.ps1` PowerShell 封装。
     Ps1,
-    /// Windows `.vbs` 无弹窗脚本封装。
     Vbs,
-    /// 符号链接（Windows `.exe` symlink 或 Linux 无扩展名 symlink）。
     Symlink,
-    /// Linux POSIX shell wrapper（Linux 默认）。
     Wrapper,
 }
 
 impl LauncherType {
-    /// 返回目标平台下的默认启动器类型。
     #[must_use]
     pub const fn default_for(platform: PlatformKind) -> Self {
         match platform {
@@ -106,7 +83,6 @@ impl LauncherType {
         }
     }
 
-    /// 返回该启动器对应的文件扩展名（无扩展名时返回 `None`）。
     #[must_use]
     pub const fn extension(self, platform: PlatformKind) -> Option<&'static str> {
         match self {
@@ -122,7 +98,6 @@ impl LauncherType {
         }
     }
 
-    /// 拼装给定启动器逻辑名对应的最终文件名。
     #[must_use]
     pub fn file_name(self, stem: &str, platform: PlatformKind) -> String {
         match self.extension(platform) {
@@ -132,27 +107,17 @@ impl LauncherType {
     }
 }
 
-/// 合并后的生效 `[shims]` 声明式配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShimsConfig {
-    /// 需要自动扫描的便携软件根目录列表（支持 `%VAR%` / `${VAR}` 展开）。
     pub roots: Vec<String>,
-    /// 启动器输出目录（留空时 Windows 默认 `<first_root>/_Shims`，Linux 默认 `~/.local/bin`）。
     pub output_dir: Option<String>,
-    /// 启动器输出类型（留空时按平台自动选择默认类型）。
     pub launcher_type: Option<LauncherType>,
-    /// Windows：若开始菜单已存在指向同一目标的 `.lnk`，则跳过生成（默认 `true`）。
     pub skip_existing_start_menu: bool,
-    /// Windows：是否将受管启动器增量同步至用户开始菜单 `Programs/_Shims`（默认 `true`）。
     pub sync_start_menu: bool,
-    /// Windows（opt-in，默认空）：同步至 `Start Menu/Programs/Startup` 的启动器逻辑名列表。
     pub startup_apps: Vec<String>,
-    /// 扫描时忽略的目录名列表（不区分大小写）。
     pub ignore: Vec<String>,
-    /// 纠偏固定映射：`<文件夹名> -> <相对或绝对主程序路径>`。
     pub pin: BTreeMap<String, String>,
-    /// 手动补充扫描范围外的独立可执行文件：`<启动器逻辑名> -> <可执行文件路径>`。
     pub extra: BTreeMap<String, String>,
 }
 
@@ -173,14 +138,12 @@ impl Default for ShimsConfig {
 }
 
 impl ShimsConfig {
-    /// 判断 `[shims]` 配置是否未声明任何扫描根或额外入口。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty() && self.extra.is_empty()
     }
 }
 
-/// 单个候选可执行文件的启发式打分明细。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateScore {
     pub path: PathBuf,
@@ -188,25 +151,17 @@ pub struct CandidateScore {
     pub reasons: Vec<String>,
 }
 
-/// 单个应用目录的 `AppDiscovery` 发现结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredApp {
-    /// 归一化后的启动器逻辑名（不含扩展名）。
     pub shim_name: String,
-    /// 所属程序目录（`extra` 条目为其父目录）。
     pub app_folder: PathBuf,
-    /// 选中的主可执行文件绝对路径。
     pub executable: PathBuf,
-    /// 是否由 `pin` / `extra` 显式声明。
     pub explicit: bool,
-    /// 选中项得分与依据。
     pub score: i32,
     pub reasons: Vec<String>,
-    /// 次优候选列表（便于 `--explain` 与 GUI 诊断微调）。
     pub runner_ups: Vec<CandidateScore>,
 }
 
-/// 完整扫描报告（`pengj-env shims scan` 输出载体）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryReport {
     pub roots: Vec<PathBuf>,
@@ -214,7 +169,6 @@ pub struct DiscoveryReport {
     pub warnings: Vec<String>,
 }
 
-/// 单条受管启动器在 `DiffReconcile` 中的变更动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShimActionKind {
@@ -225,7 +179,6 @@ pub enum ShimActionKind {
     SkipStartMenu,
 }
 
-/// 单条受管启动器的同步计划项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimPlanItem {
     pub shim_name: String,
@@ -236,7 +189,6 @@ pub struct ShimPlanItem {
     pub reason: String,
 }
 
-/// `ShimSync` 完整差异同步计划。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimSyncPlan {
     pub platform: PlatformKind,
@@ -248,7 +200,6 @@ pub struct ShimSyncPlan {
     pub warnings: Vec<String>,
 }
 
-/// `ShimSync` 执行报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimSyncReport {
     pub dry_run: bool,
@@ -260,30 +211,22 @@ pub struct ShimSyncReport {
     pub plan: ShimSyncPlan,
 }
 
-/// 持久化于 `<state_dir>/shims-manifest.json` 的受管清单。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimManifest {
     pub output_dir: PathBuf,
     pub launcher_type: Option<LauncherType>,
-    /// `file_name -> target_exe` 映射，仅包含由 `pengj-env` 生成的文件。
     pub entries: BTreeMap<String, PathBuf>,
-    /// 已同步至开始菜单 `_Shims` 的受管文件名集合。
     #[serde(default)]
     pub start_menu_entries: BTreeSet<String>,
-    /// 已同步至 Windows `Startup` 目录的受管文件名集合。
     #[serde(default)]
     pub startup_entries: BTreeSet<String>,
 }
 
-/// 平台启动器落盘边界抽象（ADR-0005 测试接缝 2）。
 pub trait ShimBackend: Send + Sync {
-    /// 返回后端对应的目标平台。
     fn platform(&self) -> PlatformKind;
 
-    /// 扫描宿主开始菜单中已有的 `.lnk` 目标路径集合（用于去重；Linux 返回空集合）。
     fn existing_start_menu_targets(&self) -> Result<BTreeSet<PathBuf>, CoreError>;
 
-    /// 创建或更新单个启动器文件。
     fn write_launcher(
         &self,
         launcher_path: &Path,
@@ -292,17 +235,13 @@ pub trait ShimBackend: Send + Sync {
         description: &str,
     ) -> Result<(), CoreError>;
 
-    /// 删除单个受管启动器文件。
     fn remove_launcher(&self, launcher_path: &Path) -> Result<(), CoreError>;
 
-    /// 返回 Windows 用户开始菜单 `_Shims` 目标目录（Linux 返回 `None`）。
     fn start_menu_shims_dir(&self) -> Option<PathBuf>;
 
-    /// 返回 Windows 用户 `Startup` 自启目录（Linux 返回 `None`）。
     fn startup_dir(&self) -> Option<PathBuf>;
 }
 
-/// 从可执行文件名推导干净的启动器逻辑名（移除尾部 `Portable`、`x64`、`64` 修饰）。
 #[must_use]
 pub fn derive_shim_name(exe_path: &Path) -> String {
     let raw = exe_path
@@ -344,7 +283,6 @@ pub fn derive_shim_name(exe_path: &Path) -> String {
     }
 }
 
-/// 将应用名或目录名拆分为规范化小写词元（剥离版本号、架构与 `portable` 修饰词）。
 fn normalize_tokens(raw: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -398,7 +336,6 @@ fn is_program_folder(folder: &Path) -> bool {
     false
 }
 
-/// 递归识别根目录下的全部程序文件夹（命中程序文件夹后不再向其内部继续展开子应用）。
 pub fn discover_program_folders(root: &Path, ignored_names: &BTreeSet<String>) -> Vec<PathBuf> {
     let mut result = Vec::new();
     discover_folders_recursive(root, ignored_names, &mut result);
@@ -496,7 +433,6 @@ fn collect_candidates(folder: &Path, platform: PlatformKind) -> Vec<PathBuf> {
     found
 }
 
-/// 对单个程序目录内的全部候选可执行文件执行 PE 感知启发式评分，按总分降序返回。
 #[must_use]
 pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<CandidateScore> {
     let candidates = collect_candidates(folder, platform);
@@ -508,7 +444,6 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
     let folder_tokens = normalize_tokens(folder_name);
     let folder_joined = folder_tokens.join("");
 
-    // 计算目录内最大二进制体积用于相对体积加权
     let sizes: Vec<u64> = candidates
         .iter()
         .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
@@ -533,7 +468,6 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
             let stem_tokens = normalize_tokens(stem);
             let stem_joined = stem_tokens.join("");
 
-            // 1. PE 子系统与图标资源信号（仅针对 .exe 文件）
             let is_exe = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -549,7 +483,6 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 if pe.has_icon {
                     add(25, "pe:icon");
                 }
-                // 非本机架构 PE 降权：避免 x86_64 宿主误选 ARM64 变体（如 DiskInfoA64.exe）
                 if !host_is_arm && matches!(pe.machine, PeMachine::Arm64 | PeMachine::Arm32) {
                     add(-45, "pe:foreign-arch");
                 } else if host_is_arm && matches!(pe.machine, PeMachine::X86_64 | PeMachine::X86) {
@@ -557,7 +490,6 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 }
             }
 
-            // 2. 规范化名称与目录名匹配度
             if !folder_joined.is_empty() && !stem_joined.is_empty() {
                 if stem_joined == folder_joined {
                     add(40, "name:exact");
@@ -570,7 +502,6 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 }
             }
 
-            // 3. 后缀偏好（排除非本机架构后缀如 A64/arm64 避免误加 suffix:64）
             let is_arm_suffix = stem_lower.ends_with("a64")
                 || stem_lower.ends_with("arm64")
                 || stem_lower.ends_with("aarch64")
@@ -584,7 +515,6 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 add(10, "suffix:gui");
             }
 
-            // 4. 路径深度惩罚（根目录深度为 0）
             if let Ok(rel) = path.strip_prefix(folder) {
                 let depth = rel.components().count().saturating_sub(1) as i32;
                 if depth > 0 {
@@ -592,13 +522,11 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 }
             }
 
-            // 5. 短名称轻度加分
             let len_bonus = 12i32 - (stem.len().min(12) as i32);
             if len_bonus > 0 {
                 add(len_bonus, "short-name");
             }
 
-            // 6. 辅助/安装器关键词惩罚
             if PENALTY_NAME_KEYWORDS
                 .iter()
                 .any(|kw| stem_lower.contains(kw))
@@ -617,7 +545,6 @@ pub fn score_folder_candidates(folder: &Path, platform: PlatformKind) -> Vec<Can
                 add(-12, "penalty:path");
             }
 
-            // 7. 二进制体积相对加权（主程序通常远大于辅助小桩程序）
             if max_size > 0 && candidates_size_spread(max_size) {
                 if size == max_size {
                     add(8, "size:largest");
@@ -644,7 +571,6 @@ const fn candidates_size_spread(max_size: u64) -> bool {
     max_size >= 1024
 }
 
-/// 按 `[shims]` 配置执行完整的 `AppDiscovery` 扫描并生成可解释报告。
 pub fn discover_apps(
     config: &ShimsConfig,
     vars: &BTreeMap<String, String>,
@@ -672,7 +598,6 @@ pub fn discover_apps(
     for root in &expanded_roots {
         for folder in discover_program_folders(root, &ignored) {
             let folder_name = folder.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            // 优先匹配声明式 pin 覆盖（大小写不敏感）
             let pinned = config
                 .pin
                 .iter()
@@ -727,7 +652,6 @@ pub fn discover_apps(
         }
     }
 
-    // 追加手动声明的 extra 条目
     for (name, raw_exe) in &config.extra {
         let expanded = expand_vars(raw_exe, vars)?;
         let exe_path = PathBuf::from(&expanded);
@@ -766,7 +690,6 @@ pub fn discover_apps(
     })
 }
 
-/// 解析 `[shims]` 生效输出目录。
 pub fn resolve_shims_output_dir(
     config: &ShimsConfig,
     vars: &BTreeMap<String, String>,
@@ -796,7 +719,6 @@ fn manifest_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join("shims-manifest.json")
 }
 
-/// 从状态目录加载既有受管清单；不存在时返回空清单。
 pub fn load_shim_manifest(state_dir: &Path) -> Result<ShimManifest, CoreError> {
     let path = manifest_file_path(state_dir);
     if !path.exists() {
@@ -818,7 +740,6 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 计算基于受管清单的增量 `ShimSync` 差异计划（零副作用）。
 pub fn plan_shim_sync(
     config: &ShimsConfig,
     vars: &BTreeMap<String, String>,
@@ -900,7 +821,6 @@ pub fn plan_shim_sync(
         });
     }
 
-    // 仅规划清理此前由 pengj-env 托管但本次不再需要的文件，绝不触碰非托管用户文件
     for (old_file, old_target) in &manifest.entries {
         if !desired_files.contains_key(old_file) {
             let launcher_path = if manifest.output_dir.as_os_str().is_empty() {
@@ -948,7 +868,6 @@ pub fn plan_shim_sync(
     })
 }
 
-/// 按计划增量落盘受管启动器并更新受管清单（支持 `--dry-run` 零副作用预演）。
 pub fn apply_shim_sync(
     config: &ShimsConfig,
     vars: &BTreeMap<String, String>,
@@ -1015,7 +934,6 @@ pub fn apply_shim_sync(
         }
     }
 
-    // 增量同步到 Windows 开始菜单 Programs/_Shims（仅操作受管文件）
     let mut new_start_menu_entries = BTreeSet::new();
     if config.sync_start_menu
         && let Some(sm_dir) = backend.start_menu_shims_dir()
@@ -1036,7 +954,6 @@ pub fn apply_shim_sync(
         }
     }
 
-    // 增量同步 opt-in 开机自启项到 Windows Startup 目录
     let mut new_startup_entries = BTreeSet::new();
     if let Some(startup_dir) = backend.startup_dir() {
         if !config.startup_apps.is_empty() {
@@ -1084,7 +1001,6 @@ pub fn apply_shim_sync(
     })
 }
 
-/// 面向宿主操作系统的真实 [`ShimBackend`] 实现。
 #[derive(Debug, Clone)]
 pub struct SystemShimBackend {
     platform: PlatformKind,
@@ -1097,7 +1013,6 @@ impl Default for SystemShimBackend {
 }
 
 impl SystemShimBackend {
-    /// 构造绑定当前宿主平台的真实启动器后端。
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -1355,7 +1270,6 @@ mod tests {
     use crate::pe_inspect::test_helpers::build_minimal_pe64;
     use tempfile::TempDir;
 
-    /// 面向确定性测试的跨平台启动器后端桩（在临时目录写入占位标记文件，支持模拟 Start Menu）。
     struct FakeShimBackend {
         platform: PlatformKind,
         existing_start_menu: BTreeSet<PathBuf>,
@@ -1442,7 +1356,6 @@ mod tests {
         fs::create_dir_all(&app_b).expect("create app_b");
         fs::create_dir_all(&shims_dir).expect("create shims_dir");
 
-        // 用户手工放置的非托管文件，绝不能被误删
         let manual_file = shims_dir.join("my-manual-note.lnk");
         fs::write(&manual_file, "handcrafted").expect("write manual file");
 
@@ -1472,7 +1385,6 @@ mod tests {
             startup_dir: Some(startup_dir.clone()),
         };
 
-        // 首次同步：创建 2 个受管启动器，保留手工文件，同步开始菜单与 opt-in Startup
         let first = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, false, &backend)
             .expect("first sync succeeds");
         assert_eq!(first.created, 2);
@@ -1482,7 +1394,6 @@ mod tests {
         assert!(sm_dir.join("AlphaTool.lnk").exists());
         assert!(startup_dir.join("AlphaTool.lnk").exists());
 
-        // 二次同步（无变更）：应全部 Keep
         let second = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, false, &backend)
             .expect("second sync succeeds");
         assert_eq!(second.created, 0);
@@ -1490,7 +1401,6 @@ mod tests {
         assert_eq!(second.removed, 0);
         assert_eq!(second.kept, 2);
 
-        // 忽略 BetaApp 后再次同步：仅移除 custom_main.lnk，手工文件依然完好
         cfg.ignore.push(String::from("BetaApp"));
         let third = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, false, &backend)
             .expect("third sync succeeds");
@@ -1540,7 +1450,6 @@ mod tests {
             startup_dir: None,
         };
 
-        // dry-run 绝不写文件也不写 manifest
         let dry = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, true, &backend)
             .expect("dry-run succeeds");
         assert_eq!(dry.skipped, 1);
@@ -1548,14 +1457,12 @@ mod tests {
         assert!(!shims_dir.exists());
         assert!(!manifest_file_path(&state_dir).exists());
 
-        // 真正同步后创建 mycli.cmd 并跳过 AlreadyInstalled
         let applied = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, false, &backend)
             .expect("apply succeeds");
         assert_eq!(applied.skipped, 1);
         assert_eq!(applied.created, 1);
         assert!(shims_dir.join("mycli.cmd").exists());
 
-        // 切换 launcher_type 后应移除旧 .cmd 并创建新 .ps1
         cfg.launcher_type = Some(LauncherType::Ps1);
         let switched = apply_shim_sync(&cfg, &BTreeMap::new(), &state_dir, false, &backend)
             .expect("switch type succeeds");
@@ -1629,7 +1536,6 @@ mod tests {
         let x64_pe = crate::pe_inspect::test_helpers::build_minimal_pe64(2, true);
         let mut arm64_pe =
             crate::pe_inspect::test_helpers::build_minimal_pe_with_machine(0xAA64, 2, true);
-        // 故意把 ARM64 变体体积做大，验证架构降权仍能稳定选中 x64 主程序
         arm64_pe.resize(2 * 1024 * 1024, 0);
         fs::write(&x64_exe, &x64_pe).expect("write x64");
         fs::write(&arm64_exe, &arm64_pe).expect("write arm64");

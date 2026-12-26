@@ -1,9 +1,3 @@
-//! 声明式环境变量同步引擎（`EnvSync`，ADR-0008）。
-//!
-//! 负责将 `[env]` 配置中的系统级与用户级环境变量及 `PATH` 列表进行拓扑依赖展开、
-//! 去重、失效目录清理与用户遮蔽变量清理，并通过 [`EnvStore`] trait 边界隔离
-//! Windows 注册表/`WM_SETTINGCHANGE` 与 Linux `environment.d`/POSIX shell 落盘副作用。
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -12,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::expand_vars;
 use crate::{CoreError, PlatformKind, current_platform};
 
-/// CLI 同步作用域筛选器。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EnvScope {
@@ -23,7 +16,6 @@ pub enum EnvScope {
 }
 
 impl EnvScope {
-    /// 判断指定目标作用域是否包含在当前筛选范围内。
     #[must_use]
     pub const fn includes(self, target: EnvTargetScope) -> bool {
         match self {
@@ -34,7 +26,6 @@ impl EnvScope {
     }
 }
 
-/// 单个环境变量归属的具体系统或用户作用域。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EnvTargetScope {
@@ -43,7 +34,6 @@ pub enum EnvTargetScope {
 }
 
 impl EnvTargetScope {
-    /// 返回小写作用域标识。
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -53,7 +43,6 @@ impl EnvTargetScope {
     }
 }
 
-/// 环境变量存储类型（Windows 对应 `REG_SZ` 与 `REG_EXPAND_SZ`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvValueKind {
@@ -62,15 +51,11 @@ pub enum EnvValueKind {
     ExpandString,
 }
 
-/// 单一作用域下的环境变量声明配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EnvScopeConfig {
-    /// 写入宿主前是否将变量引用展开为最终值（默认 `true`，对齐原工具可靠展开语义）。
     pub expand_values: bool,
-    /// 普通键值对环境变量。
     pub vars: BTreeMap<String, String>,
-    /// 有序 `PATH` 路径条目列表（与宿主现有 `PATH` 合并去重）。
     pub path: Vec<String>,
 }
 
@@ -85,24 +70,18 @@ impl Default for EnvScopeConfig {
 }
 
 impl EnvScopeConfig {
-    /// 判断该作用域下是否没有任何声明。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty() && self.path.is_empty()
     }
 }
 
-/// 合并后的生效 `[env]` 声明式配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EnvSyncConfig {
-    /// 同步 `PATH` 时是否自动清理本地不存在的失效目录（默认 `true`）。
     pub prune_missing_path: bool,
-    /// 写入系统级变量后，是否自动清理用户级同名遮蔽变量（明确排除 `PATH`，默认 `true`）。
     pub clean_user_shadows: bool,
-    /// 系统级环境变量声明。
     pub system: EnvScopeConfig,
-    /// 用户级环境变量声明。
     pub user: EnvScopeConfig,
 }
 
@@ -118,14 +97,12 @@ impl Default for EnvSyncConfig {
 }
 
 impl EnvSyncConfig {
-    /// 判断 `[env]` 配置是否完全为空。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.system.is_empty() && self.user.is_empty()
     }
 }
 
-/// 单条环境变量同步差异的变更类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvChangeKind {
@@ -135,7 +112,6 @@ pub enum EnvChangeKind {
     RemoveShadow,
 }
 
-/// 计划执行的单条环境变量变更记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvChange {
     pub scope: EnvTargetScope,
@@ -147,7 +123,6 @@ pub struct EnvChange {
     pub pruned_paths: Vec<String>,
 }
 
-/// `EnvSync` 预演差异计划（零副作用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvSyncPlan {
     pub platform: PlatformKind,
@@ -158,7 +133,6 @@ pub struct EnvSyncPlan {
 }
 
 impl EnvSyncPlan {
-    /// 判断是否包含需要系统管理员权限的变更。
     #[must_use]
     pub fn requires_elevation(&self) -> bool {
         self.changes
@@ -167,7 +141,6 @@ impl EnvSyncPlan {
     }
 }
 
-/// `EnvSync` 执行报告。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvSyncReport {
     pub dry_run: bool,
@@ -176,22 +149,17 @@ pub struct EnvSyncReport {
     pub plan: EnvSyncPlan,
 }
 
-/// 平台环境变量存储边界抽象（ADR-0005 测试接缝 1）。
 pub trait EnvStore: Send + Sync {
-    /// 返回存储后端对应的目标平台。
     fn platform(&self) -> PlatformKind;
 
-    /// 检查当前进程是否具备写入系统级环境变量所需的管理员权限。
     fn is_elevated(&self) -> bool;
 
-    /// 读取指定作用域下的当前变量值与存储类型（读取原始未展开值）。
     fn get_var(
         &self,
         scope: EnvTargetScope,
         key: &str,
     ) -> Result<Option<(String, EnvValueKind)>, CoreError>;
 
-    /// 写入指定作用域下的变量值与存储类型。
     fn set_var(
         &self,
         scope: EnvTargetScope,
@@ -200,16 +168,12 @@ pub trait EnvStore: Send + Sync {
         kind: EnvValueKind,
     ) -> Result<(), CoreError>;
 
-    /// 删除指定作用域下的环境变量。
     fn delete_var(&self, scope: EnvTargetScope, key: &str) -> Result<(), CoreError>;
 
-    /// 判断给定路径在目标主机上是否存在（用于 `PATH` 失效目录清理）。
     fn path_exists(&self, path: &str) -> bool;
 
-    /// 广播环境变量变更通知（Windows 为 `WM_SETTINGCHANGE`，Linux 为刷新文件后的空操作）。
     fn broadcast_change(&self) -> Result<bool, CoreError>;
 
-    /// 在批量写入完成后落盘最终聚合视图（Linux 写入 `environment.d` 与 `env.sh`，Windows 默认空操作）。
     fn flush_scope(
         &self,
         _scope: EnvTargetScope,
@@ -220,13 +184,11 @@ pub trait EnvStore: Send + Sync {
     }
 }
 
-/// 判断变量名是否为 `PATH`（忽略大小写）。
 #[must_use]
 fn is_path_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("PATH")
 }
 
-/// 返回平台标准的 `PATH` 变量名。
 #[must_use]
 const fn platform_path_key(platform: PlatformKind) -> &'static str {
     match platform {
@@ -235,7 +197,6 @@ const fn platform_path_key(platform: PlatformKind) -> &'static str {
     }
 }
 
-/// 返回平台标准的 `PATH` 分隔符。
 #[must_use]
 const fn platform_path_sep(platform: PlatformKind) -> char {
     match platform {
@@ -244,7 +205,6 @@ const fn platform_path_sep(platform: PlatformKind) -> char {
     }
 }
 
-/// 判断原始声明值是否包含 `%VAR%` 或 `${VAR}` 变量引用。
 #[must_use]
 fn contains_var_reference(raw: &str) -> bool {
     let bytes = raw.as_bytes();
@@ -264,15 +224,11 @@ fn contains_var_reference(raw: &str) -> bool {
     false
 }
 
-/// 对声明的全部系统与用户变量构建统一展开上下文并按拓扑依赖递归展开。
-///
-/// 彻底解除“必须按字母顺序声明变量”的限制；若存在循环引用则返回 [`CoreError::VariableExpansionDepth`]。
 pub(crate) fn build_expanded_context(
     config: &EnvSyncConfig,
     base_env: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, CoreError> {
     let mut combined = base_env.clone();
-    // 系统声明覆盖宿主旧值，用户声明覆盖系统声明（对齐 Windows/Linux 生效顺序）
     for (k, v) in &config.system.vars {
         if !v.is_empty() {
             combined.insert(k.clone(), v.clone());
@@ -300,12 +256,10 @@ pub(crate) fn build_expanded_context(
     Ok(resolved)
 }
 
-/// 规范化单条路径用于去重比较（去除首尾空白与非根尾部路径分隔符；Windows 忽略大小写）。
 fn normalize_path_for_dedup(raw: &str, platform: PlatformKind) -> String {
     let trimmed = raw.trim();
     let mut s = trimmed.to_string();
     while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
-        // 保留 Windows 盘符根目录如 `C:\`
         if platform == PlatformKind::Windows
             && s.len() == 3
             && s.as_bytes()[1] == b':'
@@ -322,9 +276,6 @@ fn normalize_path_for_dedup(raw: &str, platform: PlatformKind) -> String {
     }
 }
 
-/// 将声明的 `PATH` 列表与宿主现有 `PATH` 合并、去重并按配置清理失效目录。
-///
-/// 返回 `(合并后的 PATH 字符串, 被清理的失效路径列表)`。
 pub fn merge_and_clean_path<F>(
     declared: &[String],
     existing: Option<&str>,
@@ -378,7 +329,6 @@ where
     Ok((kept.join(&sep.to_string()), pruned))
 }
 
-/// 计算声明式环境变量同步计划（纯只读预演，不修改宿主任何状态）。
 pub fn plan_env_sync(
     config: &EnvSyncConfig,
     base_env: &BTreeMap<String, String>,
@@ -399,7 +349,6 @@ pub fn plan_env_sync(
             continue;
         }
 
-        // 1. 普通键值对变量差异计算
         for (key, raw_value) in &scope_cfg.vars {
             if raw_value.trim().is_empty() {
                 warnings.push(format!(
@@ -459,7 +408,6 @@ pub fn plan_env_sync(
                 }
             }
 
-            // 系统级非 PATH 变量若存在用户级同名遮蔽，规划自动清理
             if scope == EnvTargetScope::System
                 && config.clean_user_shadows
                 && !is_path_key(key)
@@ -478,7 +426,6 @@ pub fn plan_env_sync(
             }
         }
 
-        // 2. PATH 列表合并、去重与失效清理
         if !scope_cfg.path.is_empty() {
             let path_key = platform_path_key(platform);
             let existing = store.get_var(scope, path_key)?.map(|(val, _)| val);
@@ -521,7 +468,6 @@ pub fn plan_env_sync(
     })
 }
 
-/// 按计划应用声明式环境变量同步（支持 `--dry-run` 零副作用预演与管理员权限校验）。
 pub fn apply_env_sync(
     config: &EnvSyncConfig,
     base_env: &BTreeMap<String, String>,
@@ -564,7 +510,6 @@ pub fn apply_env_sync(
         }
     }
 
-    // 刷新落盘聚合文件（Linux environment.d / env.sh）
     let expanded_ctx = build_expanded_context(config, base_env)?;
     for scope in touched_scopes {
         let scope_cfg = match scope {
@@ -607,10 +552,6 @@ pub fn apply_env_sync(
     })
 }
 
-/// 将旧版 `pengj-env-tools` 的 `environment_variables.yaml` 转换为标准 `[env]` TOML 片段。
-///
-/// 采用零外部依赖的轻量解析器，完整支持 `HKEY_LOCAL_MACHINE` / `HKEY_CURRENT_USER`、
-/// `REG_SZ` / `REG_EXPAND_SZ` 区块、单引号/双引号标量与 `Path` 列表。
 pub fn import_legacy_yaml_to_toml(yaml_content: &str) -> Result<String, CoreError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Root {
@@ -782,10 +723,6 @@ fn toml_quote(s: &str) -> String {
     }
 }
 
-/// 面向宿主操作系统的真实 [`EnvStore`] 实现。
-///
-/// - Windows：通过内置 PowerShell 调用 `.NET [Microsoft.Win32.Registry]` 精确读写 `REG_SZ` / `REG_EXPAND_SZ` 并广播 `WM_SETTINGCHANGE`。
-/// - Linux：读写 `${XDG_CONFIG_HOME:-~/.config}/environment.d/60-pengj-env.conf` 与 `${XDG_CONFIG_HOME:-~/.config}/pengj-env/env.sh`。
 #[derive(Debug, Clone)]
 pub struct SystemEnvStore {
     platform: PlatformKind,
@@ -803,7 +740,6 @@ impl Default for SystemEnvStore {
 }
 
 impl SystemEnvStore {
-    /// 构造绑定当前宿主平台的真实环境存储。
     #[must_use]
     pub fn new() -> Self {
         let home = std::env::var("HOME")
@@ -818,7 +754,6 @@ impl SystemEnvStore {
         }
     }
 
-    /// 指定 Linux 配置根目录（用于测试与自定义目录）。
     #[must_use]
     pub fn with_linux_config_root(linux_config_root: PathBuf) -> Self {
         Self {
@@ -1161,7 +1096,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// 面向确定性测试的内存环境变量存储桩（ADR-0005）。
     struct FakeEnvStore {
         platform: PlatformKind,
         elevated: bool,
@@ -1258,7 +1192,6 @@ mod tests {
 
     #[test]
     fn expands_variables_regardless_of_alphabetical_order_and_cleans_shadows_and_path() {
-        // 故意让 A_TOOL 引用排在后面的 Z_ROOT，验证拓扑展开不受字母顺序限制
         let mut cfg = EnvSyncConfig::default();
         cfg.system
             .vars
@@ -1269,14 +1202,12 @@ mod tests {
         cfg.user.path = vec![String::from("%A_TOOL%"), String::from("Z:\\_\\missing_dir")];
 
         let store = FakeEnvStore::new(PlatformKind::Windows, true)
-            // 用户作用域存在同名遮蔽变量 Z_ROOT
             .with_var(
                 EnvTargetScope::User,
                 "Z_ROOT",
                 "C:\\old_override",
                 EnvValueKind::String,
             )
-            // 现有用户 Path 包含重复大小写条目与失效目录
             .with_var(
                 EnvTargetScope::User,
                 "Path",
@@ -1296,14 +1227,12 @@ mod tests {
                 .expect("read A_TOOL"),
             Some((String::from("Z:\\_\\bin"), EnvValueKind::ExpandString))
         );
-        // 用户级遮蔽变量 Z_ROOT 已被清理
         assert_eq!(
             store
                 .get_var(EnvTargetScope::User, "Z_ROOT")
                 .expect("read shadow"),
             None
         );
-        // Path 已合并、去重并清理失效目录
         let (path_val, _) = store
             .get_var(EnvTargetScope::User, "Path")
             .expect("read Path")
@@ -1319,14 +1248,12 @@ mod tests {
             .insert(String::from("CLI"), String::from("Z:\\_"));
         let store = FakeEnvStore::new(PlatformKind::Windows, false);
 
-        // dry-run 允许在非管理员模式下预演
         let preview = apply_env_sync(&cfg, &BTreeMap::new(), EnvScope::All, true, &store)
             .expect("dry-run succeeds");
         assert!(preview.dry_run);
         assert_eq!(preview.applied_count, 0);
         assert_eq!(preview.plan.changes.len(), 1);
 
-        // 真正应用时拒绝并返回 ElevationDenied
         let err = apply_env_sync(&cfg, &BTreeMap::new(), EnvScope::All, false, &store)
             .expect_err("non-elevated system sync must fail");
         assert!(matches!(err, CoreError::ElevationDenied(_)));
@@ -1364,7 +1291,6 @@ HKEY_CURRENT_USER:
         assert!(rendered.contains("CLI = 'Z:\\_'"));
         assert!(rendered.contains("NVM_HOME = '%CLI%\\Node.js\\nvm'"));
         assert!(rendered.contains("'%CLI%\\Scoop\\shims'"));
-        // 产出的 TOML 必须能被标准 toml 解析器直接反序列化
         let parsed: toml::Value = toml::from_str(&rendered).expect("valid generated toml");
         assert!(parsed.get("env").is_some());
     }
@@ -1387,7 +1313,6 @@ HKEY_CURRENT_USER:
         cfg.user.path = vec![String::from(r"C:\NotYetCreated")];
 
         let store = FakeEnvStore::new(PlatformKind::Windows, false);
-        // 仅同步 user 作用域时，即使存在 system 变量声明且当前非管理员，也应成功
         let report = apply_env_sync(&cfg, &BTreeMap::new(), EnvScope::User, false, &store)
             .expect("user scope sync succeeds without elevation");
         assert_eq!(report.applied_count, 2);

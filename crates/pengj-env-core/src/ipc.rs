@@ -1,8 +1,3 @@
-//! 本机 NDJSON 控制面 IPC 协议与跨平台传输封装（ADR-0004）。
-//!
-//! 帧编解码基于标准 `Read` / `Write`，同时支持 `tcp://127.0.0.1:<port>` 与 Unix Domain Socket
-//! 两类本机端点，使 Windows 与 Linux 均可无特权完成确定性端到端控制面测试。
-
 #[cfg(unix)]
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -22,10 +17,8 @@ use crate::log_rotator::read_tail_lines;
 use crate::runtime::RuntimeHandle;
 use crate::supervisor::TaskSnapshot;
 
-/// 非阻塞 accept 循环在无新连接时的轮询退避间隔。
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
-/// 客户端发往 `Service` 或 `Agent` 的控制面请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -47,11 +40,9 @@ pub enum IpcRequest {
         auth_token: Option<String>,
     },
     Shutdown,
-    /// 优雅退出控制面但保留已运行的受管守护进程（供自更新/无中断重启使用）。
     ShutdownPreserve,
 }
 
-/// `Service` 或 `Agent` 返回的控制面响应。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
@@ -61,19 +52,16 @@ pub enum IpcResponse {
     Error { code: String, message: String },
 }
 
-/// 后台运行中的本机 IPC 服务端句柄，支持查询实际绑定地址与优雅汇合退出。
 pub struct IpcServerHandle {
     bound_endpoint: String,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl IpcServerHandle {
-    /// 返回服务端实际绑定的本机端点（例如将 `tcp://127.0.0.1:0` 解析为真实端口）。
     pub fn bound_endpoint(&self) -> &str {
         &self.bound_endpoint
     }
 
-    /// 等待后台 IPC accept 线程优雅退出。
     pub fn join(mut self) {
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
@@ -81,7 +69,6 @@ impl IpcServerHandle {
     }
 }
 
-/// 将单条消息编码为一行 NDJSON 并写入输出流。
 pub fn write_ndjson<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), CoreError> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
@@ -90,7 +77,6 @@ pub fn write_ndjson<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result
     Ok(())
 }
 
-/// 从输入流读取一行 NDJSON 并解码为目标消息类型；遇到 EOF 返回 `Ok(None)`。
 pub fn read_ndjson<R: Read, T: for<'de> Deserialize<'de>>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<T>, CoreError> {
@@ -103,11 +89,9 @@ pub fn read_ndjson<R: Read, T: for<'de> Deserialize<'de>>(
     Ok(Some(parsed))
 }
 
-/// 返回平台默认本机 IPC 端点标识。
 pub fn default_ipc_endpoint(scope_name: &str) -> String {
     #[cfg(target_os = "windows")]
     {
-        // v0.1 Windows 默认使用确定性本机回环端点，与 spawn_ipc_server/send_ipc_request 保持一致
         match scope_name {
             "service" => String::from("tcp://127.0.0.1:47911"),
             _ => String::from("tcp://127.0.0.1:47910"),
@@ -120,9 +104,6 @@ pub fn default_ipc_endpoint(scope_name: &str) -> String {
     }
 }
 
-/// 启动非阻塞跨平台本机 IPC 服务端，支持 `tcp://127.0.0.1:<port>` 与 Unix Socket 路径。
-///
-/// 当 `stop` 原子标志被置为 `true` 后，服务端将退出 accept 循环并在 Unix 下自动清理 socket 文件。
 pub fn spawn_ipc_server(
     endpoint: &str,
     handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>,
@@ -211,7 +192,6 @@ pub fn spawn_ipc_server(
     }
 }
 
-/// 向本机 IPC 服务端发送单条请求并等待单条响应。
 pub fn send_ipc_request(endpoint: &str, req: &IpcRequest) -> Result<IpcResponse, CoreError> {
     if let Some(addr) = endpoint.strip_prefix("tcp://") {
         let mut stream = TcpStream::connect(addr)?;
@@ -235,7 +215,6 @@ pub fn send_ipc_request(endpoint: &str, req: &IpcRequest) -> Result<IpcResponse,
     }
 }
 
-/// 将单条控制面请求分发至用户态 `RuntimeHandle`，并返回对应响应。
 pub fn dispatch_agent_request(
     handle: &RuntimeHandle,
     req: IpcRequest,
@@ -327,10 +306,6 @@ pub fn dispatch_agent_request(
     }
 }
 
-/// 将单条控制面请求分发至系统作用域 `RuntimeHandle` 与 `ElevationBroker`。
-///
-/// `LaunchElevated` 请求经 `ElevationBroker` 白名单与 ACL 校验后拉起，其余请求直接复用
-/// `dispatch_agent_request`。
 pub fn dispatch_service_request<L: ElevatedLauncher>(
     handle: &RuntimeHandle,
     broker: &ElevationBroker<L>,
@@ -341,7 +316,6 @@ pub fn dispatch_service_request<L: ElevatedLauncher>(
 ) -> IpcResponse {
     match req {
         IpcRequest::LaunchElevated { task, auth_token } => {
-            // 若配置了本机鉴权令牌，则仅令牌精确匹配时才授予合法调用方身份
             let effective_caller = match expected_token {
                 Some(expected) if auth_token.as_deref() == Some(expected) => {
                     authorized_caller.clone()
@@ -377,7 +351,6 @@ pub fn dispatch_service_request<L: ElevatedLauncher>(
     }
 }
 
-/// 处理单次本机 IPC 短连接：读取一行请求帧、执行回调并回写响应帧。
 fn handle_connection<R: Read, W: Write>(
     reader_stream: R,
     mut writer_stream: W,
@@ -400,7 +373,6 @@ fn handle_connection<R: Read, W: Write>(
     }
 }
 
-/// Unix 平台基于 `UnixListener` / `UnixStream` 的轻量单次请求-响应辅助。
 #[cfg(unix)]
 pub mod unix_transport {
     use std::fs::{self, Permissions};
@@ -412,7 +384,6 @@ pub mod unix_transport {
     use super::{IpcRequest, IpcResponse, read_ndjson, write_ndjson};
     use crate::CoreError;
 
-    /// 绑定指定 Unix Domain Socket 路径，清理残留旧文件并将权限严格限制为 `0600`。
     pub fn bind_socket(path: &Path) -> Result<UnixListener, CoreError> {
         if path.exists() {
             fs::remove_file(path)?;
@@ -425,7 +396,6 @@ pub mod unix_transport {
         Ok(listener)
     }
 
-    /// 向本机 Unix Domain Socket 发送一条控制请求并等待单条响应。
     pub fn send_request(path: &Path, req: &IpcRequest) -> Result<IpcResponse, CoreError> {
         let mut stream = UnixStream::connect(path)?;
         write_ndjson(&mut stream, req)?;
@@ -542,7 +512,6 @@ mod tests {
         server.join().expect("join server");
     }
 
-    /// 跨平台（TCP loopback）端到端测试：覆盖 Status -> Reload -> Restart -> Stop -> Logs -> Shutdown。
     #[test]
     fn tcp_ipc_server_dispatches_full_agent_lifecycle() {
         let tmp = TempDir::new().expect("create temp dir");
@@ -585,7 +554,6 @@ kind = "daemon"
         let endpoint = server.bound_endpoint().to_string();
         assert!(endpoint.starts_with("tcp://127.0.0.1:"));
 
-        // 1. Status
         let status_resp = send_ipc_request(&endpoint, &IpcRequest::Status).expect("send status");
         match status_resp {
             IpcResponse::Status { tasks } => {
@@ -595,7 +563,6 @@ kind = "daemon"
             other => panic!("unexpected status response: {other:?}"),
         }
 
-        // 2. Reload（修改配置新增任务后热重载）
         fs::write(
             &main_cfg,
             r#"
@@ -626,7 +593,6 @@ kind = "gui_app"
             other => panic!("unexpected status response after reload: {other:?}"),
         }
 
-        // 3. Stop -> 4. Restart
         let stop_resp = send_ipc_request(
             &endpoint,
             &IpcRequest::Stop {
@@ -671,7 +637,6 @@ kind = "gui_app"
             other => panic!("unexpected status response after restart: {other:?}"),
         }
 
-        // 5. Logs 与 LaunchElevated 作用域拦截
         let logs_resp = send_ipc_request(
             &endpoint,
             &IpcRequest::Logs {
@@ -704,7 +669,6 @@ kind = "gui_app"
             other => panic!("expected unsupported_scope error, got: {other:?}"),
         }
 
-        // 6. Shutdown 并验证优雅退出
         let shutdown_resp =
             send_ipc_request(&endpoint, &IpcRequest::Shutdown).expect("send shutdown");
         assert!(matches!(shutdown_resp, IpcResponse::Ack { .. }));
@@ -712,7 +676,6 @@ kind = "gui_app"
         server.join();
     }
 
-    /// 跨平台（TCP loopback）端到端测试：覆盖 `service` 作用域提权白名单、拒绝拦截、`strict_elevated_acl` 与优雅退出。
     #[test]
     fn tcp_ipc_service_dispatches_elevated_broker_and_strict_acl() {
         let tmp = TempDir::new().expect("create temp dir");
@@ -790,7 +753,6 @@ privilege = "elevated"
             .expect("spawn service tcp ipc server");
         let endpoint = server.bound_endpoint().to_string();
 
-        // 1. 合法 Elevated 白名单任务应返回 Ack 且包含 pid=
         let ok_resp = send_ipc_request(
             &endpoint,
             &IpcRequest::LaunchElevated {
@@ -809,7 +771,6 @@ privilege = "elevated"
             other => panic!("expected Ack for elevated task, got: {other:?}"),
         }
 
-        // 2. 普通权限任务与未注册任务均返回 elevation_denied
         let user_priv_resp = send_ipc_request(
             &endpoint,
             &IpcRequest::LaunchElevated {
@@ -836,7 +797,6 @@ privilege = "elevated"
             other => panic!("expected elevation_denied for unknown task, got: {other:?}"),
         }
 
-        // 3. 开启 strict_elevated_acl = true 并热重载后：用户目录任务被拒，system_only_dir 任务放行
         let strict_cfg = format!("[runtime]\nstrict_elevated_acl = true\n{user_cfg_content}");
         fs::write(&main_cfg, strict_cfg).expect("enable strict_elevated_acl");
         let reload_resp = send_ipc_request(&endpoint, &IpcRequest::Reload).expect("reload strict");
@@ -878,7 +838,6 @@ privilege = "elevated"
             other => panic!("expected Ack for system-dir task, got: {other:?}"),
         }
 
-        // 4. Shutdown 优雅退出
         let shutdown_resp =
             send_ipc_request(&endpoint, &IpcRequest::Shutdown).expect("send service shutdown");
         assert!(matches!(shutdown_resp, IpcResponse::Ack { .. }));
@@ -886,7 +845,6 @@ privilege = "elevated"
         server.join();
     }
 
-    /// Unix 平台端到端测试：验证 Unix Socket 0600 权限、完整控制流与退出时自动清理 socket 文件。
     #[cfg(unix)]
     #[test]
     fn unix_ipc_server_enforces_0600_permissions_and_cleans_up_on_shutdown() {
@@ -1041,7 +999,6 @@ privilege = "elevated"
     fn task_snapshot_ndjson_roundtrips_last_exit_code_and_defaults_legacy_json() {
         use crate::{RuntimeScope, TaskFingerprint, TaskKind};
 
-        // 带 last_exit_code 的新快照应完整往返
         let fp: TaskFingerprint = serde_json::from_str("\"fp-test\"").expect("parse fingerprint");
         let resp = IpcResponse::Status {
             tasks: vec![TaskSnapshot {
@@ -1065,7 +1022,6 @@ privilege = "elevated"
             .expect("some status");
         assert_eq!(decoded, resp);
 
-        // 缺少 last_exit_code 字段的旧版 JSON 应向后兼容反序列化为 None
         let legacy_line = r#"{"status":"status","tasks":[{"name":"legacy-task","kind":"daemon","scope":"user","state":"running","pid":99,"consecutive_failures":0,"restart_count":0,"next_restart_at_ms":null,"fingerprint":"fp-legacy"}]}"#;
         let mut legacy_reader =
             BufReader::new(Cursor::new(format!("{legacy_line}\n").into_bytes()));

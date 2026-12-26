@@ -1,10 +1,3 @@
-//! 基于 `unbound-ui` `NavigationShell` 同源几何的八页视图无头布局验证。
-//!
-//! 本模块直接消费 [`crate::scene::build_navigation_shell`]、
-//! [`crate::scene::compute_content_layout`] 与 [`crate::scene::compute_page_toolbar_buttons`]
-//! 产出的真实几何，在无 GPU 与无显示服务器的 CI 环境中毫秒级完成防重叠、防裁剪、
-//! 交互目标最小尺寸与对比度几何断言。
-
 use unbound_headless::{Frame, FrameBuilder, Harness, NodeKind, Report};
 use unbound_math::{Rect, Vec2};
 use unbound_theme::{Palette, ThemeKind, ThemePreference, Token};
@@ -16,10 +9,8 @@ use crate::scene::{
 };
 use crate::state::{FeedbackBanner, NavPage, UiState};
 
-/// 桌面窗口默认逻辑视口尺寸。
 pub const DEFAULT_VIEWPORT: Rect = Rect::new(0.0, 0.0, 1120.0, 720.0);
 
-/// 应用侧语义颜色表（映射到 `unbound-theme` 调色板）。
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedColors {
     pub kind: ThemeKind,
@@ -32,7 +23,6 @@ pub struct ResolvedColors {
     pub banner_fg: [u8; 3],
 }
 
-/// 根据三态主题偏好构建 `unbound-theme::Palette` 并解析用于几何对比度检查的 sRGB 配色。
 pub fn resolve_theme_colors(mode: ThemePreference) -> (Palette, ResolvedColors) {
     match mode.resolve(true) {
         ThemeKind::Dark | ThemeKind::HighContrast => {
@@ -82,7 +72,6 @@ pub fn resolve_theme_colors(mode: ThemePreference) -> (Palette, ResolvedColors) 
     }
 }
 
-/// 根据当前 `UiState` 与真实 `NavigationShell` 几何构建标准 `unbound-headless::Frame`。
 pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
     let (_palette, colors) = resolve_theme_colors(state.theme);
     let mut shell = build_navigation_shell(state);
@@ -92,7 +81,6 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
     let mut b = FrameBuilder::new(viewport);
     b.open(NodeKind::Container, viewport, "Root");
 
-    // 1. 左侧真实 NavigationShell 导航栏与条目几何
     b.open(NodeKind::Container, nav_layout.pane_rect, "NavigationPane");
     for (idx, row) in nav_layout.rows.iter().enumerate() {
         let Some(item_id) = row.item_id() else {
@@ -120,9 +108,8 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         b.close();
         b.close();
     }
-    b.close(); // 关闭 NavigationPane
+    b.close();
 
-    // 2. 右侧主内容卡片区域（与 NavigationShell::content_rect 完全一致）
     b.open(
         NodeKind::Container,
         nav_layout.content_rect,
@@ -176,7 +163,7 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
             b.close();
             b.close();
         }
-        b.close(); // 关闭 NavigationHeader
+        b.close();
     }
 
     if let Some(banner_rect) = content_layout.offline_banner_rect {
@@ -233,7 +220,6 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
         b.close();
     }
 
-    // 3. 页面主体（包含同源工具栏与内容区）
     let body_rect = content_layout.page_body_rect;
     b.open(NodeKind::Container, body_rect, "PageBody");
     b.set_scrollable(true);
@@ -324,15 +310,14 @@ pub fn build_frame(state: &UiState, viewport: Rect) -> Frame {
             "SystemRow",
         ),
         NavPage::Settings => {
-            // 设置页由声明式 `ViewBuilder::settings_system` 全出血承载，不再维护影子设置页副本。
             b.open(NodeKind::Container, body_rect, "UnifiedSettingsHost");
             b.close();
         }
     }
 
-    b.close(); // 关闭 PageBody
-    b.close(); // 关闭 NavigationContent
-    b.close(); // 关闭 Root
+    b.close();
+    b.close();
+    b.close();
     b.build()
 }
 
@@ -553,7 +538,6 @@ fn inset_rect(rect: Rect, dx: f32, dy: f32) -> Rect {
     )
 }
 
-/// 运行 `unbound-headless::Harness` 对当前状态构建的帧执行全部五项几何规则校验。
 pub fn verify_layout(state: &UiState, viewport: Rect) -> Report {
     let frame = build_frame(state, viewport);
     Harness::run(&frame)

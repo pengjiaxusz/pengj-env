@@ -1,11 +1,3 @@
-//! 配置校验、启动计划与配置仓库同步页。
-//!
-//! - 明确保持声明式 TOML 只读不回写语义（Gap #11）；
-//! - 展示启动计划的 `after` 依赖链与 `source_label` 来源分片；
-//! - 为配置目录与状态目录提供复制与打开操作标签（Gap #12）；
-//! - Repo Sync 区域展示 `Bind` 入口、对称 `Preview Pull` / `Preview Push`、`dirty_files` 脏文件清单，
-//!   以及 `local.toml` 未被忽略时的独立高危 `AlertDesc` 警示（Gap #13 / #14）。
-
 use unbound_ui::canvas::UiCanvas;
 use unbound_ui::icons::FluentIcon;
 use unbound_ui::math::Rect;
@@ -21,7 +13,6 @@ use crate::scene::{
 };
 use crate::state::UiState;
 
-/// 绘制 `Config & Plan` 与 `Repo Sync` 视图（支持垂直滚动）。
 pub fn draw_config_page(
     state: &UiState,
     body_rect: Rect,
@@ -37,7 +28,6 @@ pub fn draw_config_page(
 
     canvas.push_clip(body_rect);
 
-    // 1. 只读配置校验状态卡片（声明式 TOML 只读不回写）
     if let Some(err) = state.config_overview.validation_error.as_deref() {
         let h = 64.0;
         if y + h >= top && y <= bottom {
@@ -76,7 +66,6 @@ pub fn draw_config_page(
         y += INFO_ROW_HEIGHT + ROW_GAP;
     }
 
-    // 2. `local.toml` 未忽略高危警示（独立于常规状态条，醒目提示泄漏风险，Gap #14）
     let repo = &state.repo_status;
     if repo.local_toml_exists && !repo.local_toml_ignored {
         let h = BANNER_HEIGHT + 14.0;
@@ -95,7 +84,6 @@ pub fn draw_config_page(
         y += h + ROW_GAP;
     }
 
-    // 3. 配置仓库状态与绑定/预览入口（Gap #13）
     let repo_desc = if repo.is_git_repo {
         let remote = repo.remote_url.as_deref().unwrap_or("-");
         let sync_delta = format!("+{} / -{}", repo.ahead, repo.behind);
@@ -125,7 +113,6 @@ pub fn draw_config_page(
     node_idx += 1;
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 4. 对称的 Pull / Push 预览摘要
     if let Some(sync_view) = &state.repo_preview {
         if y + INFO_ROW_HEIGHT >= top && y <= bottom {
             let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
@@ -151,7 +138,6 @@ pub fn draw_config_page(
         y += INFO_ROW_HEIGHT + ROW_GAP;
     }
 
-    // 5. 脏文件清单展开区（Gap #14）
     if !repo.dirty_files.is_empty() {
         let items: Vec<SettingsExpanderItem> = repo
             .dirty_files
@@ -187,7 +173,6 @@ pub fn draw_config_page(
         y += h + ROW_GAP;
     }
 
-    // 6. 配置目录与状态目录（提供复制与打开标签，Gap #12）
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         let rect = Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT);
         let dir_action = format!("{} · {}", s.action_copy, s.action_open_dir);
@@ -226,7 +211,6 @@ pub fn draw_config_page(
     node_idx += 1;
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 7. 启动计划拓扑项（含 `after` 依赖链与 `source_label` 来源分片，Gap #11）
     if state.plan_items.is_empty() {
         let h = BANNER_HEIGHT + 8.0;
         if y + h >= top && y <= bottom {
@@ -284,7 +268,6 @@ pub fn draw_config_page(
     canvas.pop_clip();
 }
 
-/// 计算 `Config & Plan` 视图内与绘制同源的交互热区（校验、绑定仓库、目录复制与打开）。
 #[must_use]
 pub fn compute_config_hit_targets(
     state: &UiState,
@@ -298,7 +281,6 @@ pub fn compute_config_hit_targets(
     let mut y = body_rect.origin.y - scroll_y.max(0.0);
     let mut targets = Vec::new();
 
-    // 1. 只读配置校验卡片
     let validation_h = if state.config_overview.validation_error.is_some() {
         64.0
     } else {
@@ -312,13 +294,11 @@ pub fn compute_config_hit_targets(
     }
     y += validation_h + ROW_GAP;
 
-    // 2. local.toml 未忽略高危警示
     let repo = &state.repo_status;
     if repo.local_toml_exists && !repo.local_toml_ignored {
         y += BANNER_HEIGHT + 14.0 + ROW_GAP;
     }
 
-    // 3. 配置仓库状态与绑定入口
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         targets.push(HitTarget {
             rect: Rect::new(body_rect.origin.x, y, width, INFO_ROW_HEIGHT),
@@ -327,12 +307,10 @@ pub fn compute_config_hit_targets(
     }
     y += INFO_ROW_HEIGHT + ROW_GAP;
 
-    // 4. 预览摘要
     if state.repo_preview.is_some() {
         y += INFO_ROW_HEIGHT + ROW_GAP;
     }
 
-    // 5. 脏文件清单展开区
     if !repo.dirty_files.is_empty() {
         let items: Vec<SettingsExpanderItem> = repo
             .dirty_files
@@ -350,7 +328,6 @@ pub fn compute_config_hit_targets(
         y += h + ROW_GAP;
     }
 
-    // 6. 配置目录与状态目录（左右分半分别绑定 CopyText 与 OpenDirectory）
     let half_w = (width * 0.5).max(80.0);
     if y + INFO_ROW_HEIGHT >= top && y <= bottom {
         let dir = state.config_overview.config_dir.clone();

@@ -1,5 +1,3 @@
-//! 桌面客户端纯函数状态机与筛选归约逻辑。
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -26,7 +24,6 @@ use crate::client::{
 use crate::i18n::PengjEnvStrings;
 use unbound_i18n::Locale;
 
-/// 桌面客户端八大主导航页（完整覆盖 CLI 全部功能域与 Win11 模块化设置系统）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavPage {
@@ -41,10 +38,8 @@ pub enum NavPage {
     Settings,
 }
 
-/// 统一复用 `unbound-theme` 三态主题偏好（Light / Dark / System / HighContrast）。
 pub type ThemeMode = ThemePreference;
 
-/// 通过纯内存 JSON 快照深拷贝 [`SettingsStore`]（保留内置配置、扩展命名空间与未知字段）。
 #[must_use]
 pub fn clone_settings_store(store: &SettingsStore) -> SettingsStore {
     store
@@ -59,7 +54,6 @@ pub fn clone_settings_store(store: &SettingsStore) -> SettingsStore {
         .unwrap_or_default()
 }
 
-/// 读取 [`SettingsStore`] 中的外观主题偏好（[`ThemePreference`]）。
 #[must_use]
 pub const fn store_theme_preference(store: &SettingsStore) -> ThemePreference {
     match store.builtin().appearance.theme {
@@ -70,7 +64,6 @@ pub const fn store_theme_preference(store: &SettingsStore) -> ThemePreference {
     }
 }
 
-/// 将 [`ThemePreference`] 写入 [`SettingsStore`] 的外观配置段。
 pub fn set_store_theme_preference(store: &mut SettingsStore, pref: ThemePreference) {
     let core_theme = match pref {
         ThemePreference::System => CoreThemeMode::System,
@@ -83,13 +76,11 @@ pub fn set_store_theme_preference(store: &mut SettingsStore, pref: ThemePreferen
     });
 }
 
-/// 读取 [`SettingsStore`] 中的窗口后景材质偏好（[`BackdropPreference`]）。
 #[must_use]
 pub const fn store_backdrop_preference(store: &SettingsStore) -> BackdropPreference {
     store.builtin().appearance.backdrop
 }
 
-/// 任务总览页的作用域筛选条件。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScopeFilter {
     #[default]
@@ -98,7 +89,6 @@ pub enum ScopeFilter {
     System,
 }
 
-/// 任务总览页的运行状态筛选条件。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StateFilter {
     #[default]
@@ -107,14 +97,12 @@ pub enum StateFilter {
     Attention,
 }
 
-/// 顶部状态反馈条消息级别。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedbackBanner {
     Info(String),
     Error(String),
 }
 
-/// 环境变量差异变更类型筛选条件。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EnvChangeKindFilter {
     #[default]
@@ -125,7 +113,6 @@ pub enum EnvChangeKindFilter {
     RemoveShadow,
 }
 
-/// 应用启动器页的独立子视图选项卡（发现评分 / 同步差异）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ShimsViewTab {
     #[default]
@@ -133,7 +120,6 @@ pub enum ShimsViewTab {
     SyncDiff,
 }
 
-/// 应用启动器同步差异动作筛选条件。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ShimsActionFilter {
     #[default]
@@ -145,7 +131,6 @@ pub enum ShimsActionFilter {
     Skip,
 }
 
-/// 旧版环境变量 YAML 导入预览弹窗状态（只读转换，不写回配置文件）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LegacyYamlModalState {
     pub input: String,
@@ -153,7 +138,6 @@ pub struct LegacyYamlModalState {
     pub error: Option<String>,
 }
 
-/// 配置仓库绑定弹窗当前激活的文本输入字段。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RepoBindField {
     #[default]
@@ -161,7 +145,6 @@ pub enum RepoBindField {
     Branch,
 }
 
-/// 配置仓库绑定弹窗状态（校验失败时保留用户输入原值并显示内联错误）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoBindModalState {
     pub target: String,
@@ -183,7 +166,6 @@ impl Default for RepoBindModalState {
     }
 }
 
-/// 配置仓库自定义提交消息推送弹窗状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoPushModalState {
     pub commit_message: String,
@@ -201,7 +183,6 @@ impl Default for RepoPushModalState {
     }
 }
 
-/// 需要模态二次确认的高风险副作用动作（支持显式取消与 `Esc` 回滚）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     StopTask {
@@ -224,41 +205,34 @@ pub enum ConfirmAction {
     },
 }
 
-/// 异步忙碌锁（`pending_ops`）全局重载键。
 pub const PENDING_OP_RELOAD: &str = "reload";
 
-/// 构造任务重启/启动/恢复操作的统一忙碌锁键。
 #[must_use]
 pub fn pending_op_restart_key(name: &str, scope: RuntimeScope) -> String {
     format!("restart:{name}:{scope:?}")
 }
 
-/// 构造任务停止操作的统一忙碌锁键。
 #[must_use]
 pub fn pending_op_stop_key(name: &str, scope: RuntimeScope) -> String {
     format!("stop:{name}:{scope:?}")
 }
 
-/// 构造提权启动操作的统一忙碌锁键。
 #[must_use]
 pub fn pending_op_elevated_key(name: &str) -> String {
     format!("elevated:{name}")
 }
 
-/// 构造控制面停止操作的统一忙碌锁键。
 #[must_use]
 pub fn pending_op_shutdown_key(scope: RuntimeScope) -> String {
     format!("shutdown:{scope:?}")
 }
 
-/// 构造开机引导操作的统一忙碌锁键。
 #[must_use]
 pub fn pending_op_bootstrap_key(op: BootstrapOperation, mode: BootstrapMode) -> String {
     format!("bootstrap:{}:{}", op.as_str(), mode.as_str())
 }
 
 impl ConfirmAction {
-    /// 返回与 `pending_ops` 读写完全一致的统一异步操作锁键。
     #[must_use]
     pub fn pending_op_key(&self) -> String {
         match self {
@@ -273,14 +247,12 @@ impl ConfirmAction {
         }
     }
 
-    /// 返回受操作影响的对象名称，供模态确认框显式展示。
     #[must_use]
     pub fn target_label(&self) -> String {
         let s = PengjEnvStrings::for_locale(Locale::EnUs);
         self.target_label_localized(&s)
     }
 
-    /// 返回按指定语种本地化的受操作影响对象名称。
     #[must_use]
     pub fn target_label_localized(&self, s: &PengjEnvStrings) -> String {
         match self {
@@ -295,7 +267,6 @@ impl ConfirmAction {
         }
     }
 
-    /// 标识该动作是否属于高危/破坏性操作（用于确认框默认焦点安全策略）。
     #[must_use]
     pub const fn is_destructive(&self) -> bool {
         matches!(
@@ -313,14 +284,12 @@ impl ConfirmAction {
         )
     }
 
-    /// 返回用于模态确认框的人类可读二次确认说明。
     #[must_use]
     pub fn prompt_label(&self) -> String {
         let s = PengjEnvStrings::for_locale(Locale::EnUs);
         self.prompt_label_localized(&s)
     }
 
-    /// 返回按指定语种本地化的模态确认框二次确认说明。
     #[must_use]
     pub fn prompt_label_localized(&self, s: &PengjEnvStrings) -> String {
         match self {
@@ -375,7 +344,6 @@ impl ConfirmAction {
     }
 }
 
-/// 桌面客户端完整视图状态。
 #[derive(Debug)]
 pub struct UiState {
     pub page: NavPage,
@@ -387,7 +355,6 @@ pub struct UiState {
     pub log_query: String,
     pub logs_errors_only: bool,
     pub log_limit: usize,
-    /// 日志页任务直达下拉选择器（`SelectDesc`）展开状态。
     pub log_task_select_open: bool,
     pub logs: Vec<String>,
     pub log_buffer: Arc<ConsoleBuffer>,
@@ -401,7 +368,6 @@ pub struct UiState {
     pub bootstrap_steps: Vec<BootstrapStepView>,
     pub bootstrap_step_count: usize,
     pub bootstrap_mode: BootstrapMode,
-    /// 当前选中用于 Dry-Run 预览的 Bootstrap 操作类型（Install/Uninstall/Start/Stop）。
     pub bootstrap_preview_op: BootstrapOperation,
     pub bootstrap_status: Option<BootstrapStatusReport>,
     pub bootstrap_preview: Option<BootstrapPreviewView>,
@@ -419,31 +385,18 @@ pub struct UiState {
     pub repo_preview: Option<RepoSyncView>,
     pub pending_confirm: Option<ConfirmAction>,
     pub feedback: Option<FeedbackBanner>,
-    /// 正在执行的异步操作键集合，用于加载 spinner 与防连击锁定。
     pub pending_ops: BTreeSet<String>,
-    /// 右侧只读任务详情抽屉当前选中的任务标识与作用域。
     pub detail_task: Option<(String, RuntimeScope)>,
-    /// 顶部聚合告警横幅的展开/详情弹窗状态。
     pub aggregated_alerts_open: bool,
-    /// `Service` 作用域独立反馈与错误历史记录。
     pub service_feedback_history: Vec<String>,
-    /// EnvSync 差异表的作用域筛选条件。
     pub env_scope_filter: ScopeFilter,
-    /// EnvSync 差异表的变更类型筛选条件。
     pub env_kind_filter: EnvChangeKindFilter,
-    /// EnvSync 已展开查看 Before/After 文本对比的键集合。
     pub env_expanded_keys: BTreeSet<String>,
-    /// App Shims 独立双视图选项卡（发现评分 / 同步差异）。
     pub shims_view_tab: ShimsViewTab,
-    /// App Shims 同步差异动作筛选条件。
     pub shims_action_filter: ShimsActionFilter,
-    /// App Shims 已展开评分依据或路径详情的条目键集合。
     pub shims_expanded_keys: BTreeSet<String>,
-    /// 旧版环境变量 YAML 导入预览弹窗状态。
     pub legacy_yaml_modal: Option<LegacyYamlModalState>,
-    /// 配置仓库绑定弹窗状态。
     pub repo_bind_modal: Option<RepoBindModalState>,
-    /// 配置仓库推送提交消息弹窗状态。
     pub repo_push_modal: Option<RepoPushModalState>,
 }
 
@@ -569,15 +522,11 @@ impl Default for UiState {
     }
 }
 
-/// 驱动 `UiState` 演进的纯数据动作枚举。
 #[derive(Debug)]
 pub enum UiAction {
     Navigate(NavPage),
-    /// 按标准三态顺序循环主题（`Light -> Dark -> System -> Light`）。
     ToggleTheme,
-    /// 显式设置三态或高对比度主题偏好并同步至 `settings.builtin().appearance.theme`。
     SetTheme(ThemePreference),
-    /// 应用完整的 `unbound_ui::SettingsStore` 并同步顶层主题偏好。
     ApplySettings(Box<SettingsStore>),
     SetScopeFilter(ScopeFilter),
     SetStateFilter(StateFilter),
@@ -652,7 +601,6 @@ pub enum UiAction {
     CloseRepoPushModal,
 }
 
-/// 纯函数状态归约器：输入动作更新 `UiState`，不含任何 I/O 副作用。
 pub fn reduce(state: &mut UiState, action: UiAction) {
     match action {
         UiAction::Navigate(page) => {
@@ -733,7 +681,6 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
                 state.repo_status = status.repo_status;
             }
 
-            // 若当前选中任务为空或已消失，自动选中首个可见任务便于无缝查看日志
             let selected_exists = state
                 .selected_task
                 .as_ref()
@@ -851,7 +798,6 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
                     modal.error = None;
                 }
                 Err(err) => {
-                    // 校验/解析失败时严禁清空用户输入
                     modal.error = Some(err);
                 }
             }
@@ -883,7 +829,6 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
             }
         }
         UiAction::SetRepoBindError(error) => {
-            // 校验失败仅更新错误提示，严禁清空用户已输入的 target / branch
             let modal = state
                 .repo_bind_modal
                 .get_or_insert_with(RepoBindModalState::default);
@@ -920,7 +865,6 @@ pub fn reduce(state: &mut UiState, action: UiAction) {
     }
 }
 
-/// 按日志行前缀与关键字推断控制台流向与级别，用于 `ConsoleBuffer` 着色与筛选。
 #[must_use]
 pub fn classify_log_line(raw: &str) -> (LogStream, LogLevel) {
     let lower = raw.to_ascii_lowercase();
@@ -952,7 +896,6 @@ pub fn classify_log_line(raw: &str) -> (LogStream, LogLevel) {
 }
 
 impl UiState {
-    /// 清空任务日志列表与持久化控制台缓冲区，并重置终端视图滚动状态。
     pub fn clear_log_buffer(&mut self) {
         self.logs.clear();
         if !self.log_buffer.is_empty() {
@@ -961,7 +904,6 @@ impl UiState {
         self.log_terminal_state = TerminalViewState::new();
     }
 
-    /// 将当前日志行重建为持久化 `Arc<ConsoleBuffer>`（保留 ANSI 色彩与 `\r` 进度覆写）。
     pub fn rebuild_log_buffer(&mut self) {
         let mut buffer = ConsoleBuffer::new();
         for line in &self.logs {
@@ -976,7 +918,6 @@ impl UiState {
         self.log_buffer = Arc::new(buffer);
     }
 
-    /// 返回按当前作用域与状态筛选后的任务列表。
     pub fn visible_tasks(&self) -> Vec<&TaskViewItem> {
         self.tasks
             .iter()
@@ -998,7 +939,6 @@ impl UiState {
             .collect()
     }
 
-    /// 返回按日志关键字与错误级别过滤后的日志行。
     pub fn filtered_logs(&self) -> Vec<&str> {
         let query = self.log_query.trim().to_ascii_lowercase();
         self.logs
@@ -1017,22 +957,18 @@ impl UiState {
             .collect()
     }
 
-    /// 离线只读降级时禁用在线控制操作（`Restart` / `Stop` / `Reload`）。
     pub fn controls_enabled(&self) -> bool {
         !self.offline_fallback
     }
 
-    /// `Service` 端点是否在线（决定是否允许 `Launch Elevated` 与 `Shutdown Service`）。
     pub fn service_online(&self) -> bool {
         self.service_connection == ScopeConnectionState::Online
     }
 
-    /// `Agent` 端点是否在线。
     pub fn agent_online(&self) -> bool {
         self.agent_connection == ScopeConnectionState::Online
     }
 
-    /// 统计处于告警状态（退避、熔断或失败）的任务总数。
     pub fn attention_count(&self) -> usize {
         self.tasks
             .iter()
@@ -1045,19 +981,16 @@ impl UiState {
             .count()
     }
 
-    /// 查询指定操作键是否处于异步执行中（防连击锁定）。
     #[must_use]
     pub fn is_op_pending(&self, key: &str) -> bool {
         self.pending_ops.contains(key)
     }
 
-    /// 当前是否存在任何正在执行的异步操作。
     #[must_use]
     pub fn is_busy(&self) -> bool {
         !self.pending_ops.is_empty()
     }
 
-    /// 追加一条 `Service` 作用域独立反馈/错误记录（最多保留最近 20 条）。
     pub fn push_service_feedback(&mut self, message: String) {
         const MAX_SERVICE_HISTORY: usize = 20;
         if message.trim().is_empty() {
@@ -1070,7 +1003,6 @@ impl UiState {
         }
     }
 
-    /// 查找右侧只读任务详情抽屉当前选中的任务快照。
     #[must_use]
     pub fn selected_detail_task(&self) -> Option<&TaskViewItem> {
         let (name, scope) = self.detail_task.as_ref()?;
@@ -1079,7 +1011,6 @@ impl UiState {
             .find(|t| &t.name == name && t.scope == *scope)
     }
 
-    /// 生成便于一键复制的系统诊断摘要文本（不含敏感凭据）。
     #[must_use]
     pub fn build_diagnostic_summary(&self) -> String {
         format!(
@@ -1098,7 +1029,6 @@ impl UiState {
         )
     }
 
-    /// 校验配置仓库绑定目标（拒绝空串及内嵌明文账号密码/Token 的 HTTP(S) URL）。
     pub fn validate_repo_bind_target(target: &str) -> Result<String, String> {
         normalize_repo_url(target).map_err(|e| e.to_string())
     }
@@ -1227,7 +1157,6 @@ mod tests {
         reduce(&mut state, UiAction::Navigate(NavPage::System));
         assert_eq!(state.pending_confirm, None);
 
-        // 验证三态循环：System -> Light -> Dark -> System 并同步到 SettingsStore
         reduce(&mut state, UiAction::ToggleTheme);
         assert_eq!(state.theme, ThemePreference::Light);
         assert_eq!(
@@ -1247,7 +1176,6 @@ mod tests {
             ThemePreference::System
         );
 
-        // 验证 ApplySettings 同步状态并支持导航至 Settings 页
         let mut updated_settings = SettingsStore::new();
         set_store_theme_preference(&mut updated_settings, ThemePreference::Light);
         let _ = updated_settings.update_builtin(BuiltinModuleId::Display, |b| {
@@ -1339,7 +1267,6 @@ mod tests {
         assert!(exported_err.contains("ERROR timeout"));
         assert!(!exported_err.contains("service started"));
 
-        // 相同日志行重复投递不应重建 ConsoleBuffer
         reduce(
             &mut state,
             UiAction::ApplyLogs {
@@ -1349,7 +1276,6 @@ mod tests {
         );
         assert_eq!(std::sync::Arc::as_ptr(&state.log_buffer), first_ptr);
 
-        // 切换任务时清空缓冲区
         reduce(
             &mut state,
             UiAction::SelectTask(Some(String::from("example-service"))),
@@ -1369,7 +1295,6 @@ mod tests {
             UiAction::ApplyStatus(Box::new(sample_status(false))),
         );
 
-        // 忙碌锁与防连击状态
         assert!(!state.is_busy());
         assert!(!state.is_op_pending("task:restart:example-daemon"));
         reduce(
@@ -1384,7 +1309,6 @@ mod tests {
         );
         assert!(!state.is_busy());
 
-        // 模态确认对象名、高危标记与 CancelConfirm 回滚
         let stop_confirm = ConfirmAction::StopTask {
             task: String::from("example-daemon"),
             scope: RuntimeScope::User,
@@ -1407,7 +1331,6 @@ mod tests {
         };
         assert!(uninstall_confirm.is_destructive());
 
-        // 反馈条手动关闭与聚合告警展开切换
         reduce(
             &mut state,
             UiAction::SetFeedback(FeedbackBanner::Info(String::from("done"))),
@@ -1420,7 +1343,6 @@ mod tests {
         reduce(&mut state, UiAction::ToggleAggregatedAlerts);
         assert!(state.aggregated_alerts_open);
 
-        // 只读任务详情抽屉打开与关闭
         reduce(
             &mut state,
             UiAction::OpenTaskDetail {
@@ -1434,7 +1356,6 @@ mod tests {
         reduce(&mut state, UiAction::CloseTaskDetail);
         assert!(state.selected_detail_task().is_none());
 
-        // 日志直达切换与手动清空视图
         reduce(
             &mut state,
             UiAction::ApplyLogs {
@@ -1453,7 +1374,6 @@ mod tests {
         );
         assert_eq!(state.selected_task.as_deref(), Some("example-service"));
 
-        // Service 独立反馈历史与诊断摘要
         reduce(
             &mut state,
             UiAction::RecordServiceFeedback(String::from("service unreachable")),
@@ -1470,7 +1390,6 @@ mod tests {
 
         let mut state = UiState::default();
 
-        // Env 与 Shims 视图/筛选/展开状态相互独立
         reduce(&mut state, UiAction::SetEnvScopeFilter(ScopeFilter::User));
         reduce(
             &mut state,
@@ -1504,7 +1423,6 @@ mod tests {
         assert!(state.shims_expanded_keys.contains("tool.exe"));
         assert_eq!(state.env_kind_filter, EnvChangeKindFilter::UpdatePath);
 
-        // 旧 YAML 导入弹窗解析失败时必须保留用户输入
         reduce(&mut state, UiAction::OpenLegacyYamlModal);
         reduce(
             &mut state,
@@ -1520,7 +1438,6 @@ mod tests {
         reduce(&mut state, UiAction::CloseLegacyYamlModal);
         assert!(state.legacy_yaml_modal.is_none());
 
-        // Repo Bind 弹窗遇到含凭据 URL 时校验失败并严禁清空用户输入
         let bad_url = "https://user:secret@github.com/owner/repo.git";
         reduce(&mut state, UiAction::OpenRepoBindModal);
         reduce(
@@ -1540,7 +1457,6 @@ mod tests {
         reduce(&mut state, UiAction::CloseRepoBindModal);
         assert!(state.repo_bind_modal.is_none());
 
-        // Repo Push 弹窗自定义提交消息
         reduce(&mut state, UiAction::OpenRepoPushModal);
         reduce(
             &mut state,

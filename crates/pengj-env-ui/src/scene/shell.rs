@@ -1,6 +1,3 @@
-//! Variant A 全局壳层：左侧分组 `NavigationView`（含分组间纯留白分隔）、单源离线告警、
-//! 聚合告警降级横幅、可手动关闭反馈条、同源工具栏与内容区命中路由。
-
 use std::path::Path;
 
 use pengj_env_core::PrivilegeLevel;
@@ -56,7 +53,6 @@ use crate::state::{
 };
 use crate::updater::localized_banner_labels;
 
-/// 构造 `pengj-env` Variant A 分组 [`NavigationShell`]（分组间插入 `opacity: 0.0` 纯留白分隔项）。
 #[must_use]
 pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
     let s = strings_for(state);
@@ -112,16 +108,13 @@ pub fn build_navigation_shell(state: &UiState) -> NavigationShell {
         .with_motion_policy(motion_policy)
 }
 
-/// 窄窗自动收折左侧导航栏的视口宽度阈值（像素）。
 pub(crate) const NARROW_VIEWPORT_COLLAPSE_WIDTH: f32 = 920.0;
 
-/// 将最新 [`UiState`] 同步至 [`NavigationShell`]（选中项、页头标题、主题标签与图标、动效策略）。
 pub fn sync_navigation_shell(shell: &mut NavigationShell, state: &UiState) {
     let width = shell.desc_mut().rect.size.x;
     sync_navigation_shell_for_width(shell, state, width);
 }
 
-/// 按当前视口宽度同步 [`NavigationShell`]（Settings 或 `< 920px` 窄窗自动收折左侧栏）。
 pub fn sync_navigation_shell_for_width(
     shell: &mut NavigationShell,
     state: &UiState,
@@ -171,7 +164,6 @@ pub fn sync_navigation_shell_for_width(
     }
 }
 
-/// 基于 [`NavigationViewLayout`] 计算右侧内容区的全部语义矩形。
 #[must_use]
 pub fn compute_content_layout(
     state: &UiState,
@@ -213,7 +205,6 @@ pub fn compute_content_layout(
     let mut cursor_y = body_area.origin.y;
     let content_w = body_area.size.x.max(200.0);
 
-    // 单源离线告警（顶部唯一说明离线只读模式）
     let offline_banner_rect = if state.offline_fallback {
         let rect = Rect::new(body_area.origin.x, cursor_y, content_w, BANNER_HEIGHT);
         cursor_y += BANNER_HEIGHT + BANNER_GAP;
@@ -235,7 +226,6 @@ pub fn compute_content_layout(
         None
     };
 
-    // 聚合告警降级条（仅在无离线/更新横幅时展示，确保单屏 bannerCount <= 1）
     let has_agg_alerts = !state.offline_fallback
         && state.update_banner.is_none()
         && !collect_aggregated_alerts(state).is_empty();
@@ -271,7 +261,6 @@ pub fn compute_content_layout(
     }
 }
 
-/// 按字符类型估算控件文案所需像素宽度（ASCII 约 7.6px，CJK/全角约 14px）。
 fn estimate_label_width(label: &str) -> f32 {
     label
         .chars()
@@ -280,18 +269,15 @@ fn estimate_label_width(label: &str) -> f32 {
         .ceil()
 }
 
-/// 按文案与可选图标计算按钮最小完整显示宽度，避免 `1120x720` 下截断为 `...`。
 fn button_width_for(label: &str, has_icon: bool, min_w: f32) -> f32 {
     let icon_pad = if has_icon { 26.0 } else { 0.0 };
     (estimate_label_width(label) + icon_pad + 28.0).max(min_w)
 }
 
-/// 按分段文案计算单个分段项最小完整显示宽度。
 fn segment_width_for(label: &str, min_w: f32) -> f32 {
     (estimate_label_width(label) + 24.0).max(min_w)
 }
 
-/// 计算当前页面顶部工具栏的同源控件列表（全量适配 `#218` 的 `ConfirmAction` 枚举）。
 #[must_use]
 pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<ToolbarButton> {
     let s = strings_for(state);
@@ -437,7 +423,6 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     });
                 }
             } else if !state.offline_fallback {
-                // 仅在顶部全局离线横幅未显示时展示工具栏启动按钮，严守单屏 Primary <= 1
                 let w = button_width_for(s.alert_start_agent, true, 168.0);
                 if rx - w >= x + 8.0 {
                     rx -= w;
@@ -847,7 +832,6 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                 mode: state.bootstrap_mode,
             };
 
-            // 顶部工具栏仅保留正向标准操作（Install / Start）；高危 Uninstall / Stop 已物理隔离至底部 Danger Zone。
             let mut rx = right_edge;
             let start_w = button_width_for(s.bootstrap_start, false, 68.0);
             if rx - start_w >= x + 6.0 {
@@ -952,7 +936,6 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
                     });
                 }
             } else if !state.offline_fallback {
-                // 仅在顶部全局离线横幅未显示时展示工具栏启动按钮，严守单屏 Primary <= 1
                 let w = button_width_for(s.alert_start_agent, true, 168.0);
                 if rx - w >= x + 8.0 {
                     rx -= w;
@@ -975,7 +958,6 @@ pub fn compute_page_toolbar_buttons(state: &UiState, body_rect: Rect) -> Vec<Too
     buttons
 }
 
-/// 返回扣除页面顶部工具栏后的实际内容列表区域。
 #[must_use]
 pub fn page_content_below_toolbar(body_rect: Rect) -> Rect {
     let offset = TOOLBAR_HEIGHT + TOOLBAR_GAP;
@@ -987,7 +969,6 @@ pub fn page_content_below_toolbar(body_rect: Rect) -> Rect {
     )
 }
 
-/// 基于同源 [`ContentRegionLayout`] 计算右侧内容区交互热区。
 #[must_use]
 pub fn compute_content_hit_targets(
     state: &UiState,
@@ -996,7 +977,6 @@ pub fn compute_content_hit_targets(
     compute_content_hit_targets_with_scroll(state, content_layout, 0.0)
 }
 
-/// 带垂直滚动偏移量的内容区交互热区计算。
 #[must_use]
 pub fn compute_content_hit_targets_with_scroll(
     state: &UiState,
@@ -1012,7 +992,6 @@ pub fn compute_content_hit_targets_with_scroll(
         });
     }
 
-    // 单源离线告警横幅上的 Primary `Start local Agent` 按钮热区
     if let Some(offline_rect) = content_layout.offline_banner_rect {
         let copy_reserve = 36.0;
         let btn_w = 136.0_f32.min((offline_rect.size.x * 0.4).max(96.0));
@@ -1060,7 +1039,6 @@ pub fn compute_content_hit_targets_with_scroll(
         });
     }
 
-    // 反馈条手动 × 关闭热区（Gap #22）
     if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
     {
         let (severity, msg) = match feedback {
@@ -1183,7 +1161,6 @@ pub fn compute_content_hit_targets_with_scroll(
     targets
 }
 
-/// 使用 [`NavigationShell`] 与 `unbound-widgets` 标准控件绘制完整桌面内容区，并返回右侧内容热区。
 pub fn draw_with_navigation(
     state: &UiState,
     shell: &mut NavigationShell,
@@ -1194,7 +1171,6 @@ pub fn draw_with_navigation(
     draw_with_navigation_and_cursor(state, shell, content, backdrop_active, None, canvas)
 }
 
-/// 带指针悬停坐标的完整桌面内容区绘制入口。
 pub fn draw_with_navigation_and_cursor(
     state: &UiState,
     shell: &mut NavigationShell,
@@ -1215,7 +1191,6 @@ pub fn draw_with_navigation_and_cursor(
     )
 }
 
-/// 完整桌面内容区绘制入口（保留既有签名兼容）。
 #[expect(
     clippy::too_many_arguments,
     reason = "desktop scene renderer forwards navigation shell, settings view, and canvas context"
@@ -1243,7 +1218,6 @@ pub fn draw_with_navigation_and_settings(
     )
 }
 
-/// 带垂直滚动偏移量的完整桌面内容区绘制入口（支撑 120+ 条目流畅滚动）。
 #[expect(
     clippy::too_many_arguments,
     reason = "desktop scene renderer forwards navigation shell, settings view, scroll offset, and canvas context"
@@ -1327,7 +1301,6 @@ pub fn draw_with_navigation_and_scroll(
         draw_shell_update_banner(state, banner_rect, banner_state, cursor_pos, canvas);
     }
 
-    // 聚合告警降级条（单条汇总 BannerDesc + 查看详情动作，不堆叠多层横幅）
     if let Some(agg_rect) = content_layout.aggregated_alert_rect {
         let count = collect_aggregated_alerts(state).len();
         let summary = s.fmt_alert_aggregated_summary(count);
@@ -1343,7 +1316,6 @@ pub fn draw_with_navigation_and_scroll(
         );
     }
 
-    // 可手动关闭的操作反馈条（Gap #22）
     if let (Some(fb_rect), Some(feedback)) = (content_layout.feedback_banner_rect, &state.feedback)
     {
         let (severity, msg) = match feedback {
@@ -1469,7 +1441,6 @@ fn draw_shell_update_banner(
     canvas.widget(out);
 }
 
-/// 兼容旧无状态绘制接口（内部创建临时 `NavigationShell` 并按非云母底色渲染）。
 pub fn draw_content(state: &UiState, content: Rect, canvas: &mut UiCanvas<'_>) -> Vec<HitTarget> {
     let mut shell = build_navigation_shell(state);
     draw_with_navigation(state, &mut shell, content, false, canvas)
