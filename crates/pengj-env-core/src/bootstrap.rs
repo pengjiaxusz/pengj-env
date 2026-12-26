@@ -464,7 +464,11 @@ fn execute_linux_install(
 
     if opts.mode.includes_user() {
         let user_unit_path = resolve_linux_user_unit_path(opts);
-        let user_unit_content = render_linux_user_unit(&opts.binary_path);
+        let user_unit_content = render_linux_user_unit(
+            &opts.binary_path,
+            opts.config_dir.as_deref(),
+            opts.state_dir.as_deref(),
+        );
         units.push((user_unit_path, user_unit_content));
         commands.push(CommandInvocation::new(
             "systemctl",
@@ -478,7 +482,11 @@ fn execute_linux_install(
 
     if opts.mode.includes_system() {
         let system_unit_path = resolve_linux_system_unit_path(opts);
-        let system_unit_content = render_linux_system_unit(&opts.binary_path);
+        let system_unit_content = render_linux_system_unit(
+            &opts.binary_path,
+            opts.config_dir.as_deref(),
+            opts.state_dir.as_deref(),
+        );
         units.push((system_unit_path, system_unit_content));
         commands.push(CommandInvocation::new("systemctl", ["daemon-reload"]));
         commands.push(CommandInvocation::new(
@@ -588,13 +596,23 @@ fn execute_windows_install(
 
     if opts.mode.includes_user() {
         if let Some(user) = opts.target_user.as_deref() {
-            let script = build_windows_register_task_script(&opts.binary_path, user);
+            let script = build_windows_register_task_script(
+                &opts.binary_path,
+                user,
+                opts.config_dir.as_deref(),
+                opts.state_dir.as_deref(),
+            );
             commands.push(CommandInvocation::new(
                 "powershell.exe",
                 ["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
             ));
         } else {
-            let agent_task_run = format!("conhost.exe --headless \"{bin}\" agent");
+            let agent_args = build_windows_agent_task_arguments(
+                &opts.binary_path,
+                opts.config_dir.as_deref(),
+                opts.state_dir.as_deref(),
+            );
+            let agent_task_run = format!("conhost.exe {agent_args}");
             commands.push(CommandInvocation::new(
                 "schtasks.exe",
                 [
@@ -742,17 +760,46 @@ fn resolve_linux_system_unit_path(opts: &BootstrapOptions) -> PathBuf {
     PathBuf::from(LINUX_DEFAULT_SYSTEM_UNIT_DIR).join(LINUX_SYSTEM_UNIT_NAME)
 }
 
-fn render_linux_user_unit(binary_path: &Path) -> String {
-    let bin = binary_path.display();
+fn append_path_flags(cmd: &mut String, config_dir: Option<&Path>, state_dir: Option<&Path>) {
+    if let Some(cfg) = config_dir {
+        cmd.push_str(&format!(" --config \"{}\"", cfg.display()));
+    }
+    if let Some(st) = state_dir {
+        cmd.push_str(&format!(" --state-dir \"{}\"", st.display()));
+    }
+}
+
+fn build_windows_agent_task_arguments(
+    binary_path: &Path,
+    config_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> String {
+    let mut args = format!("--headless \"{}\" agent", binary_path.display());
+    append_path_flags(&mut args, config_dir, state_dir);
+    args
+}
+
+fn render_linux_user_unit(
+    binary_path: &Path,
+    config_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> String {
+    let mut exec_start = format!("{} agent", binary_path.display());
+    append_path_flags(&mut exec_start, config_dir, state_dir);
     format!(
-        "[Unit]\nDescription=pengj-env user session agent\n\n[Service]\nType=simple\nExecStart={bin} agent\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=pengj-env user session agent\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
-fn render_linux_system_unit(binary_path: &Path) -> String {
-    let bin = binary_path.display();
+fn render_linux_system_unit(
+    binary_path: &Path,
+    config_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> String {
+    let mut exec_start = format!("{} service", binary_path.display());
+    append_path_flags(&mut exec_start, config_dir, state_dir);
     format!(
-        "[Unit]\nDescription=pengj-env system service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={bin} service\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=pengj-env system service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
@@ -767,11 +814,20 @@ fn escape_ps_double_quoted(value: &str) -> String {
         .replace('$', "`$")
 }
 
-fn build_windows_register_task_script(binary_path: &Path, user: &str) -> String {
-    let bin = escape_ps_single_quoted(&binary_path.display().to_string());
+fn build_windows_register_task_script(
+    binary_path: &Path,
+    user: &str,
+    config_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> String {
+    let agent_args = escape_ps_single_quoted(&build_windows_agent_task_arguments(
+        binary_path,
+        config_dir,
+        state_dir,
+    ));
     let escaped_user = escape_ps_double_quoted(user);
     format!(
-        "$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless \"{bin}\" agent'; \
+        "$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '{agent_args}'; \
          $t = New-ScheduledTaskTrigger -AtLogOn -User \"{escaped_user}\"; \
          $p = New-ScheduledTaskPrincipal -UserId \"{escaped_user}\" -LogonType Interactive -RunLevel Limited; \
          $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); \
@@ -976,6 +1032,41 @@ mod tests {
                 && !(cmd.program == "schtasks.exe"
                     && cmd.args.first().map(String::as_str) == Some("/Run"))
         }));
+    }
+
+    #[test]
+    fn windows_install_forwards_config_and_state_dir_to_user_agent_and_service() {
+        let executor = FakeCommandExecutor::default();
+        let opts = BootstrapOptions {
+            binary_path: PathBuf::from(r"C:\ProgramData\pengj-env\bin\pengj-env.exe"),
+            mode: BootstrapMode::Both,
+            dry_run: false,
+            root_override: None,
+            config_dir: Some(PathBuf::from(r"C:\ProgramData\pengj-env")),
+            state_dir: Some(PathBuf::from(r"C:\ProgramData\pengj-env\state")),
+            target_user: None,
+        };
+
+        let report = execute_install(PlatformKind::Windows, &opts, &executor)
+            .expect("windows install with config_dir should succeed");
+        let tr = &report.commands[0].args[4];
+        assert!(tr.contains(r#"--config "C:\ProgramData\pengj-env""#));
+        assert!(tr.contains(r#"--state-dir "C:\ProgramData\pengj-env\state""#));
+        let bin_path = &report.commands[2].args[3];
+        assert!(bin_path.contains(r#"--config "C:\ProgramData\pengj-env""#));
+        assert!(bin_path.contains(r#"--state-dir "C:\ProgramData\pengj-env\state""#));
+
+        let user_exec = FakeCommandExecutor::default();
+        let user_opts = BootstrapOptions {
+            target_user: Some(String::from("alice")),
+            mode: BootstrapMode::User,
+            ..opts
+        };
+        let user_report = execute_install(PlatformKind::Windows, &user_opts, &user_exec)
+            .expect("windows install for target user with config_dir");
+        let script = &user_report.commands[0].args[3];
+        assert!(script.contains(r#"--config "C:\ProgramData\pengj-env""#));
+        assert!(script.contains(r#"--state-dir "C:\ProgramData\pengj-env\state""#));
     }
 
     #[test]

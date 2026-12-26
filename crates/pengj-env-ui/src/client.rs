@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use pengj_env_core::bootstrap::{
     BootstrapExecutionReport, BootstrapMode, BootstrapOptions, BootstrapStatusReport,
-    SystemCommandExecutor, execute_install, execute_start, execute_stop, execute_uninstall,
-    query_bootstrap_status,
+    CommandExecutor, CommandInvocation, SystemCommandExecutor, WINDOWS_AGENT_TASK_NAME,
+    execute_install, execute_start, execute_stop, execute_uninstall, query_bootstrap_status,
 };
 use pengj_env_core::broker::read_ipc_token;
 use pengj_env_core::config::{LoadContext, load_from_dir};
@@ -859,13 +859,27 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                 report.replaced_files.len()
             ));
         }
-        if restart
-            && !matches!(
+        if restart {
+            let shutdown_acked = matches!(
                 send_ipc_request(&self.agent_endpoint, &IpcRequest::ShutdownPreserve),
                 Ok(IpcResponse::Ack { .. })
-            )
-        {
-            let _ = send_ipc_request(&self.agent_endpoint, &IpcRequest::Shutdown);
+            ) || matches!(
+                send_ipc_request(&self.agent_endpoint, &IpcRequest::Shutdown),
+                Ok(IpcResponse::Ack { .. })
+            );
+            if shutdown_acked && cfg!(target_os = "windows") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if send_ipc_request(&self.agent_endpoint, &IpcRequest::Status).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = SystemCommandExecutor.run(&CommandInvocation::new(
+                    "schtasks.exe",
+                    ["/Run", "/TN", WINDOWS_AGENT_TASK_NAME],
+                ));
+            }
         }
         Ok(format!(
             "updated pengj-env {} -> {} ({} file(s) replaced)",
