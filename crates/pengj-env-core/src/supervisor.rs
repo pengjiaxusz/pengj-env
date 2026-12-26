@@ -1419,10 +1419,8 @@ fn is_external_daemon_alive<P: ProcessProbe, R: ReadinessChecker>(
     readiness: &R,
     task: &ManagedTask,
 ) -> bool {
-    if let Some(check) = &task.readiness
-        && readiness.check(check)
-    {
-        return true;
+    if let Some(check) = &task.readiness {
+        return readiness.check(check);
     }
     probe.is_running(task)
 }
@@ -1782,6 +1780,88 @@ mod tests {
         sup.tick().expect("tick 4");
         assert_eq!(sup.snapshots()[0].state, TaskState::Succeeded);
         assert_eq!(sup.snapshots()[1].state, TaskState::Running);
+    }
+
+    #[test]
+    fn daemon_with_readiness_probe_ignores_unrelated_process_name_collision() {
+        use std::sync::atomic::AtomicBool;
+
+        struct AlwaysTrueProbe;
+        impl ProcessProbe for AlwaysTrueProbe {
+            fn is_running(&self, _task: &ManagedTask) -> bool {
+                true
+            }
+        }
+
+        struct DynamicReadiness(Arc<AtomicBool>);
+        impl ReadinessChecker for DynamicReadiness {
+            fn check(&self, _probe: &ReadinessProbe) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        let (clock, _now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+        let port_ready = Arc::new(AtomicBool::new(false));
+
+        let mut daemon = ManagedTask::new("local-gateway", "pwsh.exe", TaskKind::Daemon);
+        daemon.if_not_running = true;
+        daemon.readiness = Some(ReadinessProbe::Tcp {
+            addr: String::from("127.0.0.1:18081"),
+            timeout_ms: 1_000,
+        });
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            AlwaysTrueProbe,
+            DynamicReadiness(Arc::clone(&port_ready)),
+        );
+        sup.reconcile(&cfg_with(vec![daemon.clone()]))
+            .expect("reconcile");
+
+        sup.tick().expect("tick launches when readiness is false");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts
+                .lock()
+                .expect("lock")
+                .get("local-gateway")
+                .copied(),
+            Some(1)
+        );
+
+        let (clock2, _now2) = FakeClock::new(2_000);
+        let spawner2 = FakeSpawner::new();
+        let spawn_counts2 = Arc::clone(&spawner2.spawn_counts);
+        let port_ready2 = Arc::new(AtomicBool::new(true));
+        let mut sup2 = Supervisor::new(
+            RuntimeScope::User,
+            clock2,
+            spawner2,
+            AlwaysTrueProbe,
+            DynamicReadiness(Arc::clone(&port_ready2)),
+        );
+        sup2.reconcile(&cfg_with(vec![daemon])).expect("reconcile2");
+
+        sup2.tick().expect("tick detects live readiness port");
+        assert_eq!(sup2.snapshots()[0].state, TaskState::AlreadyRunning);
+        assert!(spawn_counts2.lock().expect("lock").is_empty());
+
+        port_ready2.store(false, Ordering::SeqCst);
+        sup2.tick()
+            .expect("tick takes over when readiness port drops");
+        assert_eq!(sup2.snapshots()[0].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts2
+                .lock()
+                .expect("lock")
+                .get("local-gateway")
+                .copied(),
+            Some(1)
+        );
     }
 
     #[test]

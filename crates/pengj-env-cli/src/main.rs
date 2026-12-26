@@ -97,6 +97,8 @@ enum Command {
         dry_run: bool,
         mode: BootstrapMode,
         root: Option<PathBuf>,
+        config_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
         json: bool,
         user: Option<String>,
     },
@@ -284,6 +286,8 @@ fn parse_command(args: &[&str]) -> Result<Command, String> {
                 dry_run: flags.dry_run,
                 mode: flags.mode,
                 root: flags.root,
+                config_dir: flags.config_dir,
+                state_dir: flags.state_dir,
                 json: flags.json,
                 user: flags.user,
             })
@@ -937,6 +941,8 @@ struct BootstrapFlags {
     dry_run: bool,
     mode: BootstrapMode,
     root: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     json: bool,
     user: Option<String>,
 }
@@ -945,6 +951,8 @@ fn parse_bootstrap_flags(args: &[&str]) -> Result<BootstrapFlags, String> {
     let mut dry_run = false;
     let mut mode = BootstrapMode::User;
     let mut root = None;
+    let mut config_dir = None;
+    let mut state_dir = None;
     let mut json = false;
     let mut user = None;
     let mut i = 0;
@@ -972,6 +980,20 @@ fn parse_bootstrap_flags(args: &[&str]) -> Result<BootstrapFlags, String> {
                 root = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--config" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--config requires a directory path"))?;
+                config_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--state-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--state-dir requires a directory path"))?;
+                state_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
             "--user" => {
                 let val = args
                     .get(i + 1)
@@ -990,6 +1012,8 @@ fn parse_bootstrap_flags(args: &[&str]) -> Result<BootstrapFlags, String> {
         dry_run,
         mode,
         root,
+        config_dir,
+        state_dir,
         json,
         user,
     })
@@ -1621,7 +1645,7 @@ fn usage() -> &'static str {
        shutdown [--ipc <endpoint>]                   Gracefully stop the running agent\n\
        launch-elevated <task> [--ipc <endpoint>]\n\
                                                      Delegate an allowlisted elevated task to service\n\
-       install [--dry-run] [--system] [--user <name>] [--root <dir>] [--json]\n\
+       install [--dry-run] [--system] [--config <dir>] [--state-dir <dir>] [--user <name>] [--root <dir>] [--json]\n\
                                                      Install or preview OS service/agent bootstrap\n\
        uninstall [--dry-run] [--system] [--root <dir>] [--json]\n\
                                                      Remove or preview OS service/agent bootstrap\n\
@@ -1967,6 +1991,8 @@ fn execute(command: Command) -> Result<String, String> {
             dry_run,
             mode,
             root,
+            config_dir,
+            state_dir,
             json,
             user,
         } => {
@@ -1976,8 +2002,8 @@ fn execute(command: Command) -> Result<String, String> {
                 mode,
                 dry_run,
                 root_override: root,
-                config_dir: None,
-                state_dir: None,
+                config_dir,
+                state_dir,
                 target_user: user,
             };
             let executor = SystemCommandExecutor;
@@ -2738,11 +2764,7 @@ fn is_access_denied_error(msg: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn restart_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
-    let _ = executor.run(&CommandInvocation::new(
-        "schtasks.exe",
-        ["/End", "/TN", WINDOWS_AGENT_TASK_NAME],
-    ));
+fn start_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
     executor
         .run(&CommandInvocation::new(
             "schtasks.exe",
@@ -2750,6 +2772,24 @@ fn restart_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<
         ))
         .map(|_| ())
         .map_err(|err| err.to_string())
+}
+
+fn wait_for_ipc_offline(endpoint: &str, max_wait: Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        if send_ipc_request(endpoint, &IpcRequest::Status).is_err() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn restart_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
+    let _ = executor.run(&CommandInvocation::new(
+        "schtasks.exe",
+        ["/End", "/TN", WINDOWS_AGENT_TASK_NAME],
+    ));
+    start_windows_agent_via_schtasks(executor)
 }
 
 fn restart_windows_service(executor: &dyn CommandExecutor) -> ServiceRestartOutcome {
@@ -2883,9 +2923,21 @@ fn finalize_self_update_output_with_deps(
             };
             let ipc_err = match final_res {
                 Ok(IpcResponse::Ack { .. }) => {
-                    lines.push(String::from(
-                        "agent restart: restarted running agent (sent graceful shutdown via IPC; supervisor/login session will launch the new binary)",
-                    ));
+                    if platform == PlatformKind::Windows {
+                        wait_for_ipc_offline(agent_endpoint, Duration::from_secs(2));
+                        match start_windows_agent_via_schtasks(executor) {
+                            Ok(()) => lines.push(format!(
+                                "agent restart: restarted running agent (sent graceful shutdown via IPC and started scheduled task {WINDOWS_AGENT_TASK_NAME} via schtasks.exe)"
+                            )),
+                            Err(start_err) => lines.push(format!(
+                                "agent restart: restarted running agent (sent graceful shutdown via IPC; warning: failed to start scheduled task {WINDOWS_AGENT_TASK_NAME} via schtasks.exe: {start_err})"
+                            )),
+                        }
+                    } else {
+                        lines.push(String::from(
+                            "agent restart: restarted running agent (sent graceful shutdown via IPC; supervisor/login session will launch the new binary)",
+                        ));
+                    }
                     None
                 }
                 Ok(IpcResponse::Error { code, message }) => Some(format!("{code}: {message}")),
@@ -3103,6 +3155,8 @@ mod tests {
                 dry_run: true,
                 mode: BootstrapMode::System,
                 root: Some(PathBuf::from("/tmp/root")),
+                config_dir: None,
+                state_dir: None,
                 json: true,
                 user: None,
             })
@@ -3113,6 +3167,8 @@ mod tests {
                 dry_run: true,
                 mode: BootstrapMode::Both,
                 root: None,
+                config_dir: None,
+                state_dir: None,
                 json: false,
                 user: None,
             })
@@ -3130,6 +3186,8 @@ mod tests {
                 dry_run: true,
                 mode: BootstrapMode::User,
                 root: None,
+                config_dir: None,
+                state_dir: None,
                 json: false,
                 user: Some(String::from("Development")),
             })
@@ -3275,6 +3333,8 @@ after = ["example-daemon"]
             dry_run: true,
             mode: BootstrapMode::Both,
             root: Some(bootstrap_root.clone()),
+            config_dir: None,
+            state_dir: None,
             json: false,
             user: None,
         })
@@ -3285,6 +3345,8 @@ after = ["example-daemon"]
             dry_run: true,
             mode: BootstrapMode::User,
             root: Some(bootstrap_root.clone()),
+            config_dir: None,
+            state_dir: None,
             json: true,
             user: None,
         })
@@ -3815,6 +3877,90 @@ privilege = "elevated"
             }
         );
         assert_eq!(other_err_exec.recorded().len(), 1);
+    }
+
+    #[test]
+    fn parses_install_config_and_state_dir_flags() {
+        assert_eq!(
+            parse_command(&[
+                "install",
+                "--mode",
+                "user",
+                "--config",
+                "/etc/pengj-env",
+                "--state-dir",
+                "/var/lib/pengj-env",
+                "--dry-run"
+            ]),
+            Ok(Command::Install {
+                dry_run: true,
+                mode: BootstrapMode::User,
+                root: None,
+                config_dir: Some(PathBuf::from("/etc/pengj-env")),
+                state_dir: Some(PathBuf::from("/var/lib/pengj-env")),
+                json: false,
+                user: None,
+            })
+        );
+        assert!(parse_command(&["install", "--config"]).is_err());
+        assert!(parse_command(&["install", "--state-dir"]).is_err());
+    }
+
+    #[test]
+    fn self_update_windows_agent_ipc_shutdown_triggers_schtasks_run() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_handler = Arc::clone(&stop);
+        let agent_server = spawn_ipc_server(
+            "tcp://127.0.0.1:0",
+            Arc::new(move |req| match req {
+                IpcRequest::Status => IpcResponse::Ack {
+                    message: String::from("online"),
+                },
+                IpcRequest::ShutdownPreserve | IpcRequest::Shutdown => {
+                    stop_for_handler.store(true, Ordering::SeqCst);
+                    IpcResponse::Ack {
+                        message: String::from("shutting down"),
+                    }
+                }
+                _ => IpcResponse::Ack {
+                    message: String::from("ok"),
+                },
+            }),
+            Arc::clone(&stop),
+        )
+        .expect("spawn fake agent ipc");
+
+        let report = SelfUpdateReport {
+            current_version: String::from("0.2.0"),
+            target_tag: String::from("v0.3.0"),
+            target_version: String::from("0.3.0"),
+            asset_name: String::from("pengj-env-windows-x86_64.zip"),
+            sha256: Some(String::from("cafebabe")),
+            install_dir: PathBuf::from(r"C:\ProgramData\pengj-env\bin"),
+            replaced_files: vec![String::from("pengj-env.exe")],
+            skipped_up_to_date: false,
+            dry_run: false,
+        };
+        let exec = FakeCommandExecutor::new(vec![Ok(())]);
+
+        let out = finalize_self_update_output_with_deps(
+            &report,
+            true,
+            agent_server.bound_endpoint(),
+            "tcp://127.0.0.1:1",
+            PlatformKind::Windows,
+            &exec,
+            &MirrorSyncOutcome::NotApplicable,
+        );
+
+        assert!(out.contains("started scheduled task"));
+        assert!(out.contains("schtasks.exe"));
+        let calls = exec.recorded();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "schtasks.exe");
+        assert_eq!(calls[0].args, vec!["/Run", "/TN", WINDOWS_AGENT_TASK_NAME]);
+
+        agent_server.join();
     }
 
     #[test]
