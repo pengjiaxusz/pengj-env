@@ -376,10 +376,22 @@ fn build_tasks_page(
             (row_rect.size.x - action_space - 34.0).max(80.0),
             20.0,
         );
-        let info_text = format!(
-            "{} | {:?} | {:?} | restarts={}",
-            task.name, task.state, task.scope, task.restart_count
-        );
+        let mut info_parts = vec![
+            task.name.clone(),
+            format!("{:?}", task.state),
+            format!("{:?}", task.scope),
+            format!("restarts={}", task.restart_count),
+        ];
+        if task.adopted {
+            info_parts.push(String::from("adopted"));
+        }
+        if task.health_status != pengj_env_core::supervisor::HealthStatus::Disabled {
+            info_parts.push(format!("health={:?}", task.health_status));
+        }
+        if task.cooldown_until_ms.is_some() {
+            info_parts.push(String::from("cooldown"));
+        }
+        let info_text = info_parts.join(" | ");
         b.open(
             NodeKind::Text {
                 ink: info_rect,
@@ -589,6 +601,11 @@ mod tests {
                         after: Vec::new(),
                         probe_summary: None,
                         last_exit_code: None,
+                        adopted: false,
+                        health_status: pengj_env_core::supervisor::HealthStatus::Healthy,
+                        consecutive_health_failures: 0,
+                        last_failure_reason: None,
+                        cooldown_until_ms: None,
                     },
                     TaskViewItem {
                         name: String::from("example-app"),
@@ -607,6 +624,11 @@ mod tests {
                         after: Vec::new(),
                         probe_summary: None,
                         last_exit_code: None,
+                        adopted: true,
+                        health_status: pengj_env_core::supervisor::HealthStatus::Disabled,
+                        consecutive_health_failures: 0,
+                        last_failure_reason: None,
+                        cooldown_until_ms: None,
                     },
                 ],
                 config_overview: ConfigOverview {
@@ -701,5 +723,41 @@ mod tests {
             "default empty offline layout failed: {}",
             report.to_json()
         );
+    }
+
+    #[test]
+    fn tasks_observability_states_pass_unbound_headless_harness() {
+        let mut state = populated_state(false);
+        state.tasks.push(TaskViewItem {
+            name: String::from("unhealthy-worker"),
+            kind: TaskKind::Daemon,
+            scope: RuntimeScope::User,
+            privilege: PrivilegeLevel::User,
+            state: TaskState::CircuitOpen,
+            pid: None,
+            restart_count: 4,
+            consecutive_failures: 3,
+            source_label: String::from("20-workers.toml"),
+            command: String::from("worker"),
+            args: vec![String::from("--port"), String::from("9090")],
+            cwd: None,
+            env_count: 2,
+            after: Vec::new(),
+            probe_summary: Some(String::from("tcp://127.0.0.1:9090 (1000ms)")),
+            last_exit_code: Some(137),
+            adopted: false,
+            health_status: pengj_env_core::supervisor::HealthStatus::Unhealthy,
+            consecutive_health_failures: 3,
+            last_failure_reason: Some(String::from("HTTP 503 Service Unavailable")),
+            cooldown_until_ms: Some(u64::MAX),
+        });
+        state.page = NavPage::Tasks;
+        let report = verify_layout(&state, DEFAULT_VIEWPORT);
+        assert!(
+            report.is_clean(),
+            "observability tasks layout failed: {}",
+            report.to_json()
+        );
+        assert!(report.nodes > 5);
     }
 }

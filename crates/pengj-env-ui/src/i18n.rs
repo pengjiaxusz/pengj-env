@@ -274,4 +274,65 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn observability_keys_cover_all_seven_locales_and_format_cooldown() {
+        type CatalogField = (&'static str, fn(&PengjEnvStrings) -> &'static str);
+        let fields: [CatalogField; 12] = [
+            ("health_disabled", |s| s.health_disabled),
+            ("health_starting", |s| s.health_starting),
+            ("health_healthy", |s| s.health_healthy),
+            ("health_unhealthy", |s| s.health_unhealthy),
+            ("badge_adopted", |s| s.badge_adopted),
+            ("adoption_managed", |s| s.adoption_managed),
+            ("cooldown_ready", |s| s.cooldown_ready),
+            ("drawer_adoption_status", |s| s.drawer_adoption_status),
+            ("drawer_health_status", |s| s.drawer_health_status),
+            ("drawer_health_failures", |s| s.drawer_health_failures),
+            ("drawer_failure_reason", |s| s.drawer_failure_reason),
+            ("drawer_cooldown", |s| s.drawer_cooldown),
+        ];
+
+        let zh_cn = PengjEnvStrings::for_locale(Locale::ZhCn);
+        let zh_tw = PengjEnvStrings::for_locale(Locale::ZhTw);
+        let en = PengjEnvStrings::for_locale(Locale::EnUs);
+
+        for (key, getter) in fields {
+            for locale in Locale::ALL {
+                let s = PengjEnvStrings::for_locale(locale);
+                assert!(
+                    !getter(&s).trim().is_empty(),
+                    "empty `{key}` for {locale:?}"
+                );
+                if locale != Locale::EnUs {
+                    assert_ne!(
+                        getter(&s),
+                        getter(&en),
+                        "{locale:?} `{key}` must not fall back to en-US"
+                    );
+                }
+            }
+            assert_ne!(
+                getter(&zh_tw),
+                getter(&zh_cn),
+                "zh-TW `{key}` must be script-isolated from zh-CN"
+            );
+        }
+
+        let cd_en = en.fmt_cooldown_remaining("45s");
+        let cd_cn = zh_cn.fmt_cooldown_remaining("45s");
+        let cd_tw = zh_tw.fmt_cooldown_remaining("45s");
+        assert!(cd_en.contains("45s"));
+        assert!(cd_cn.contains("45s"));
+        assert!(cd_tw.contains("45s"));
+        assert_ne!(cd_cn, cd_tw);
+        for locale in [Locale::JaJp, Locale::KoKr, Locale::DeDe, Locale::FrFr] {
+            let formatted = PengjEnvStrings::for_locale(locale).fmt_cooldown_remaining("45s");
+            assert!(formatted.contains("45s"));
+            assert_ne!(
+                formatted, cd_en,
+                "{locale:?} cooldown label fell back to en-US"
+            );
+        }
+    }
 }

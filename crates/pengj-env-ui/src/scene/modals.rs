@@ -79,12 +79,35 @@ pub fn collect_aggregated_alerts(state: &UiState) -> Vec<String> {
         alerts.push(String::from(s.repo_local_toml_risk));
     }
     for task in &state.tasks {
-        if matches!(
+        let is_state_alert = matches!(
             task.state,
             pengj_env_core::supervisor::TaskState::CircuitOpen
                 | pengj_env_core::supervisor::TaskState::Failed
-        ) {
-            alerts.push(format!("{} `{}`: {:?}", s.nav_tasks, task.name, task.state));
+        );
+        let is_unhealthy =
+            task.health_status == pengj_env_core::supervisor::HealthStatus::Unhealthy;
+        if is_state_alert || is_unhealthy {
+            let status_label = if is_state_alert {
+                match task.state {
+                    pengj_env_core::supervisor::TaskState::CircuitOpen => s.state_circuit_open,
+                    _ => s.state_failed,
+                }
+            } else {
+                s.health_unhealthy
+            };
+            if let Some(reason) = task
+                .last_failure_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                alerts.push(format!(
+                    "{} `{}`: {} ({reason})",
+                    s.nav_tasks, task.name, status_label
+                ));
+            } else {
+                alerts.push(format!("{} `{}`: {}", s.nav_tasks, task.name, status_label));
+            }
         }
     }
     alerts

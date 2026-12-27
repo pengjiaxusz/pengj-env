@@ -1,5 +1,11 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use pengj_env_core::bootstrap::CommandExecutor;
+use pengj_env_core::update_finalize::{
+    UpdateFinalizeOptions, UpdateFinalizeReport, finalize_zero_downtime_update,
+};
 
 use unbound_ui::settings::{Locale, SettingsEvent, SettingsStore, SettingsViewState};
 use unbound_ui::updater::{
@@ -417,6 +423,38 @@ pub fn open_external_url(url: &str) {
     }
 }
 
+#[must_use]
+pub fn build_self_finalize_args(
+    install_dir: Option<&Path>,
+    agent_endpoint: Option<&str>,
+    restart: bool,
+) -> Vec<String> {
+    let mut args = vec![String::from("self"), String::from("finalize")];
+    if let Some(dir) = install_dir {
+        args.push(String::from("--install-dir"));
+        args.push(dir.display().to_string());
+    }
+    if let Some(endpoint) = agent_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(String::from("--ipc"));
+        args.push(endpoint.to_owned());
+    }
+    if !restart {
+        args.push(String::from("--no-restart"));
+    }
+    args
+}
+
+#[must_use]
+pub fn finalize_update_for_current_host(
+    install_dir: PathBuf,
+    restart: bool,
+    agent_endpoint: Option<String>,
+    executor: &dyn CommandExecutor,
+) -> UpdateFinalizeReport {
+    let options = UpdateFinalizeOptions::for_current_host(install_dir, restart, agent_endpoint);
+    finalize_zero_downtime_update(&options, executor)
+}
+
 fn banner_signature(snapshot: &UpdateBannerSnapshot) -> Option<String> {
     match snapshot {
         UpdateBannerSnapshot::Hidden => None,
@@ -517,5 +555,28 @@ mod ed25519_manifest_tests {
             err.to_string().to_ascii_lowercase().contains("signature"),
             "expected signature error, got: {err}"
         );
+    }
+
+    #[test]
+    fn self_finalize_args_and_handoff_respect_zero_downtime_options() {
+        let args = build_self_finalize_args(
+            Some(Path::new("/opt/pengj-env/bin")),
+            Some("unix:///tmp/agent.sock"),
+            true,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "self",
+                "finalize",
+                "--install-dir",
+                "/opt/pengj-env/bin",
+                "--ipc",
+                "unix:///tmp/agent.sock",
+            ]
+        );
+
+        let no_restart = build_self_finalize_args(None, Some("   "), false);
+        assert_eq!(no_restart, vec!["self", "finalize", "--no-restart"]);
     }
 }

@@ -14,7 +14,7 @@ use pengj_env_core::RuntimeScope;
 use pengj_env_core::bootstrap::{BootstrapMode, BootstrapStatusReport};
 use pengj_env_core::env_sync::EnvScope;
 use pengj_env_core::repo_sync::{DEFAULT_PUSH_COMMIT_MESSAGE, normalize_repo_url};
-use pengj_env_core::supervisor::TaskState;
+use pengj_env_core::supervisor::{HealthStatus, TaskState};
 
 use crate::client::{
     AggregatedStatus, BootstrapOperation, BootstrapPreviewView, BootstrapStepView, ConfigOverview,
@@ -931,10 +931,12 @@ impl UiState {
                 StateFilter::Running => {
                     matches!(task.state, TaskState::Running | TaskState::AlreadyRunning)
                 }
-                StateFilter::Attention => matches!(
-                    task.state,
-                    TaskState::Backoff | TaskState::CircuitOpen | TaskState::Failed
-                ),
+                StateFilter::Attention => {
+                    matches!(
+                        task.state,
+                        TaskState::Backoff | TaskState::CircuitOpen | TaskState::Failed
+                    ) || task.health_status == HealthStatus::Unhealthy
+                }
             })
             .collect()
     }
@@ -976,7 +978,7 @@ impl UiState {
                 matches!(
                     t.state,
                     TaskState::Backoff | TaskState::CircuitOpen | TaskState::Failed
-                )
+                ) || t.health_status == HealthStatus::Unhealthy
             })
             .count()
     }
@@ -1044,7 +1046,7 @@ mod tests {
         AggregatedStatus, ConfigOverview, DoctorSummary, ScopeConnectionState, TaskViewItem,
     };
     use pengj_env_core::env_sync::EnvScope;
-    use pengj_env_core::supervisor::TaskState;
+    use pengj_env_core::supervisor::{HealthStatus, TaskState};
     use pengj_env_core::{PrivilegeLevel, RuntimeScope, TaskKind};
     use unbound_settings_core::BuiltinModuleId;
     use unbound_ui::settings::SettingsStore;
@@ -1076,6 +1078,11 @@ mod tests {
                     after: Vec::new(),
                     probe_summary: Some(String::from("tcp://127.0.0.1:8080 (500ms)")),
                     last_exit_code: None,
+                    adopted: false,
+                    health_status: HealthStatus::Disabled,
+                    consecutive_health_failures: 0,
+                    last_failure_reason: None,
+                    cooldown_until_ms: None,
                 },
                 TaskViewItem {
                     name: String::from("example-service"),
@@ -1094,6 +1101,11 @@ mod tests {
                     after: vec![String::from("example-daemon")],
                     probe_summary: None,
                     last_exit_code: Some(1),
+                    adopted: false,
+                    health_status: HealthStatus::Disabled,
+                    consecutive_health_failures: 0,
+                    last_failure_reason: None,
+                    cooldown_until_ms: None,
                 },
             ],
             config_overview: ConfigOverview::default(),
@@ -1132,6 +1144,11 @@ mod tests {
         reduce(&mut state, UiAction::SetStateFilter(StateFilter::Attention));
         assert_eq!(state.visible_tasks().len(), 1);
         assert_eq!(state.visible_tasks()[0].state, TaskState::CircuitOpen);
+
+        state.tasks[0].health_status = HealthStatus::Unhealthy;
+        state.tasks[0].consecutive_health_failures = 2;
+        assert_eq!(state.attention_count(), 2);
+        assert_eq!(state.visible_tasks().len(), 2);
 
         reduce(
             &mut state,
