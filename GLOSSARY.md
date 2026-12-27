@@ -30,6 +30,10 @@ _避免使用_：Machine-config, env-tag, preset
 用于判定前置受管任务已具备对外服务能力的轻量检查（如 TCP 端口连通或一次性脚本正常退出），供下游依赖任务按序启动。
 _避免使用_：Healthcheck, wait-hook, ping
 
+**HealthProbe（运行期健康探针）**：
+显式声明在 `[tasks.health]` 中的运行期存活检查（支持 `tcp`、`http` 与 `command` 三种模式，配套 `interval`、`timeout`、`initial_delay` 与 `failure_threshold`）；连续失败达到阈值时由 `Supervisor` 清理整棵进程树并按重启策略拉起恢复，与启动阶段的 `ReadinessProbe` 相互独立。
+_避免使用_：Liveness-hook, kill-probe, ping-check
+
 ### 环境变量与启动器
 
 **EnvSync（声明式环境变量同步）**：
@@ -59,12 +63,20 @@ _避免使用_：Client, helper, tray-daemon
 _避免使用_：Sudo-proxy, admin-runner, uac-helper
 
 **Supervisor（进程守护器）**：
-内置于 `Service` 与 `Agent` 的生命周期协调组件，负责按策略启动、监控、日志落盘、退避重启与熔断受管进程。
+内置于 `Service` 与 `Agent` 的生命周期协调组件，负责按策略启动、监控、日志落盘与无管道上限滚动、运行期健康探针调度、退避重启、熔断冷却半开恢复、跨平台进程树清理与零中断进程摘离/认领。
 _避免使用_：Runner, launcher, watchdog
 
 **CircuitOpen（熔断状态）**：
-后台常驻任务在短时间内连续异常退出达到阈值后进入的保护态，暂停自动重启直至人工干预或配置变更。
+后台常驻任务在短时间内连续异常退出或健康检查连续失败达到阈值后进入的保护态，暂停常规退避重启；若配置了 `cooldown_ms` 冷却期，到期后将自动转入半开试探恢复，否则保持熔断直至人工干预或配置变更。
 _避免使用_：Dead, crashed, paused
+
+**ZeroDowntimeHandover（零中断交接）**：
+`Agent` 或 `Service` 在自更新或 OS 服务重启时，默认将仍在运行的托管守护进程摘离（`RuntimeExitMode::DetachDaemons`）并持久化进程身份清单（`daemons-<scope>.json`），仅在显式停服指令（`pengj-env shutdown`、`bootstrap stop --stop-tasks`）或操作系统关机时终止进程树的交接契约。
+_避免使用_：Hot-reload-process, keep-alive-hack, soft-kill
+
+**ProcessAdoption（进程认领）**：
+新启动的 `Agent` 或 `Service` 实例在初始化阶段读取持久化守护进程清单，校验宿主机进程 PID、启动标识（`start_id`，防 PID 复用误认）与执行指纹（`exec_fingerprint`）一致后，无缝接管原运行中守护进程并标记 `adopted = true` 的过程。
+_避免使用_：Reattach, hijack-pid, orphan-scan
 
 **DiffReconcile（差异收敛）**：
 配置热重载时仅对配置指纹发生变化的受管任务执行启停更新，保持未变更运行实例不受干扰的调度策略；同样适用于 `ShimSync` 与 `DotfileSync` 对受管产物的最小增量更新。
@@ -81,8 +93,12 @@ _避免使用_：Dotfiles-script, chezmoi-wrapper, blind-copy
 _避免使用_：Setup-wizard, msi-installer, bootstrapper
 
 **SelfUpdate（原子自更新）**：
-由 `pengj-env self update` 驱动的显式升级流程，下载目标版本便携包并强制校验 SHA-256 后，以 Windows `.old` 重命名或 Linux 原子 `rename` 同步替换同目录下的 `pengj-env` 与 `pengj-env-gui`。
+由 `pengj-env self update` 驱动的显式升级流程，下载目标版本便携包并强制校验 SHA-256 后，以 Windows `.old` 重命名或 Linux 原子 `rename` 同步替换同目录下的 `pengj-env` 与 `pengj-env-gui`，并调用 `UpdateFinalize` 完成零中断重启。
 _避免使用_：Auto-upgrade, hot-patch, live-replace
+
+**UpdateFinalize（统一更新收尾）**：
+由 `pengj-env self finalize` 与 `pengj_env_core::update_finalize` 承载的单一更新收尾流程，供 CLI 自更新与桌面端更新器共同复用，按序执行 Windows 镜像目录同步与 `Agent` / `Service` 零中断重启；当保活通知失败时安全中止重启并保留已更新二进制，严禁降级为终止子进程的普通停机。
+_避免使用_：Post-update-hook, restart-script, force-reload
 
 **ChecksumManifest（校验清单）**：
 随每个 Release 产物一并发布的 `SHA256SUMS.txt` 文件，用于在一键安装与 `SelfUpdate` 阶段验证压缩包完整性。
