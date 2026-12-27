@@ -931,6 +931,16 @@ pub enum TaskState {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    #[default]
+    Disabled,
+    Starting,
+    Healthy,
+    Unhealthy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSnapshot {
     pub name: String,
@@ -944,6 +954,16 @@ pub struct TaskSnapshot {
     pub fingerprint: TaskFingerprint,
     #[serde(default)]
     pub last_exit_code: Option<i32>,
+    #[serde(default)]
+    pub adopted: bool,
+    #[serde(default)]
+    pub health_status: HealthStatus,
+    #[serde(default)]
+    pub consecutive_health_failures: u32,
+    #[serde(default)]
+    pub last_failure_reason: Option<String>,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<u64>,
 }
 
 struct ManagedEntry {
@@ -957,6 +977,11 @@ struct ManagedEntry {
     restart_count: u32,
     next_restart_at_ms: Option<u64>,
     last_exit_code: Option<i32>,
+    adopted: bool,
+    health_status: HealthStatus,
+    consecutive_health_failures: u32,
+    last_failure_reason: Option<String>,
+    cooldown_until_ms: Option<u64>,
 }
 
 impl ManagedEntry {
@@ -964,6 +989,11 @@ impl ManagedEntry {
         let fingerprint = task.fingerprint();
         let exec_fingerprint = task.exec_fingerprint();
         let is_manual = task.manual;
+        let health_status = if task.health.is_some() {
+            HealthStatus::Starting
+        } else {
+            HealthStatus::Disabled
+        };
         Self {
             task,
             fingerprint,
@@ -979,6 +1009,11 @@ impl ManagedEntry {
             restart_count: 0,
             next_restart_at_ms: None,
             last_exit_code: None,
+            adopted: false,
+            health_status,
+            consecutive_health_failures: 0,
+            last_failure_reason: None,
+            cooldown_until_ms: None,
         }
     }
 
@@ -994,6 +1029,11 @@ impl ManagedEntry {
             next_restart_at_ms: self.next_restart_at_ms,
             fingerprint: self.fingerprint.clone(),
             last_exit_code: self.last_exit_code,
+            adopted: self.adopted,
+            health_status: self.health_status,
+            consecutive_health_failures: self.consecutive_health_failures,
+            last_failure_reason: self.last_failure_reason.clone(),
+            cooldown_until_ms: self.cooldown_until_ms,
         }
     }
 }
@@ -1091,6 +1131,7 @@ where
                     probe: Arc::clone(&self.identity_probe),
                 }));
                 entry.state = TaskState::Running;
+                entry.adopted = true;
                 entry.started_at_ms = Some(rec.started_at_ms);
                 entry.next_restart_at_ms = None;
                 adopted.push(name);
@@ -1137,8 +1178,20 @@ where
                     report.unchanged.push(task.name.clone());
                 }
                 Some(entry) if entry.exec_fingerprint == new_exec_fp => {
+                    let health_changed = entry.task.health != task.health;
                     entry.task = task.clone();
                     entry.fingerprint = new_fp;
+                    if health_changed {
+                        entry.consecutive_health_failures = 0;
+                        entry.health_status = if task.health.is_some() {
+                            HealthStatus::Starting
+                        } else {
+                            HealthStatus::Disabled
+                        };
+                    }
+                    if task.restart_policy.cooldown_ms.is_none() {
+                        entry.cooldown_until_ms = None;
+                    }
                     report.updated.push(task.name.clone());
                 }
                 Some(entry) => {
@@ -1195,6 +1248,7 @@ where
             };
             if let Some(outcome) = exit {
                 entry.child = None;
+                entry.adopted = false;
                 entry.last_exit_code = outcome.code;
                 handle_exit(entry, outcome, now);
                 if entry.task.kind == TaskKind::Daemon {
@@ -1244,8 +1298,10 @@ where
                         entry.restart_count = entry.restart_count.saturating_add(1);
                     }
                     entry.child = Some(child);
+                    entry.adopted = false;
                     entry.started_at_ms = Some(now);
                     entry.next_restart_at_ms = None;
+                    entry.cooldown_until_ms = None;
                     entry.state = TaskState::Running;
                     if entry.task.kind == TaskKind::Daemon {
                         daemon_state_changed = true;
@@ -1277,8 +1333,11 @@ where
                 child.terminate()?;
             }
             entry.child = None;
+            entry.adopted = false;
             entry.consecutive_failures = 0;
+            entry.consecutive_health_failures = 0;
             entry.next_restart_at_ms = None;
+            entry.cooldown_until_ms = None;
             entry.state = TaskState::Pending;
             entry.task.kind == TaskKind::Daemon
         };
@@ -1297,7 +1356,9 @@ where
                 child.terminate()?;
             }
             entry.child = None;
+            entry.adopted = false;
             entry.next_restart_at_ms = None;
+            entry.cooldown_until_ms = None;
             entry.state = TaskState::Stopped;
             entry.task.kind == TaskKind::Daemon
         };
@@ -1314,7 +1375,9 @@ where
             {
                 child.terminate()?;
                 entry.child = None;
+                entry.adopted = false;
                 entry.next_restart_at_ms = None;
+                entry.cooldown_until_ms = None;
                 entry.state = TaskState::Stopped;
             }
         }
@@ -2139,10 +2202,73 @@ mod tests {
         let snaps2 = sup2.snapshots();
         let keep_snap = snaps2.iter().find(|s| s.name == "keep-me").unwrap();
         assert_eq!(keep_snap.state, TaskState::Running);
+        assert!(keep_snap.adopted);
         assert_eq!(keep_snap.pid, Some(pid_match));
         let counts = spawn_counts2.lock().expect("lock");
         assert_eq!(counts.get("keep-me").copied(), None);
         assert_eq!(counts.get("recycled-pid").copied(), Some(1));
         assert_eq!(counts.get("changed-fp").copied(), Some(1));
+    }
+
+    #[test]
+    fn reconcile_hot_updates_health_and_restart_without_restarting_running_daemon() {
+        use crate::{HealthCheckConfig, HealthProbe};
+
+        let (clock, _) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+
+        let task_v1 = ManagedTask::new("api-svc", "/usr/bin/api-svc", TaskKind::Daemon);
+        sup.reconcile(&cfg_with(vec![task_v1.clone()]))
+            .expect("initial reconcile");
+        sup.tick().expect("initial tick");
+
+        let snap_v1 = &sup.snapshots()[0];
+        let original_pid = snap_v1.pid.expect("running pid");
+        assert_eq!(snap_v1.state, TaskState::Running);
+        assert_eq!(snap_v1.health_status, HealthStatus::Disabled);
+        assert!(!snap_v1.adopted);
+
+        let mut task_v2 = task_v1;
+        task_v2.health = Some(HealthCheckConfig::new(HealthProbe::Tcp {
+            addr: String::from("127.0.0.1:8080"),
+        }));
+        task_v2.restart_policy.cooldown_ms = Some(60_000);
+        task_v2.match_cmdline.push(String::from("--serve"));
+
+        let report = sup
+            .reconcile(&cfg_with(vec![task_v2]))
+            .expect("hot update reconcile");
+        assert_eq!(report.updated, vec![String::from("api-svc")]);
+
+        sup.tick().expect("post hot update tick");
+        let snap_v2 = &sup.snapshots()[0];
+        assert_eq!(snap_v2.state, TaskState::Running);
+        assert_eq!(snap_v2.pid, Some(original_pid));
+        assert_eq!(snap_v2.health_status, HealthStatus::Starting);
+        assert_eq!(
+            spawn_counts.lock().expect("lock").get("api-svc").copied(),
+            Some(1)
+        );
+
+        let mut task_v3 = ManagedTask::new("api-svc", "/usr/bin/api-svc", TaskKind::Daemon);
+        task_v3.health = None;
+        task_v3.restart_policy.cooldown_ms = None;
+        let report_v3 = sup
+            .reconcile(&cfg_with(vec![task_v3]))
+            .expect("disable health hot update");
+        assert_eq!(report_v3.updated, vec![String::from("api-svc")]);
+        let snap_v3 = &sup.snapshots()[0];
+        assert_eq!(snap_v3.state, TaskState::Running);
+        assert_eq!(snap_v3.pid, Some(original_pid));
+        assert_eq!(snap_v3.health_status, HealthStatus::Disabled);
+        assert_eq!(snap_v3.cooldown_until_ms, None);
     }
 }

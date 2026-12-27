@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -8,8 +9,8 @@ use crate::dotfiles::{DotfileMode, DotfileSpec, DotfilesConfig};
 use crate::env_sync::EnvSyncConfig;
 use crate::shims::{LauncherType, ShimsConfig};
 use crate::{
-    CoreError, LogConfig, ManagedTask, PlatformKind, PrivilegeLevel, ReadinessProbe, RestartPolicy,
-    RuntimeScope, TaskKind, current_platform,
+    CoreError, HealthCheckConfig, HealthProbe, LogConfig, ManagedTask, PlatformKind,
+    PrivilegeLevel, ReadinessProbe, RestartPolicy, RuntimeScope, TaskKind, current_platform,
 };
 
 #[derive(Debug, Clone)]
@@ -211,6 +212,8 @@ struct RawTaskSpec {
     #[serde(default)]
     pub if_not_running: Option<bool>,
     #[serde(default)]
+    pub match_cmdline: Vec<String>,
+    #[serde(default)]
     pub retry_on_failure: bool,
     #[serde(default)]
     pub manual: bool,
@@ -227,9 +230,31 @@ struct RawTaskSpec {
     #[serde(default)]
     pub profiles: Vec<String>,
     #[serde(default)]
+    pub health: Option<RawHealthCheckConfig>,
+    #[serde(default)]
     pub restart: Option<RawRestartPolicy>,
     #[serde(default)]
     pub log: Option<RawLogConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RawHealthCommand {
+    Single(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawHealthCheckConfig {
+    pub tcp: Option<String>,
+    pub http: Option<String>,
+    pub command: Option<RawHealthCommand>,
+    pub args: Vec<String>,
+    pub interval: Option<String>,
+    pub timeout: Option<String>,
+    pub initial_delay: Option<String>,
+    pub failure_threshold: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -239,6 +264,8 @@ struct RawRestartPolicy {
     pub max_backoff: Option<String>,
     pub stable_window: Option<String>,
     pub max_consecutive_failures: Option<u32>,
+    pub cooldown: Option<String>,
+    pub auto_restart: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -685,7 +712,25 @@ fn build_managed_task(
         None => None,
     };
 
-    let mut restart_policy = RestartPolicy::default();
+    let health = match spec.health {
+        Some(raw) => Some(build_health_check(&spec.name, raw, vars)?),
+        None => None,
+    };
+
+    let mut match_cmdline = Vec::with_capacity(spec.match_cmdline.len());
+    for pattern in spec.match_cmdline {
+        let expanded = expand_vars(&pattern, vars)?;
+        if expanded.trim().is_empty() {
+            return Err(CoreError::InvalidConfig {
+                task: spec.name,
+                field: String::from("match_cmdline"),
+                reason: String::from("entries must be non-empty strings"),
+            });
+        }
+        match_cmdline.push(expanded);
+    }
+
+    let mut restart_policy = RestartPolicy::default_for_kind(spec.kind);
     if let Some(raw) = spec.restart {
         if let Some(v) = raw.initial_backoff {
             restart_policy.initial_backoff_ms = parse_duration_ms(&v)?;
@@ -698,6 +743,20 @@ fn build_managed_task(
         }
         if let Some(v) = raw.max_consecutive_failures {
             restart_policy.max_consecutive_failures = v;
+        }
+        if let Some(v) = raw.cooldown {
+            let cooldown_ms = parse_duration_ms(&v)?;
+            if cooldown_ms == 0 {
+                return Err(CoreError::InvalidConfig {
+                    task: spec.name,
+                    field: String::from("restart.cooldown"),
+                    reason: String::from("cooldown must be a positive duration"),
+                });
+            }
+            restart_policy.cooldown_ms = Some(cooldown_ms);
+        }
+        if let Some(v) = raw.auto_restart {
+            restart_policy.auto_restart = v;
         }
     }
 
@@ -748,7 +807,9 @@ fn build_managed_task(
         delay_ms,
         after: spec.after,
         readiness,
+        health,
         if_not_running: spec.if_not_running.unwrap_or(spec.kind == TaskKind::GuiApp),
+        match_cmdline,
         retry_on_failure: spec.retry_on_failure,
         manual: spec.manual,
         run_as,
@@ -758,6 +819,222 @@ fn build_managed_task(
         source_path: Some(source_path),
         from_system_only_dir,
     })
+}
+
+fn build_health_check(
+    task_name: &str,
+    raw: RawHealthCheckConfig,
+    vars: &BTreeMap<String, String>,
+) -> Result<HealthCheckConfig, CoreError> {
+    let invalid = |field: &str, reason: String| CoreError::InvalidConfig {
+        task: task_name.to_string(),
+        field: field.to_string(),
+        reason,
+    };
+
+    let probe = parse_health_probe(task_name, raw.tcp, raw.http, raw.command, raw.args, vars)?;
+
+    let interval_ms = match raw.interval {
+        Some(v) => parse_duration_ms(&v)?,
+        None => HealthCheckConfig::DEFAULT_INTERVAL_MS,
+    };
+    if interval_ms == 0 {
+        return Err(invalid(
+            "health.interval",
+            String::from("interval must be greater than 0"),
+        ));
+    }
+
+    let timeout_ms = match raw.timeout {
+        Some(v) => parse_duration_ms(&v)?,
+        None => HealthCheckConfig::DEFAULT_TIMEOUT_MS,
+    };
+    if timeout_ms == 0 {
+        return Err(invalid(
+            "health.timeout",
+            String::from("timeout must be greater than 0"),
+        ));
+    }
+
+    let initial_delay_ms = match raw.initial_delay {
+        Some(v) => parse_duration_ms(&v)?,
+        None => HealthCheckConfig::DEFAULT_INITIAL_DELAY_MS,
+    };
+
+    let failure_threshold = raw
+        .failure_threshold
+        .unwrap_or(HealthCheckConfig::DEFAULT_FAILURE_THRESHOLD);
+    if failure_threshold == 0 {
+        return Err(invalid(
+            "health.failure_threshold",
+            String::from("failure_threshold must be at least 1"),
+        ));
+    }
+
+    Ok(HealthCheckConfig {
+        probe,
+        interval_ms,
+        timeout_ms,
+        initial_delay_ms,
+        failure_threshold,
+    })
+}
+
+fn parse_health_probe(
+    task_name: &str,
+    tcp: Option<String>,
+    http: Option<String>,
+    command: Option<RawHealthCommand>,
+    raw_args: Vec<String>,
+    vars: &BTreeMap<String, String>,
+) -> Result<HealthProbe, CoreError> {
+    let invalid = |field: &str, reason: String| CoreError::InvalidConfig {
+        task: task_name.to_string(),
+        field: field.to_string(),
+        reason,
+    };
+
+    match (tcp, http, command) {
+        (Some(addr_raw), None, None) => {
+            if !raw_args.is_empty() {
+                return Err(invalid(
+                    "health.args",
+                    String::from("`args` is only valid when `health.command` is configured"),
+                ));
+            }
+            let addr = expand_vars(&addr_raw, vars)?.trim().to_string();
+            if !is_valid_tcp_endpoint(&addr) {
+                return Err(invalid(
+                    "health.tcp",
+                    format!("invalid tcp endpoint `{addr}`, expected `host:port`"),
+                ));
+            }
+            Ok(HealthProbe::Tcp { addr })
+        }
+        (None, Some(url_raw), None) => {
+            if !raw_args.is_empty() {
+                return Err(invalid(
+                    "health.args",
+                    String::from("`args` is only valid when `health.command` is configured"),
+                ));
+            }
+            let url = expand_vars(&url_raw, vars)?.trim().to_string();
+            if !is_valid_http_url(&url) {
+                return Err(invalid(
+                    "health.http",
+                    format!("invalid http url `{url}`, expected `http://` or `https://` URL"),
+                ));
+            }
+            Ok(HealthProbe::Http { url })
+        }
+        (None, None, Some(RawHealthCommand::Single(program_raw))) => {
+            let program = expand_vars(&program_raw, vars)?.trim().to_string();
+            if program.is_empty() {
+                return Err(invalid(
+                    "health.command",
+                    String::from("command must not be empty"),
+                ));
+            }
+            let mut args = Vec::with_capacity(raw_args.len());
+            for arg in raw_args {
+                args.push(expand_vars(&arg, vars)?);
+            }
+            Ok(HealthProbe::Command { program, args })
+        }
+        (None, None, Some(RawHealthCommand::List(items))) => {
+            if !raw_args.is_empty() {
+                return Err(invalid(
+                    "health.args",
+                    String::from("cannot specify `health.args` when `health.command` is a list"),
+                ));
+            }
+            let mut iter = items.into_iter();
+            let Some(first) = iter.next() else {
+                return Err(invalid(
+                    "health.command",
+                    String::from("command list must not be empty"),
+                ));
+            };
+            let program = expand_vars(&first, vars)?.trim().to_string();
+            if program.is_empty() {
+                return Err(invalid(
+                    "health.command",
+                    String::from("command executable must not be empty"),
+                ));
+            }
+            let mut args = Vec::new();
+            for item in iter {
+                args.push(expand_vars(&item, vars)?);
+            }
+            Ok(HealthProbe::Command { program, args })
+        }
+        (None, None, None) => Err(invalid(
+            "health",
+            String::from("must specify exactly one of `tcp`, `http`, or `command`"),
+        )),
+        _ => Err(invalid(
+            "health",
+            String::from("cannot combine multiple probe modes (`tcp`, `http`, `command`)"),
+        )),
+    }
+}
+
+fn is_valid_tcp_endpoint(addr: &str) -> bool {
+    if addr.is_empty() || addr.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return sock.port() > 0;
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    port_str.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn is_valid_http_url(url: &str) -> bool {
+    if url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(ipv6_rest) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, after)) = ipv6_rest.split_once(']') else {
+            return false;
+        };
+        if ipv6_host.is_empty() {
+            return false;
+        }
+        return match after {
+            "" => true,
+            _ => after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|port| port > 0)),
+        };
+    }
+    if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return false;
+        }
+        return port_str.parse::<u16>().is_ok_and(|port| port > 0);
+    }
+    true
 }
 
 pub fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> Result<String, CoreError> {
@@ -1453,5 +1730,422 @@ users = ["tester"]
             .find(|e| e.id == "pwsh-shim")
             .expect("pwsh-shim");
         assert_eq!(pwsh.mode, DotfileMode::Copy);
+    }
+
+    #[test]
+    fn legacy_config_with_ready_tcp_does_not_implicitly_enable_health_check() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "legacy-daemon"
+command = "/usr/bin/daemon"
+kind = "daemon"
+ready_tcp = "127.0.0.1:9000"
+
+[[tasks]]
+name = "legacy-gui"
+command = "/usr/bin/gui"
+kind = "gui_app"
+"#,
+        )
+        .expect("write config");
+
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        let loaded = load_from_dir(&ctx).expect("load legacy config");
+
+        let daemon = loaded.find_task("legacy-daemon").expect("legacy daemon");
+        assert!(daemon.readiness.is_some());
+        assert!(daemon.health.is_none());
+        assert!(daemon.match_cmdline.is_empty());
+        assert!(daemon.restart_policy.auto_restart);
+        assert_eq!(daemon.restart_policy.cooldown_ms, None);
+
+        let gui = loaded.find_task("legacy-gui").expect("legacy gui");
+        assert!(gui.health.is_none());
+        assert!(!gui.restart_policy.auto_restart);
+        assert_eq!(gui.restart_policy.cooldown_ms, None);
+    }
+
+    #[test]
+    fn parses_health_probe_modes_defaults_restart_extensions_and_match_cmdline() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "tcp-svc"
+command = "${APP_ROOT}/tcp-svc"
+kind = "daemon"
+if_not_running = true
+match_cmdline = ["--config", "${APP_ROOT}/tcp.toml"]
+
+[tasks.health]
+tcp = "127.0.0.1:8080"
+
+[tasks.restart]
+cooldown = "2m"
+auto_restart = false
+
+[[tasks]]
+name = "http-svc"
+command = "${APP_ROOT}/http-svc"
+kind = "gui_app"
+
+[tasks.health]
+http = "http://127.0.0.1:8081/healthz"
+interval = "30s"
+timeout = "5s"
+initial_delay = "0s"
+failure_threshold = 5
+
+[tasks.restart]
+auto_restart = true
+
+[[tasks]]
+name = "cmd-list-svc"
+command = "${APP_ROOT}/cmd-svc"
+kind = "daemon"
+
+[tasks.health]
+command = ["${APP_ROOT}/probe", "--fast"]
+
+[[tasks]]
+name = "cmd-single-svc"
+command = "${APP_ROOT}/cmd-svc2"
+kind = "daemon"
+
+[tasks.health]
+command = "${APP_ROOT}/probe2"
+args = ["--check", "${HOSTNAME}"]
+"#,
+        )
+        .expect("write config");
+
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        let loaded = load_from_dir(&ctx).expect("load extended config");
+
+        let tcp_svc = loaded.find_task("tcp-svc").expect("tcp-svc");
+        assert_eq!(
+            tcp_svc.health,
+            Some(HealthCheckConfig {
+                probe: HealthProbe::Tcp {
+                    addr: String::from("127.0.0.1:8080"),
+                },
+                interval_ms: 15_000,
+                timeout_ms: 3_000,
+                initial_delay_ms: 15_000,
+                failure_threshold: 3,
+            })
+        );
+        assert_eq!(tcp_svc.restart_policy.cooldown_ms, Some(120_000));
+        assert!(!tcp_svc.restart_policy.auto_restart);
+        assert_eq!(
+            tcp_svc.match_cmdline,
+            vec![String::from("--config"), String::from("/opt/apps/tcp.toml")]
+        );
+
+        let http_svc = loaded.find_task("http-svc").expect("http-svc");
+        assert_eq!(
+            http_svc.health,
+            Some(HealthCheckConfig {
+                probe: HealthProbe::Http {
+                    url: String::from("http://127.0.0.1:8081/healthz"),
+                },
+                interval_ms: 30_000,
+                timeout_ms: 5_000,
+                initial_delay_ms: 0,
+                failure_threshold: 5,
+            })
+        );
+        assert!(http_svc.restart_policy.auto_restart);
+
+        let cmd_list = loaded.find_task("cmd-list-svc").expect("cmd-list-svc");
+        assert_eq!(
+            cmd_list.health,
+            Some(HealthCheckConfig::new(HealthProbe::Command {
+                program: String::from("/opt/apps/probe"),
+                args: vec![String::from("--fast")],
+            }))
+        );
+
+        let cmd_single = loaded.find_task("cmd-single-svc").expect("cmd-single-svc");
+        assert_eq!(
+            cmd_single.health,
+            Some(HealthCheckConfig::new(HealthProbe::Command {
+                program: String::from("/opt/apps/probe2"),
+                args: vec![String::from("--check"), String::from("host-a")],
+            }))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_health_restart_cooldown_and_match_cmdline_configs() {
+        let invalid_cases = [
+            (
+                "missing_probe_mode",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+interval = "10s"
+"#,
+                "health",
+            ),
+            (
+                "conflicting_probe_modes",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1:8080"
+http = "http://127.0.0.1:8080/health"
+"#,
+                "health",
+            ),
+            (
+                "invalid_tcp_endpoint",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1"
+"#,
+                "health.tcp",
+            ),
+            (
+                "invalid_tcp_port_zero",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1:0"
+"#,
+                "health.tcp",
+            ),
+            (
+                "invalid_tcp_empty_host",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = ":8080"
+"#,
+                "health.tcp",
+            ),
+            (
+                "invalid_http_scheme",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+http = "ftp://127.0.0.1/health"
+"#,
+                "health.http",
+            ),
+            (
+                "invalid_http_missing_host",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+http = "http://:8080/health"
+"#,
+                "health.http",
+            ),
+            (
+                "invalid_http_port_zero",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+http = "http://127.0.0.1:0/health"
+"#,
+                "health.http",
+            ),
+            (
+                "invalid_http_port_non_numeric",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+http = "http://127.0.0.1:abc/health"
+"#,
+                "health.http",
+            ),
+            (
+                "empty_command_list",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+command = []
+"#,
+                "health.command",
+            ),
+            (
+                "command_list_with_args",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+command = ["probe"]
+args = ["--extra"]
+"#,
+                "health.args",
+            ),
+            (
+                "tcp_with_args",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1:8080"
+args = ["--extra"]
+"#,
+                "health.args",
+            ),
+            (
+                "zero_interval",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1:8080"
+interval = "0s"
+"#,
+                "health.interval",
+            ),
+            (
+                "zero_timeout",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1:8080"
+timeout = "0ms"
+"#,
+                "health.timeout",
+            ),
+            (
+                "zero_failure_threshold",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1:8080"
+failure_threshold = 0
+"#,
+                "health.failure_threshold",
+            ),
+            (
+                "zero_restart_cooldown",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+[tasks.restart]
+cooldown = "0s"
+"#,
+                "restart.cooldown",
+            ),
+            (
+                "blank_match_cmdline",
+                r#"
+[[tasks]]
+name = "t"
+command = "a"
+match_cmdline = ["valid", "   "]
+"#,
+                "match_cmdline",
+            ),
+        ];
+
+        for (case_name, toml_body, expected_field) in invalid_cases {
+            let tmp = TempDir::new().expect("create temp dir");
+            fs::write(tmp.path().join("config.toml"), toml_body).expect("write config");
+            let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+            let err = load_from_dir(&ctx)
+                .expect_err(&format!("expected invalid config error for {case_name}"));
+            assert!(
+                matches!(
+                    err,
+                    CoreError::InvalidConfig { ref task, ref field, .. }
+                        if task == "t" && field == expected_field
+                ),
+                "unexpected error for {case_name}: {err:?}"
+            );
+        }
+
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "typo"
+command = "a"
+[tasks.health]
+tcp = "127.0.0.1:8080"
+failure_treshold = 2
+"#,
+        )
+        .expect("write typo config");
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        let err = load_from_dir(&ctx).expect_err("unknown field in health must fail");
+        assert!(matches!(err, CoreError::TomlParse { .. }));
+    }
+
+    #[test]
+    fn accepts_ipv6_tcp_and_case_insensitive_http_health_endpoints() {
+        let tmp = TempDir::new().expect("create temp dir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[[tasks]]
+name = "v6-tcp"
+command = "a"
+[tasks.health]
+tcp = "[::1]:8080"
+
+[[tasks]]
+name = "upper-http"
+command = "b"
+[tasks.health]
+http = "HTTPS://[::1]:8443/ready"
+"#,
+        )
+        .expect("write config");
+        let ctx = test_ctx(tmp.path(), PlatformKind::Linux, "host-a");
+        let loaded = load_from_dir(&ctx).expect("load ipv6 and uppercase scheme");
+        assert_eq!(
+            loaded.find_task("v6-tcp").and_then(|t| t.health.as_ref()),
+            Some(&HealthCheckConfig::new(HealthProbe::Tcp {
+                addr: String::from("[::1]:8080"),
+            }))
+        );
+        assert_eq!(
+            loaded
+                .find_task("upper-http")
+                .and_then(|t| t.health.as_ref()),
+            Some(&HealthCheckConfig::new(HealthProbe::Http {
+                url: String::from("HTTPS://[::1]:8443/ready"),
+            }))
+        );
     }
 }

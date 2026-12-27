@@ -997,6 +997,7 @@ privilege = "elevated"
 
     #[test]
     fn task_snapshot_ndjson_roundtrips_last_exit_code_and_defaults_legacy_json() {
+        use crate::supervisor::HealthStatus;
         use crate::{RuntimeScope, TaskFingerprint, TaskKind};
 
         let fp: TaskFingerprint = serde_json::from_str("\"fp-test\"").expect("parse fingerprint");
@@ -1012,10 +1013,15 @@ privilege = "elevated"
                 next_restart_at_ms: None,
                 fingerprint: fp,
                 last_exit_code: Some(42),
+                adopted: true,
+                health_status: HealthStatus::Unhealthy,
+                consecutive_health_failures: 3,
+                last_failure_reason: Some(String::from("tcp health check timed out")),
+                cooldown_until_ms: Some(1_700_000_060_000),
             }],
         };
         let mut buf = Vec::new();
-        write_ndjson(&mut buf, &resp).expect("write status with exit code");
+        write_ndjson(&mut buf, &resp).expect("write status with extended snapshot fields");
         let mut reader = BufReader::new(Cursor::new(buf));
         let decoded: IpcResponse = read_ndjson(&mut reader)
             .expect("read status")
@@ -1033,6 +1039,11 @@ privilege = "elevated"
                 assert_eq!(tasks.len(), 1);
                 assert_eq!(tasks[0].name, "legacy-task");
                 assert_eq!(tasks[0].last_exit_code, None);
+                assert!(!tasks[0].adopted);
+                assert_eq!(tasks[0].health_status, HealthStatus::Disabled);
+                assert_eq!(tasks[0].consecutive_health_failures, 0);
+                assert_eq!(tasks[0].last_failure_reason, None);
+                assert_eq!(tasks[0].cooldown_until_ms, None);
             }
             other => panic!("expected Status response, got: {other:?}"),
         }
