@@ -50,6 +50,7 @@ jobs:
     with:
       workflow_file: scheduled-auto-release.yml
       dispatch_mode: templates
+      release_workflow: release.yml
       force: ${{ inputs.force || false }}
       dry_run: ${{ inputs.dry_run || false }}
       delay_seconds: ${{ inputs.delay_seconds || '0' }}

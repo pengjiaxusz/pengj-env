@@ -1560,6 +1560,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows-service",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1572,6 +1573,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 0.8.23",
  "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550)",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1594,6 +1596,7 @@ dependencies = [
  "unbound-ui",
  "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550)",
  "winresource",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3903,6 +3906,20 @@ checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
 dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "version_check",
+]
+
+[[package]]
+name = "workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "hashbrown",
+ "memchr",
+ "once_cell",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_core",
+ "syn 3.0.10",
 ]
 
 [[package]]
