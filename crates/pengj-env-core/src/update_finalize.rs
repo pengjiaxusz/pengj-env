@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -305,56 +306,58 @@ pub fn sync_windows_mirror_dir(primary_dir: &Path, mirror_dir: &Path) -> MirrorS
     }
 }
 
+static MIRROR_SYNC_SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn escape_ps_single_quoted(raw: &str) -> String {
     raw.replace('\'', "''")
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn encode_powershell_command(script: &str) -> String {
-    let mut utf16le = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        utf16le.extend_from_slice(&unit.to_le_bytes());
-    }
-    encode_base64(&utf16le)
-}
-
-fn build_uac_mirror_sync_script(primary_dir: &Path, mirror_dir: &Path, files: &[String]) -> String {
+fn build_uac_mirror_sync_ps1(
+    primary_dir: &Path,
+    mirror_dir: &Path,
+    files: &[String],
+    status_path: &Path,
+) -> String {
     let mut pairs = Vec::with_capacity(files.len());
     for file_name in files {
         let src = escape_ps_single_quoted(&primary_dir.join(file_name).to_string_lossy());
         let dest = escape_ps_single_quoted(&mirror_dir.join(file_name).to_string_lossy());
         pairs.push(format!("@('{src}', '{dest}')"));
     }
-    let inner = format!(
-        "$ErrorActionPreference = 'Stop'; $pairs = @({}); foreach ($p in $pairs) {{ $src = $p[0]; $dest = $p[1]; $tmp = \"$dest.sync.tmp\"; $old = \"$dest.old\"; Copy-Item -LiteralPath $src -Destination $tmp -Force; if (Test-Path -LiteralPath $dest) {{ if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}; Move-Item -LiteralPath $dest -Destination $old -Force }}; Move-Item -LiteralPath $tmp -Destination $dest -Force; if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }} }}",
-        pairs.join(", ")
-    );
-    let encoded = encode_powershell_command(&inner);
+    let status = escape_ps_single_quoted(&status_path.to_string_lossy());
     format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; exit $p.ExitCode"
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $statusPath = '{status}'\r\n\
+         try {{\r\n\
+         $pairs = @({pairs})\r\n\
+         foreach ($p in $pairs) {{\r\n\
+         $src = $p[0]\r\n\
+         $dest = $p[1]\r\n\
+         $tmp = \"$dest.sync.tmp\"\r\n\
+         $old = \"$dest.old.$PID\"\r\n\
+         Copy-Item -LiteralPath $src -Destination $tmp -Force\r\n\
+         if (Test-Path -LiteralPath $dest) {{\r\n\
+         Move-Item -LiteralPath $dest -Destination $old -Force\r\n\
+         }}\r\n\
+         Move-Item -LiteralPath $tmp -Destination $dest -Force\r\n\
+         if (Test-Path -LiteralPath $old) {{\r\n\
+         Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue\r\n\
+         }}\r\n\
+         }}\r\n\
+         Set-Content -LiteralPath $statusPath -Value 'OK' -Encoding UTF8\r\n\
+         }} catch {{\r\n\
+         Set-Content -LiteralPath $statusPath -Value ($_.Exception.Message) -Encoding UTF8\r\n\
+         exit 1\r\n\
+         }}\r\n",
+        status = status,
+        pairs = pairs.join(", "),
+    )
+}
+
+fn build_uac_mirror_sync_launcher(script_path: &Path) -> String {
+    let escaped = escape_ps_single_quoted(&script_path.to_string_lossy());
+    format!(
+        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{escaped}\"'"
     )
 }
 
@@ -371,12 +374,20 @@ pub fn sync_windows_mirror_dir_with_executor(
     mirror_dir: &Path,
     executor: &dyn CommandExecutor,
 ) -> MirrorSyncOutcome {
-    sync_windows_mirror_dir_with_runner(primary_dir, mirror_dir, sync_windows_mirror_dir, executor)
+    let temp_dir = env::temp_dir();
+    sync_windows_mirror_dir_with_runner(
+        primary_dir,
+        mirror_dir,
+        &temp_dir,
+        sync_windows_mirror_dir,
+        executor,
+    )
 }
 
 fn sync_windows_mirror_dir_with_runner<F>(
     primary_dir: &Path,
     mirror_dir: &Path,
+    temp_dir: &Path,
     direct_sync: F,
     executor: &dyn CommandExecutor,
 ) -> MirrorSyncOutcome
@@ -395,16 +406,62 @@ where
                     reason,
                 };
             }
-            let script = build_uac_mirror_sync_script(primary_dir, &failed_dir, &files);
+            let seq = MIRROR_SYNC_SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stem = format!("pengj-env-mirror-sync-{}-{seq}", std::process::id());
+            let script_path = temp_dir.join(format!("{stem}.ps1"));
+            let status_path = temp_dir.join(format!("{stem}.status"));
+            let _ = fs::remove_file(&status_path);
+            let ps1 = build_uac_mirror_sync_ps1(primary_dir, &failed_dir, &files, &status_path);
+            let mut bytes = Vec::with_capacity(ps1.len() + 3);
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            bytes.extend_from_slice(ps1.as_bytes());
+            if let Err(err) = fs::write(&script_path, bytes) {
+                return MirrorSyncOutcome::Failed {
+                    mirror_dir: failed_dir,
+                    reason: format!("failed to write UAC sync script: {err}"),
+                };
+            }
+
+            let launcher = build_uac_mirror_sync_launcher(&script_path);
             let cmd = CommandInvocation::new(
                 "powershell.exe",
-                ["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
+                [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    launcher.as_str(),
+                ],
             );
-            match executor.run(&cmd) {
-                Ok(_) => MirrorSyncOutcome::SyncedElevated {
-                    mirror_dir: failed_dir,
-                    files,
-                },
+            let run_result = executor.run(&cmd);
+            let _ = fs::remove_file(&script_path);
+            let status_raw = fs::read_to_string(&status_path).ok();
+            let _ = fs::remove_file(&status_path);
+
+            match run_result {
+                Ok(_) => {
+                    let status = status_raw
+                        .as_deref()
+                        .map(|s| s.trim_start_matches('\u{feff}').trim())
+                        .unwrap_or("");
+                    if status == "OK" {
+                        MirrorSyncOutcome::SyncedElevated {
+                            mirror_dir: failed_dir,
+                            files,
+                        }
+                    } else if status.is_empty() {
+                        MirrorSyncOutcome::Failed {
+                            mirror_dir: failed_dir,
+                            reason: String::from(
+                                "UAC elevation failed: elevated sync script did not report completion",
+                            ),
+                        }
+                    } else {
+                        MirrorSyncOutcome::Failed {
+                            mirror_dir: failed_dir,
+                            reason: format!("UAC elevation failed: {status}"),
+                        }
+                    }
+                }
                 Err(uac_err) => MirrorSyncOutcome::Failed {
                     mirror_dir: failed_dir,
                     reason: format!("UAC elevation failed: {uac_err}"),
@@ -691,9 +748,9 @@ mod tests {
 
     use super::{
         AgentRestartOutcome, MirrorSyncOutcome, ServiceRestartOutcome, UpdateFinalizeOptions,
-        encode_powershell_command, finalize_zero_downtime_update_with_ipc,
-        resolve_windows_mirror_bin_dir, resolve_windows_writable_install_dir_with_probe,
-        restart_windows_service, sync_windows_mirror_dir, sync_windows_mirror_dir_with_runner,
+        finalize_zero_downtime_update_with_ipc, resolve_windows_mirror_bin_dir,
+        resolve_windows_writable_install_dir_with_probe, restart_windows_service,
+        sync_windows_mirror_dir, sync_windows_mirror_dir_with_runner,
     };
     use crate::bootstrap::{
         CommandExecutor, CommandInvocation, CommandOutput, WINDOWS_AGENT_TASK_NAME,
@@ -986,19 +1043,80 @@ mod tests {
         assert_eq!(calls[2].program, "powershell.exe");
     }
 
+    struct CallbackExecutor<F> {
+        calls: std::sync::Mutex<Vec<CommandInvocation>>,
+        handler: F,
+    }
+
+    impl<F> CallbackExecutor<F>
+    where
+        F: Fn(&CommandInvocation) -> Result<(), CoreError> + Send + Sync,
+    {
+        fn new(handler: F) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                handler,
+            }
+        }
+
+        fn recorded(&self) -> Vec<CommandInvocation> {
+            self.calls.lock().expect("lock calls").clone()
+        }
+    }
+
+    impl<F> CommandExecutor for CallbackExecutor<F>
+    where
+        F: Fn(&CommandInvocation) -> Result<(), CoreError> + Send + Sync,
+    {
+        fn run(&self, invocation: &CommandInvocation) -> Result<CommandOutput, CoreError> {
+            self.calls
+                .lock()
+                .expect("lock calls")
+                .push(invocation.clone());
+            (self.handler)(invocation)?;
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
     #[test]
     fn windows_mirror_sync_falls_back_to_uac_on_access_denied() {
         let tmp = TempDir::new().expect("temp dir");
         let primary = tmp.path().join("primary");
         let mirror = tmp.path().join("mirror");
+        let scripts = tmp.path().join("scripts");
         fs::create_dir_all(&primary).expect("create primary");
+        fs::create_dir_all(&scripts).expect("create scripts");
         fs::write(primary.join("pengj-env.exe"), b"new-cli").expect("write cli");
         fs::write(primary.join("pengj-env-gui.exe"), b"new-gui").expect("write gui");
 
-        let ok_exec = FakeExecutor::new(vec![Ok(())]);
+        let scripts_for_cb = scripts.clone();
+        let ok_exec = CallbackExecutor::new(move |inv| {
+            let cmd = inv.args.last().expect("command arg");
+            assert!(cmd.contains("-Verb RunAs"));
+            assert!(cmd.contains("-ExecutionPolicy Bypass -File"));
+            let ps1 = fs::read_dir(&scripts_for_cb)
+                .expect("read scripts dir")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ps1"))
+                .expect("ps1 file written");
+            let content = fs::read_to_string(&ps1).expect("read ps1");
+            assert!(content.starts_with('\u{feff}'));
+            assert!(content.contains("pengj-env.exe"));
+            assert!(content.contains("pengj-env-gui.exe"));
+            let status_path = ps1.with_extension("status");
+            fs::write(status_path, "\u{feff}OK\r\n").expect("write status");
+            Ok(())
+        });
+
         let outcome = sync_windows_mirror_dir_with_runner(
             &primary,
             &mirror,
+            &scripts,
             |_, m| MirrorSyncOutcome::Failed {
                 mirror_dir: m.to_path_buf(),
                 reason: String::from("failed to overwrite pengj-env.exe: 拒绝访问。 (os error 5)"),
@@ -1018,13 +1136,12 @@ mod tests {
         let calls = ok_exec.recorded();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].program, "powershell.exe");
-        assert!(calls[0].args.iter().any(|a| a.contains("-Verb RunAs")));
-        assert!(calls[0].args.iter().any(|a| a.contains("-EncodedCommand")));
 
         let fail_exec = FakeExecutor::new(vec![Err("The operation was canceled by the user")]);
         let failed = sync_windows_mirror_dir_with_runner(
             &primary,
             &mirror,
+            &scripts,
             |_, m| MirrorSyncOutcome::Failed {
                 mirror_dir: m.to_path_buf(),
                 reason: String::from("Access is denied (os error 5)"),
@@ -1034,13 +1151,33 @@ mod tests {
         assert_eq!(
             failed,
             MirrorSyncOutcome::Failed {
-                mirror_dir: mirror,
+                mirror_dir: mirror.clone(),
                 reason: String::from(
                     "UAC elevation failed: process error: The operation was canceled by the user"
                 ),
             }
         );
-        assert_eq!(encode_powershell_command("abc"), "YQBiAGMA");
+
+        let silent_fail_exec = FakeExecutor::new(vec![Ok(())]);
+        let silent_failed = sync_windows_mirror_dir_with_runner(
+            &primary,
+            &mirror,
+            &scripts,
+            |_, m| MirrorSyncOutcome::Failed {
+                mirror_dir: m.to_path_buf(),
+                reason: String::from("Access is denied (os error 5)"),
+            },
+            &silent_fail_exec,
+        );
+        assert_eq!(
+            silent_failed,
+            MirrorSyncOutcome::Failed {
+                mirror_dir: mirror,
+                reason: String::from(
+                    "UAC elevation failed: elevated sync script did not report completion"
+                ),
+            }
+        );
     }
 
     #[test]
