@@ -298,7 +298,7 @@ pub fn sync_windows_mirror_dir(primary_dir: &Path, mirror_dir: &Path) -> MirrorS
 
 fn is_access_denied_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    [
+    if [
         "access is denied",
         "access denied",
         "permission denied",
@@ -309,9 +309,30 @@ fn is_access_denied_error(msg: &str) -> bool {
         "error 5",
         "code=5",
         "exit code 5",
+        // PowerShell `Restart-Service` emits locale-independent ASCII error IDs
+        // even when localized Windows console output is non-English or OEM-encoded.
+        "couldnotstopservice",
+        "couldnotstartservice",
+        "servicecommandexception",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+
+    [
+        "拒绝访问",
+        "存取被拒",
+        "没有权限",
+        "权限不足",
+        "需要提升",
+        "管理员权限",
+        "无法打开计算机",
+        "無法開啟電腦",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
 }
 
 fn start_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
@@ -341,7 +362,9 @@ where
 }
 
 pub fn restart_windows_service(executor: &dyn CommandExecutor) -> ServiceRestartOutcome {
-    let direct_script = format!("Restart-Service -Name {WINDOWS_SERVICE_NAME} -Force");
+    let direct_script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Restart-Service -Name {WINDOWS_SERVICE_NAME} -Force"
+    );
     let direct_cmd = CommandInvocation::new(
         "powershell.exe",
         [
@@ -647,6 +670,42 @@ mod tests {
             }
         );
         assert_eq!(other_err_exec.recorded().len(), 1);
+
+        let missing_svc_exec = FakeExecutor::new(vec![Err(
+            "FullyQualifiedErrorId : NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.RestartServiceCommand",
+        )]);
+        assert_eq!(
+            restart_windows_service(&missing_svc_exec),
+            ServiceRestartOutcome::Failed {
+                reason: String::from(
+                    "process error: FullyQualifiedErrorId : NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.RestartServiceCommand"
+                ),
+                elevation_attempted: false,
+            }
+        );
+        assert_eq!(missing_svc_exec.recorded().len(), 1);
+
+        let localized_ps_exec = FakeExecutor::new(vec![
+            Err(
+                "Restart-Service : \u{FFFD}\u{FFFD} pengj-env\n+ CategoryInfo : CloseError: (ServiceController) [Restart-Service], ServiceCommandException\n+ FullyQualifiedErrorId : CouldNotStopService,Microsoft.PowerShell.Commands.RestartServiceCommand",
+            ),
+            Ok(()),
+        ]);
+        assert_eq!(
+            restart_windows_service(&localized_ps_exec),
+            ServiceRestartOutcome::RestartedElevated
+        );
+        assert_eq!(localized_ps_exec.recorded().len(), 2);
+
+        let zh_utf8_exec = FakeExecutor::new(vec![
+            Err("无法打开计算机\".\"上的 pengj-env 服务：拒绝访问"),
+            Ok(()),
+        ]);
+        assert_eq!(
+            restart_windows_service(&zh_utf8_exec),
+            ServiceRestartOutcome::RestartedElevated
+        );
+        assert_eq!(zh_utf8_exec.recorded().len(), 2);
     }
 
     #[test]
