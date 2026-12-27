@@ -28,7 +28,6 @@ jobs:
     uses: pengjiaxusz/pengj-templates/.github/workflows/scheduled-full-sweep-reusable.yml@main
     with:
       project_slug: pengj-env
-      default_branch: main
       submodules: true
       force: ${{ inputs.force || false }}
     secrets:
