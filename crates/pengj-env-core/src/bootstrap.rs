@@ -787,7 +787,7 @@ fn render_linux_user_unit(
     let mut exec_start = format!("{} agent", binary_path.display());
     append_path_flags(&mut exec_start, config_dir, state_dir);
     format!(
-        "[Unit]\nDescription=pengj-env user session agent\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=pengj-env user session agent\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
@@ -799,7 +799,7 @@ fn render_linux_system_unit(
     let mut exec_start = format!("{} service", binary_path.display());
     append_path_flags(&mut exec_start, config_dir, state_dir);
     format!(
-        "[Unit]\nDescription=pengj-env system service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=pengj-env system service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
@@ -937,6 +937,16 @@ mod tests {
         let system_unit = temp_dir.path().join("system").join(LINUX_SYSTEM_UNIT_NAME);
         assert!(user_unit.exists());
         assert!(system_unit.exists());
+        assert!(
+            fs::read_to_string(&user_unit)
+                .expect("read user unit")
+                .contains("KillMode=process")
+        );
+        assert!(
+            fs::read_to_string(&system_unit)
+                .expect("read system unit")
+                .contains("KillMode=process")
+        );
         assert_eq!(
             install_report.written_files,
             vec![user_unit.clone(), system_unit.clone()]

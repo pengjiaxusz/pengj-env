@@ -186,10 +186,11 @@ impl AgentRuntime {
         let mut supervisor = Supervisor::new(
             scope,
             SystemClock,
-            SystemProcessSpawner::with_log_and_state_dir(log_dir, state_dir.clone()),
+            SystemProcessSpawner::with_log_and_state_dir(log_dir.clone(), state_dir.clone()),
             HostProcessProbe,
             TcpReadinessChecker,
         )
+        .with_log_dir(log_dir)
         .with_state_file(daemon_state_file);
         supervisor.reconcile(&active_config)?;
         let _ = supervisor.adopt_persisted_daemons();
@@ -239,7 +240,16 @@ impl AgentRuntime {
                 thread::sleep(interval);
             }
         }
+        self.detach_daemons()?;
         Ok(())
+    }
+
+    pub fn detach_daemons(&mut self) -> Result<(), CoreError> {
+        self.supervisor.detach_daemons()
+    }
+
+    pub fn shutdown_daemons(&mut self) -> Result<(), CoreError> {
+        self.supervisor.shutdown_daemons()
     }
 
     pub fn snapshots(&self) -> Vec<TaskSnapshot> {
@@ -313,6 +323,12 @@ pub fn clear_preserve_marker(state_dir: &Path) {
     let _ = fs::remove_file(path);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeExitMode {
+    DetachDaemons,
+    TerminateDaemons,
+}
+
 #[derive(Clone)]
 pub struct RuntimeHandle {
     inner: Arc<Mutex<AgentRuntime>>,
@@ -323,7 +339,7 @@ impl RuntimeHandle {
     pub fn new(runtime: AgentRuntime) -> Self {
         Self {
             inner: Arc::new(Mutex::new(runtime)),
-            preserve_on_shutdown: Arc::new(AtomicBool::new(false)),
+            preserve_on_shutdown: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -332,7 +348,26 @@ impl RuntimeHandle {
     }
 
     pub fn take_preserve_on_shutdown(&self) -> bool {
-        self.preserve_on_shutdown.swap(false, Ordering::SeqCst)
+        self.preserve_on_shutdown.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn finalize_shutdown(&self, os_shutdown: bool) -> Result<RuntimeExitMode, CoreError> {
+        let state_dir = self.state_dir()?;
+        if os_shutdown {
+            clear_preserve_marker(&state_dir);
+            self.shutdown_daemons()?;
+            return Ok(RuntimeExitMode::TerminateDaemons);
+        }
+        let preserve_ipc = self.take_preserve_on_shutdown();
+        if preserve_ipc {
+            let _ = consume_preserve_marker(&state_dir);
+            self.detach_daemons()?;
+            Ok(RuntimeExitMode::DetachDaemons)
+        } else {
+            clear_preserve_marker(&state_dir);
+            self.shutdown_daemons()?;
+            Ok(RuntimeExitMode::TerminateDaemons)
+        }
     }
 
     pub fn snapshots(&self) -> Result<Vec<TaskSnapshot>, CoreError> {
@@ -673,5 +708,65 @@ privilege = "elevated"
         fs::write(&host_local, "[vars]\nFOO = \"version-two\"\n").expect("write v2");
         let d2 = ConfigDirDigest::scan_for_context(&ctx, None).expect("scan d2");
         assert_ne!(d1, d2);
+    }
+
+    #[test]
+    fn runtime_handle_defaults_to_detach_and_terminates_only_on_explicit_or_os_shutdown() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::write(cfg_dir.join("config.toml"), "tasks = []\n").expect("write config");
+
+        let ctx = test_load_context(cfg_dir, state_dir.clone());
+        let handle = AgentRuntime::new(ctx, state_dir.clone())
+            .expect("create runtime")
+            .into_handle();
+
+        assert_eq!(
+            handle.finalize_shutdown(false).expect("default exit"),
+            RuntimeExitMode::DetachDaemons
+        );
+        assert!(state_dir.join("daemons-user.json").exists());
+
+        handle.set_preserve_on_shutdown(false);
+        assert_eq!(
+            handle.finalize_shutdown(false).expect("explicit shutdown"),
+            RuntimeExitMode::TerminateDaemons
+        );
+        assert!(!state_dir.join("daemons-user.json").exists());
+
+        assert_eq!(
+            handle
+                .finalize_shutdown(false)
+                .expect("subsequent default exit"),
+            RuntimeExitMode::DetachDaemons
+        );
+        assert!(state_dir.join("daemons-user.json").exists());
+
+        write_preserve_marker(&state_dir, 60_000).expect("write marker");
+        assert_eq!(
+            handle.finalize_shutdown(true).expect("os shutdown"),
+            RuntimeExitMode::TerminateDaemons
+        );
+        assert!(!state_dir.join("daemons-user.json").exists());
+        assert!(!consume_preserve_marker(&state_dir));
+    }
+
+    #[test]
+    fn agent_runtime_run_until_detaches_and_persists_state_on_exit() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::write(cfg_dir.join("config.toml"), "tasks = []\n").expect("write config");
+
+        let ctx = test_load_context(cfg_dir, state_dir.clone());
+        let mut runtime = AgentRuntime::new(ctx, state_dir.clone()).expect("create runtime");
+        let stop = Arc::new(AtomicBool::new(true));
+        runtime
+            .run_until(stop, Duration::from_millis(1))
+            .expect("run_until exits cleanly");
+        assert!(state_dir.join("daemons-user.json").exists());
     }
 }
