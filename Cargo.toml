@@ -4,6 +4,7 @@ members = [
     "crates/pengj-env-core",
     "crates/pengj-env-ui",
     "crates/pengj-env-cli",
+    "crates/workspace-hack",
 ]
 exclude = [
     "submodules/unbound-ui",
