@@ -1,4 +1,6 @@
-use pengj_env_core::supervisor::TaskState;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pengj_env_core::supervisor::{HealthStatus, TaskState};
 use pengj_env_core::{PrivilegeLevel, TaskKind};
 use unbound_abi::{Dim, RawNodeDesc};
 use unbound_app::{ViewBuilder, mix_key};
@@ -106,6 +108,7 @@ pub fn draw_tasks_page(
     let top = body_rect.origin.y;
     let bottom = body_rect.origin.y + body_rect.size.y;
     let online = state.controls_enabled();
+    let now_ms = current_unix_epoch_ms();
 
     canvas.push_clip(body_rect);
     for (idx, task) in visible.iter().enumerate() {
@@ -131,33 +134,23 @@ pub fn draw_tasks_page(
             (TaskKind::Daemon, _) => FluentIcon::Cpu,
             (TaskKind::OneshotScript, _) => FluentIcon::Rocket,
         };
-        let pid_str = task
-            .pid
-            .map_or_else(|| String::from("-"), |p| p.to_string());
-        let offline_suffix = if online {
-            String::new()
-        } else {
-            format!(" · {}", s.tasks_offline_hint)
-        };
-        let privilege_suffix = match task.privilege {
-            PrivilegeLevel::Elevated => " · Elevated",
-            PrivilegeLevel::User => "",
-        };
-        let description = format!(
-            "{:?} · {:?}{privilege_suffix} · PID {} · Restarts {} · {}{}",
-            task.kind, task.scope, pid_str, task.restart_count, task.source_label, offline_suffix
-        );
+        let description = build_task_row_description(task, online, now_ms, &s);
 
         let show_elevated = task.privilege == PrivilegeLevel::Elevated && state.service_online();
         let action_rects = compute_task_row_action_rects(row_rect, show_elevated);
         let badge_w = 80.0;
+        let secondary_badge = secondary_task_badge(task, &s);
+        let secondary_badge_w = if secondary_badge.is_some() { 76.0 } else { 0.0 };
+        let secondary_gap = if secondary_badge.is_some() { 6.0 } else { 0.0 };
         let right_reserved =
             (row_rect.origin.x + row_rect.size.x - action_rects.details_rect.origin.x).max(120.0)
                 + 8.0;
         let card = SettingsCardDesc::new(row_rect, &task.name)
             .with_description(description)
             .with_icon(icon)
-            .with_trailing_width(right_reserved + badge_w + 12.0)
+            .with_trailing_width(
+                right_reserved + badge_w + secondary_badge_w + secondary_gap + 12.0,
+            )
             .click_enabled(true)
             .action_icon_visible(false);
         canvas.emit_widget(
@@ -192,12 +185,35 @@ pub fn draw_tasks_page(
                 .variant(badge_variant)
                 .with_dot();
             canvas.emit_widget(
-                NODE_TASK_BADGE_BASE + idx as u64,
+                NODE_TASK_BADGE_BASE + (idx as u64) * 2,
                 &badge,
                 badge_rect,
                 ControlState::default(),
                 &(),
             );
+
+            if let Some((sec_label, sec_variant, with_dot)) = secondary_badge {
+                let sec_x = badge_x - secondary_gap - secondary_badge_w;
+                if sec_x > row_rect.origin.x + 220.0 {
+                    let sec_rect = Rect::new(
+                        sec_x,
+                        row_rect.origin.y + (row_rect.size.y - badge_h) * 0.5,
+                        secondary_badge_w,
+                        badge_h,
+                    );
+                    let mut sec_badge = BadgeDesc::new(sec_rect, sec_label).variant(sec_variant);
+                    if with_dot {
+                        sec_badge = sec_badge.with_dot();
+                    }
+                    canvas.emit_widget(
+                        NODE_TASK_BADGE_BASE + (idx as u64) * 2 + 1,
+                        &sec_badge,
+                        sec_rect,
+                        ControlState::default(),
+                        &(),
+                    );
+                }
+            }
         }
 
         let action_base = NODE_TASK_ACTION_BASE + (idx as u64) * 4;
@@ -276,10 +292,159 @@ pub fn draw_tasks_page(
 }
 
 #[must_use]
+pub fn current_unix_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[must_use]
+pub fn format_health_status(status: HealthStatus, s: &PengjEnvStrings) -> &'static str {
+    match status {
+        HealthStatus::Disabled => s.health_disabled,
+        HealthStatus::Starting => s.health_starting,
+        HealthStatus::Healthy => s.health_healthy,
+        HealthStatus::Unhealthy => s.health_unhealthy,
+    }
+}
+
+fn format_compact_duration_secs(total_secs: u64) -> String {
+    if total_secs >= 3600 {
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    } else if total_secs >= 60 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {secs}s")
+        }
+    } else {
+        format!("{total_secs}s")
+    }
+}
+
+#[must_use]
+pub fn format_cooldown_remaining(
+    cooldown_until_ms: Option<u64>,
+    now_ms: u64,
+    s: &PengjEnvStrings,
+) -> Option<String> {
+    let until_ms = cooldown_until_ms?;
+    if until_ms <= now_ms {
+        return Some(String::from(s.cooldown_ready));
+    }
+    let remaining_secs = (until_ms - now_ms).div_ceil(1000).max(1);
+    let compact = format_compact_duration_secs(remaining_secs);
+    Some(s.fmt_cooldown_remaining(&compact))
+}
+
+fn secondary_task_badge(
+    task: &TaskViewItem,
+    s: &PengjEnvStrings,
+) -> Option<(&'static str, BadgeVariant, bool)> {
+    match task.health_status {
+        HealthStatus::Unhealthy => Some((s.health_unhealthy, BadgeVariant::Error, true)),
+        HealthStatus::Healthy => Some((s.health_healthy, BadgeVariant::Success, true)),
+        HealthStatus::Starting => Some((s.health_starting, BadgeVariant::Warning, true)),
+        HealthStatus::Disabled if task.adopted => {
+            Some((s.badge_adopted, BadgeVariant::Primary, false))
+        }
+        HealthStatus::Disabled => None,
+    }
+}
+
+fn truncate_reason(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[must_use]
+pub fn build_task_row_description(
+    task: &TaskViewItem,
+    online: bool,
+    now_ms: u64,
+    s: &PengjEnvStrings,
+) -> String {
+    let pid_str = task
+        .pid
+        .map_or_else(|| String::from("-"), |p| p.to_string());
+    let mut parts = vec![format!("{:?}", task.kind), format!("{:?}", task.scope)];
+    if task.privilege == PrivilegeLevel::Elevated {
+        parts.push(String::from("Elevated"));
+    }
+    parts.push(format!("PID {pid_str}"));
+    parts.push(format!("Restarts {}", task.restart_count));
+    if task.adopted {
+        parts.push(String::from(s.badge_adopted));
+    }
+    if task.health_status != HealthStatus::Disabled {
+        let label = format_health_status(task.health_status, s);
+        if task.consecutive_health_failures > 0 {
+            parts.push(format!("{label} ({})", task.consecutive_health_failures));
+        } else {
+            parts.push(String::from(label));
+        }
+    }
+    if let Some(cooldown) = format_cooldown_remaining(task.cooldown_until_ms, now_ms, s) {
+        parts.push(cooldown);
+    }
+    if let Some(reason) = task
+        .last_failure_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        parts.push(truncate_reason(reason, 64));
+    }
+    parts.push(task.source_label.clone());
+    if !online {
+        parts.push(String::from(s.tasks_offline_hint));
+    }
+    parts.join(" · ")
+}
+
+#[must_use]
 pub fn build_task_detail_rows(
     task: &TaskViewItem,
     s: &PengjEnvStrings,
 ) -> Vec<(&'static str, String)> {
+    build_task_detail_rows_at(task, current_unix_epoch_ms(), s)
+}
+
+#[must_use]
+pub fn build_task_detail_rows_at(
+    task: &TaskViewItem,
+    now_ms: u64,
+    s: &PengjEnvStrings,
+) -> Vec<(&'static str, String)> {
+    let adoption = if task.adopted {
+        String::from(s.badge_adopted)
+    } else {
+        String::from(s.adoption_managed)
+    };
+    let health = String::from(format_health_status(task.health_status, s));
+    let health_failures = task.consecutive_health_failures.to_string();
+    let failure_reason = task
+        .last_failure_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map_or_else(|| String::from("-"), str::to_owned);
+    let cooldown = format_cooldown_remaining(task.cooldown_until_ms, now_ms, s)
+        .unwrap_or_else(|| String::from("-"));
     let args = if task.args.is_empty() {
         String::from("-")
     } else {
@@ -300,6 +465,11 @@ pub fn build_task_detail_rows(
         .map_or_else(|| String::from("-"), |c| c.to_string());
 
     vec![
+        (s.drawer_adoption_status, adoption),
+        (s.drawer_health_status, health),
+        (s.drawer_health_failures, health_failures),
+        (s.drawer_failure_reason, failure_reason),
+        (s.drawer_cooldown, cooldown),
         (s.drawer_command, task.command.clone()),
         (s.drawer_args, args),
         (s.drawer_cwd, cwd),

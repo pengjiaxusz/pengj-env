@@ -46,7 +46,10 @@ pub use shell::{
     draw_with_navigation_and_settings, page_content_below_toolbar, sync_navigation_shell,
     sync_navigation_shell_for_width,
 };
-pub use tasks::{build_task_detail_rows, draw_task_detail_drawer_declarative};
+pub use tasks::{
+    build_task_detail_rows, build_task_detail_rows_at, build_task_row_description,
+    draw_task_detail_drawer_declarative, format_cooldown_remaining, format_health_status,
+};
 
 pub const NAV_ID_TASKS: u64 = 1;
 pub const NAV_ID_LOGS: u64 = 2;
@@ -361,6 +364,11 @@ mod tests {
                     after: vec![String::from("network")],
                     probe_summary: Some(String::from("tcp://127.0.0.1:8080 (2000ms)")),
                     last_exit_code: Some(0),
+                    adopted: false,
+                    health_status: pengj_env_core::supervisor::HealthStatus::Healthy,
+                    consecutive_health_failures: 0,
+                    last_failure_reason: None,
+                    cooldown_until_ms: None,
                 }],
                 config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
@@ -676,5 +684,102 @@ mod tests {
         );
         let _ = harness.settle_frame();
         assert!(!harness.runtime().scene().primitives.is_empty());
+    }
+
+    #[test]
+    fn task_observability_descriptions_detail_rows_and_alerts_project_cleanly() {
+        use super::{
+            Locale, build_task_detail_rows_at, build_task_row_description,
+            format_cooldown_remaining,
+        };
+        use pengj_env_core::supervisor::HealthStatus;
+
+        let s = crate::i18n::PengjEnvStrings::for_locale(Locale::EnUs);
+        let now_ms = 1_700_000_000_000;
+
+        assert_eq!(format_cooldown_remaining(None, now_ms, &s), None);
+        assert_eq!(
+            format_cooldown_remaining(Some(now_ms), now_ms, &s).as_deref(),
+            Some("Ready to retry")
+        );
+        assert_eq!(
+            format_cooldown_remaining(Some(now_ms + 45_000), now_ms, &s).as_deref(),
+            Some("Retry in 45s")
+        );
+        assert_eq!(
+            format_cooldown_remaining(Some(now_ms + 125_000), now_ms, &s).as_deref(),
+            Some("Retry in 2m 5s")
+        );
+
+        let task = TaskViewItem {
+            name: String::from("api-gateway"),
+            kind: TaskKind::Daemon,
+            scope: RuntimeScope::User,
+            privilege: PrivilegeLevel::User,
+            state: TaskState::CircuitOpen,
+            pid: Some(7788),
+            restart_count: 3,
+            consecutive_failures: 3,
+            source_label: String::from("services.toml"),
+            command: String::from("api-gateway"),
+            args: vec![String::from("--serve")],
+            cwd: Some(String::from("/srv/api")),
+            env_count: 4,
+            after: vec![String::from("db")],
+            probe_summary: Some(String::from("tcp://127.0.0.1:8081 (1000ms)")),
+            last_exit_code: Some(1),
+            adopted: true,
+            health_status: HealthStatus::Unhealthy,
+            consecutive_health_failures: 3,
+            last_failure_reason: Some(String::from("health probe timed out")),
+            cooldown_until_ms: Some(now_ms + 90_000),
+        };
+
+        let desc = build_task_row_description(&task, true, now_ms, &s);
+        assert!(desc.contains("Adopted"), "desc missing adopted: {desc}");
+        assert!(
+            desc.contains("Unhealthy (3)"),
+            "desc missing unhealthy count: {desc}"
+        );
+        assert!(
+            desc.contains("Retry in 1m 30s"),
+            "desc missing cooldown: {desc}"
+        );
+        assert!(
+            desc.contains("health probe timed out"),
+            "desc missing failure reason: {desc}"
+        );
+
+        let rows = build_task_detail_rows_at(&task, now_ms, &s);
+        assert!(
+            rows.iter()
+                .any(|(k, v)| *k == s.drawer_adoption_status && v == s.badge_adopted)
+        );
+        assert!(
+            rows.iter()
+                .any(|(k, v)| *k == s.drawer_health_status && v == s.health_unhealthy)
+        );
+        assert!(
+            rows.iter()
+                .any(|(k, v)| *k == s.drawer_health_failures && v == "3")
+        );
+        assert!(
+            rows.iter()
+                .any(|(k, v)| *k == s.drawer_failure_reason && v == "health probe timed out")
+        );
+        assert!(
+            rows.iter()
+                .any(|(k, v)| *k == s.drawer_cooldown && v == "Retry in 1m 30s")
+        );
+
+        let mut state = sample_state(false);
+        state.tasks.push(task);
+        let alerts = crate::scene::modals::collect_aggregated_alerts(&state);
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.contains("api-gateway") && a.contains("health probe timed out")),
+            "expected alert with failure reason, got: {alerts:?}"
+        );
     }
 }

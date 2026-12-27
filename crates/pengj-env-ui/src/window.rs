@@ -2302,6 +2302,11 @@ mod tests {
                     after: vec![String::from("bootstrap-init")],
                     probe_summary: Some(String::from("tcp:127.0.0.1:8080")),
                     last_exit_code: Some(0),
+                    adopted: false,
+                    health_status: pengj_env_core::supervisor::HealthStatus::Disabled,
+                    consecutive_health_failures: 0,
+                    last_failure_reason: None,
+                    cooldown_until_ms: None,
                 }],
                 config_overview: ConfigOverview::default(),
                 bootstrap_steps: Vec::new(),
@@ -2962,6 +2967,11 @@ mod tests {
             after: Vec::new(),
             probe_summary: None,
             source_label: String::from("config.toml"),
+            adopted: false,
+            health_status: pengj_env_core::supervisor::HealthStatus::Disabled,
+            consecutive_health_failures: 0,
+            last_failure_reason: None,
+            cooldown_until_ms: None,
         });
 
         let mut app = PengjEnvDesktopApp::new(MockClient::new(), state, Duration::from_secs(10));

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use pengj_env_core::bootstrap::{
     BootstrapExecutionReport, BootstrapMode, BootstrapOptions, BootstrapStatusReport,
-    CommandExecutor, CommandInvocation, SystemCommandExecutor, WINDOWS_AGENT_TASK_NAME,
-    execute_install, execute_start, execute_stop, execute_uninstall, query_bootstrap_status,
+    CommandExecutor, SystemCommandExecutor, execute_install, execute_start, execute_stop,
+    execute_uninstall, query_bootstrap_status,
 };
 use pengj_env_core::broker::read_ipc_token;
 use pengj_env_core::config::{LoadContext, load_from_dir};
@@ -22,10 +22,14 @@ use pengj_env_core::repo_sync::{
     pull_repo, push_repo, query_repo_status,
 };
 use pengj_env_core::shims::{ShimActionKind, SystemShimBackend, apply_shim_sync, discover_apps};
-use pengj_env_core::supervisor::TaskState;
+use pengj_env_core::supervisor::{HealthStatus, TaskState};
+use pengj_env_core::update_finalize::{
+    UpdateFinalizeOptions, UpdateFinalizeReport, finalize_zero_downtime_update,
+    finalize_zero_downtime_update_with_ipc,
+};
 use pengj_env_core::updater::{
-    DEFAULT_GITHUB_REPO, SelfUpdateOptions, SystemArchiveExtractor, SystemReleaseTransport,
-    check_for_update, current_release_target, execute_self_update,
+    DEFAULT_GITHUB_REPO, SelfUpdateOptions, SelfUpdateReport, SystemArchiveExtractor,
+    SystemReleaseTransport, check_for_update, current_release_target, execute_self_update,
 };
 use pengj_env_core::{PrivilegeLevel, ReadinessProbe, RuntimeScope, TaskKind};
 
@@ -61,6 +65,16 @@ pub struct TaskViewItem {
     pub probe_summary: Option<String>,
     #[serde(default)]
     pub last_exit_code: Option<i32>,
+    #[serde(default)]
+    pub adopted: bool,
+    #[serde(default)]
+    pub health_status: HealthStatus,
+    #[serde(default)]
+    pub consecutive_health_failures: u32,
+    #[serde(default)]
+    pub last_failure_reason: Option<String>,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +535,11 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         after: task.after.clone(),
                         probe_summary,
                         last_exit_code: None,
+                        adopted: false,
+                        health_status: HealthStatus::Disabled,
+                        consecutive_health_failures: 0,
+                        last_failure_reason: None,
+                        cooldown_until_ms: None,
                     });
                 }
             }
@@ -597,6 +616,11 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         after,
                         probe_summary: probe,
                         last_exit_code: snap.last_exit_code,
+                        adopted: snap.adopted,
+                        health_status: snap.health_status,
+                        consecutive_health_failures: snap.consecutive_health_failures,
+                        last_failure_reason: snap.last_failure_reason,
+                        cooldown_until_ms: snap.cooldown_until_ms,
                     });
                 }
                 ScopeConnectionState::Online
@@ -648,6 +672,11 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                         after,
                         probe_summary: probe,
                         last_exit_code: snap.last_exit_code,
+                        adopted: snap.adopted,
+                        health_status: snap.health_status,
+                        consecutive_health_failures: snap.consecutive_health_failures,
+                        last_failure_reason: snap.last_failure_reason,
+                        cooldown_until_ms: snap.cooldown_until_ms,
                     });
                 }
                 ScopeConnectionState::Online
@@ -840,52 +869,21 @@ impl ControlPlaneClient for LocalControlPlaneClient {
                 target_version: None,
                 force,
                 dry_run,
-                install_dir,
+                install_dir: install_dir.clone(),
             },
         )
         .map_err(|e| e.to_string())?;
-        if report.skipped_up_to_date {
-            return Ok(format!(
-                "pengj-env {} is already up to date (target: {})",
-                report.current_version, report.target_tag
-            ));
-        }
-        if report.dry_run {
-            return Ok(format!(
-                "dry-run: would update {} -> {} (asset={}, files={})",
-                report.current_version,
-                report.target_tag,
-                report.asset_name,
-                report.replaced_files.len()
-            ));
-        }
-        if restart {
-            let shutdown_acked = matches!(
-                send_ipc_request(&self.agent_endpoint, &IpcRequest::ShutdownPreserve),
-                Ok(IpcResponse::Ack { .. })
-            ) || matches!(
-                send_ipc_request(&self.agent_endpoint, &IpcRequest::Shutdown),
-                Ok(IpcResponse::Ack { .. })
-            );
-            if shutdown_acked && cfg!(target_os = "windows") {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                while std::time::Instant::now() < deadline {
-                    if send_ipc_request(&self.agent_endpoint, &IpcRequest::Status).is_err() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                let _ = SystemCommandExecutor.run(&CommandInvocation::new(
-                    "schtasks.exe",
-                    ["/Run", "/TN", WINDOWS_AGENT_TASK_NAME],
-                ));
-            }
-        }
-        Ok(format!(
-            "updated pengj-env {} -> {} ({} file(s) replaced)",
-            report.current_version,
-            report.target_tag,
-            report.replaced_files.len()
+        let mut finalize_opts = UpdateFinalizeOptions::for_current_host(
+            install_dir,
+            restart,
+            Some(self.agent_endpoint.clone()),
+        );
+        finalize_opts.service_endpoint = self.service_endpoint.clone();
+        finalize_opts.sync_mirror = !report.skipped_up_to_date && !report.dry_run;
+        Ok(finalize_desktop_self_update_with_deps(
+            &report,
+            &finalize_opts,
+            &SystemCommandExecutor,
         ))
     }
 
@@ -1099,6 +1097,81 @@ impl ControlPlaneClient for LocalControlPlaneClient {
     }
 }
 
+#[must_use]
+pub fn finalize_desktop_self_update_with_deps(
+    report: &SelfUpdateReport,
+    finalize_opts: &UpdateFinalizeOptions,
+    executor: &dyn CommandExecutor,
+) -> String {
+    if report.skipped_up_to_date {
+        return format!(
+            "pengj-env {} is already up to date (target: {})",
+            report.current_version, report.target_tag
+        );
+    }
+    if report.dry_run {
+        return format!(
+            "dry-run: would update {} -> {} (asset={}, files={})",
+            report.current_version,
+            report.target_tag,
+            report.asset_name,
+            report.replaced_files.len()
+        );
+    }
+    let finalize_report = finalize_zero_downtime_update(finalize_opts, executor);
+    format_desktop_self_update_summary(report, &finalize_report)
+}
+
+#[must_use]
+pub fn finalize_desktop_self_update_with_ipc<F>(
+    report: &SelfUpdateReport,
+    finalize_opts: &UpdateFinalizeOptions,
+    executor: &dyn CommandExecutor,
+    send_ipc: F,
+) -> (String, Option<UpdateFinalizeReport>)
+where
+    F: FnMut(&str, &IpcRequest) -> Result<IpcResponse, pengj_env_core::CoreError>,
+{
+    if report.skipped_up_to_date {
+        return (
+            format!(
+                "pengj-env {} is already up to date (target: {})",
+                report.current_version, report.target_tag
+            ),
+            None,
+        );
+    }
+    if report.dry_run {
+        return (
+            format!(
+                "dry-run: would update {} -> {} (asset={}, files={})",
+                report.current_version,
+                report.target_tag,
+                report.asset_name,
+                report.replaced_files.len()
+            ),
+            None,
+        );
+    }
+    let finalize_report = finalize_zero_downtime_update_with_ipc(finalize_opts, executor, send_ipc);
+    let summary = format_desktop_self_update_summary(report, &finalize_report);
+    (summary, Some(finalize_report))
+}
+
+fn format_desktop_self_update_summary(
+    report: &SelfUpdateReport,
+    finalize_report: &UpdateFinalizeReport,
+) -> String {
+    let mut lines = vec![format!(
+        "updated pengj-env {} -> {} ({} file(s) replaced)",
+        report.current_version,
+        report.target_tag,
+        report.replaced_files.len()
+    )];
+    lines.extend(finalize_report.format_lines());
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,5 +1379,173 @@ HKEY_CURRENT_USER:
         assert_eq!(view.summary, "stub-push");
         assert!(stub.import_legacy_yaml("").is_err());
         assert!(stub.bind_repo("owner/repo", None, true).is_err());
+    }
+
+    #[test]
+    fn task_view_item_deserializes_legacy_snapshot_with_defaults() {
+        let legacy_json = r#"{
+            "name": "legacy-daemon",
+            "kind": "daemon",
+            "scope": "user",
+            "privilege": "user",
+            "state": "running",
+            "pid": 4242,
+            "restart_count": 1,
+            "consecutive_failures": 0,
+            "source_label": "config.toml"
+        }"#;
+        let item: TaskViewItem =
+            serde_json::from_str(legacy_json).expect("legacy TaskViewItem json must deserialize");
+        assert_eq!(item.name, "legacy-daemon");
+        assert!(!item.adopted);
+        assert_eq!(item.health_status, HealthStatus::Disabled);
+        assert_eq!(item.consecutive_health_failures, 0);
+        assert!(item.last_failure_reason.is_none());
+        assert!(item.cooldown_until_ms.is_none());
+    }
+
+    #[test]
+    fn desktop_self_update_finalizer_never_falls_back_to_destructive_shutdown() {
+        use pengj_env_core::bootstrap::{CommandInvocation, CommandOutput};
+        use pengj_env_core::update_finalize::AgentRestartOutcome;
+        use pengj_env_core::{CoreError, PlatformKind};
+        use std::sync::Mutex;
+
+        struct RecordingExecutor {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+        }
+
+        impl CommandExecutor for RecordingExecutor {
+            fn run(&self, cmd: &CommandInvocation) -> Result<CommandOutput, CoreError> {
+                self.calls
+                    .lock()
+                    .expect("lock calls")
+                    .push((cmd.program.clone(), cmd.args.clone()));
+                Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let report = SelfUpdateReport {
+            current_version: String::from("0.5.0"),
+            target_version: String::from("0.5.1"),
+            target_tag: String::from("v0.5.1"),
+            asset_name: String::from("pengj-env-windows-x86_64.zip"),
+            install_dir: tmp.path().to_path_buf(),
+            replaced_files: vec![String::from("pengj-env.exe")],
+            sha256: Some(String::from("deadbeef")),
+            dry_run: false,
+            skipped_up_to_date: false,
+        };
+        let opts = UpdateFinalizeOptions {
+            install_dir: tmp.path().to_path_buf(),
+            restart: true,
+            sync_mirror: false,
+            agent_endpoint: String::from("tcp://127.0.0.1:19991"),
+            service_endpoint: String::from("tcp://127.0.0.1:19992"),
+            platform: PlatformKind::Windows,
+            local_app_data: None,
+            system_state_dir: None,
+            ipc_offline_wait_ms: 50,
+        };
+        let exec = RecordingExecutor {
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut seen_requests = Vec::new();
+        let (summary, finalize_report) =
+            finalize_desktop_self_update_with_ipc(&report, &opts, &exec, |ep, req| {
+                seen_requests.push(req.clone());
+                if ep == opts.agent_endpoint {
+                    match req {
+                        IpcRequest::Status => Ok(IpcResponse::Status { tasks: Vec::new() }),
+                        IpcRequest::ShutdownPreserve => Err(CoreError::Process(String::from(
+                            "simulated preserve failure",
+                        ))),
+                        other => panic!("unexpected agent IPC request: {other:?}"),
+                    }
+                } else {
+                    Err(CoreError::Process(String::from("service offline")))
+                }
+            });
+
+        assert!(
+            !seen_requests
+                .iter()
+                .any(|r| matches!(r, IpcRequest::Shutdown)),
+            "desktop update finalizer must never issue destructive Shutdown: {seen_requests:?}"
+        );
+        assert!(
+            seen_requests
+                .iter()
+                .any(|r| matches!(r, IpcRequest::ShutdownPreserve)),
+            "desktop update finalizer must attempt ShutdownPreserve: {seen_requests:?}"
+        );
+        let fin = finalize_report.expect("expected finalize report");
+        assert!(matches!(
+            fin.agent,
+            AgentRestartOutcome::AbortedPreserveFailed { .. }
+        ));
+        assert!(summary.contains("updated pengj-env 0.5.0 -> v0.5.1"));
+        assert!(exec.calls.lock().expect("lock calls").is_empty());
+    }
+
+    #[test]
+    fn desktop_self_update_skips_finalize_on_dry_run_and_up_to_date() {
+        use pengj_env_core::bootstrap::{CommandInvocation, CommandOutput};
+        use pengj_env_core::{CoreError, PlatformKind};
+
+        struct PanicExecutor;
+        impl CommandExecutor for PanicExecutor {
+            fn run(&self, _cmd: &CommandInvocation) -> Result<CommandOutput, CoreError> {
+                panic!("executor must not run on dry-run or up-to-date self-update");
+            }
+        }
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let opts = UpdateFinalizeOptions {
+            install_dir: tmp.path().to_path_buf(),
+            restart: true,
+            sync_mirror: true,
+            agent_endpoint: String::from("tcp://127.0.0.1:19991"),
+            service_endpoint: String::from("tcp://127.0.0.1:19992"),
+            platform: PlatformKind::Linux,
+            local_app_data: None,
+            system_state_dir: None,
+            ipc_offline_wait_ms: 50,
+        };
+
+        let dry_report = SelfUpdateReport {
+            current_version: String::from("0.5.0"),
+            target_version: String::from("0.5.1"),
+            target_tag: String::from("v0.5.1"),
+            asset_name: String::from("pengj-env.tar.gz"),
+            install_dir: tmp.path().to_path_buf(),
+            replaced_files: vec![String::from("pengj-env")],
+            sha256: None,
+            dry_run: true,
+            skipped_up_to_date: false,
+        };
+        let (dry_msg, dry_fin) =
+            finalize_desktop_self_update_with_ipc(&dry_report, &opts, &PanicExecutor, |_, _| {
+                panic!("IPC must not run on dry-run");
+            });
+        assert!(dry_msg.starts_with("dry-run:"));
+        assert!(dry_fin.is_none());
+
+        let up_to_date = SelfUpdateReport {
+            dry_run: false,
+            skipped_up_to_date: true,
+            ..dry_report
+        };
+        let (up_msg, up_fin) =
+            finalize_desktop_self_update_with_ipc(&up_to_date, &opts, &PanicExecutor, |_, _| {
+                panic!("IPC must not run when already up to date");
+            });
+        assert!(up_msg.contains("already up to date"));
+        assert!(up_fin.is_none());
     }
 }
