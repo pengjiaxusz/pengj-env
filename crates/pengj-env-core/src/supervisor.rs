@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
-use crate::log_rotator::{RotatingLogWriter, open_detached_log_file};
+use crate::log_rotator::{RotatingLogWriter, enforce_detached_log_cap, open_detached_log_file};
 use crate::{CoreError, ManagedTask, ReadinessProbe, RuntimeScope, TaskFingerprint, TaskKind};
 
 pub trait Clock: Send + Sync {
@@ -40,6 +40,7 @@ pub trait ManagedChild: Send {
     fn pid(&self) -> u32;
     fn try_wait(&mut self) -> Result<Option<ExitOutcome>, CoreError>;
     fn terminate(&mut self) -> Result<(), CoreError>;
+    fn detach(&mut self) {}
 }
 
 pub trait ProcessSpawner: Send + Sync {
@@ -287,6 +288,16 @@ fn inspect_host_process(_pid: u32) -> Option<ProcessIdentity> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_pgrp(stat: &str) -> Option<u32> {
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
 #[cfg(target_os = "windows")]
 fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
     use std::os::windows::process::CommandExt;
@@ -301,14 +312,46 @@ fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
-    let _ = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    const SIGKILL: i32 = 9;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn getpgrp() -> i32;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return Ok(());
+    };
+    if raw_pid <= 1 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    let kill_group = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| parse_linux_proc_stat_pgrp(&stat))
+        .is_some_and(|pgrp| {
+            // SAFETY: `getpgrp` 无参数且无内存安全前提条件。
+            let self_pgrp = unsafe { getpgrp() };
+            pgrp == pid && i32::try_from(pgrp).ok() != Some(self_pgrp)
+        });
+    #[cfg(not(target_os = "linux"))]
+    let kill_group = {
+        // SAFETY: `getpgrp` 无参数且无内存安全前提条件。
+        let self_pgrp = unsafe { getpgrp() };
+        raw_pid != self_pgrp
+    };
+    // SAFETY: 已校验 `raw_pid > 1` 且与当前进程组隔离，安全向目标进程组与目标进程发送 SIGKILL。
+    unsafe {
+        if kill_group {
+            let _ = kill(-raw_pid, SIGKILL);
+        }
+        let _ = kill(raw_pid, SIGKILL);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+fn terminate_host_process_tree(_pid: u32) -> Result<(), CoreError> {
     Ok(())
 }
 
@@ -381,7 +424,11 @@ impl ManagedChild for SystemChild {
     }
 
     fn terminate(&mut self) -> Result<(), CoreError> {
-        let _ = self.child.kill();
+        let pid = self.child.id();
+        if self.child.try_wait()?.is_none() {
+            let _ = terminate_host_process_tree(pid);
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
         Ok(())
     }
@@ -438,6 +485,11 @@ impl ProcessSpawner for SystemProcessSpawner {
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         if task.kind == TaskKind::Daemon {
             if let Some(log_dir) = &self.log_dir {
@@ -476,6 +528,57 @@ impl ProcessSpawner for SystemProcessSpawner {
         }
 
         Ok(Box::new(SystemChild { child }))
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinUserCleanupAction {
+    Noop,
+    CloseHandlesOnly,
+    UnloadProfileAndCloseHandles,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct WinUserHandleState {
+    cleaned: bool,
+    detached: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WinUserHandleState {
+    fn mark_detached(&mut self) -> WinUserCleanupAction {
+        self.detached = true;
+        if self.cleaned {
+            return WinUserCleanupAction::Noop;
+        }
+        self.cleaned = true;
+        WinUserCleanupAction::CloseHandlesOnly
+    }
+
+    fn mark_exited_or_terminated(&mut self) -> WinUserCleanupAction {
+        if self.cleaned {
+            return WinUserCleanupAction::Noop;
+        }
+        self.cleaned = true;
+        if self.detached {
+            WinUserCleanupAction::CloseHandlesOnly
+        } else {
+            WinUserCleanupAction::UnloadProfileAndCloseHandles
+        }
+    }
+
+    fn on_drop(&mut self) -> WinUserCleanupAction {
+        if self.cleaned {
+            return WinUserCleanupAction::Noop;
+        }
+        self.cleaned = true;
+        if self.detached {
+            WinUserCleanupAction::CloseHandlesOnly
+        } else {
+            WinUserCleanupAction::UnloadProfileAndCloseHandles
+        }
     }
 }
 
@@ -591,6 +694,7 @@ fn spawn_as_user(
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
         fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
     }
 
     struct WinUserChild {
@@ -598,28 +702,30 @@ fn spawn_as_user(
         process_handle: *mut c_void,
         token_handle: *mut c_void,
         profile_handle: *mut c_void,
-        cleaned: bool,
+        lifecycle: WinUserHandleState,
     }
 
     // SAFETY: Win32 进程、令牌与配置文件句柄为内核对象句柄，可在线程间安全转移所有权。
     unsafe impl Send for WinUserChild {}
 
     impl WinUserChild {
-        fn cleanup_handles(&mut self) {
-            if self.cleaned {
-                return;
-            }
-            self.cleaned = true;
-            // SAFETY: 所有句柄均由本模块创建且通过 `cleaned` 标志保证仅释放一次。
+        fn apply_cleanup(&mut self, action: WinUserCleanupAction) {
+            let unload_profile = match action {
+                WinUserCleanupAction::Noop => return,
+                WinUserCleanupAction::CloseHandlesOnly => false,
+                WinUserCleanupAction::UnloadProfileAndCloseHandles => true,
+            };
+            // SAFETY: 所有句柄均由本模块创建且由 `WinUserHandleState` 保证仅释放一次；摘离路径跳过 `UnloadUserProfile` 避免破坏仍在运行的子进程环境。
             unsafe {
                 if !self.process_handle.is_null() {
                     let _ = CloseHandle(self.process_handle);
                     self.process_handle = ptr::null_mut();
                 }
-                if !self.profile_handle.is_null() && !self.token_handle.is_null() {
+                if unload_profile && !self.profile_handle.is_null() && !self.token_handle.is_null()
+                {
                     let _ = UnloadUserProfile(self.token_handle, self.profile_handle);
-                    self.profile_handle = ptr::null_mut();
                 }
+                self.profile_handle = ptr::null_mut();
                 if !self.token_handle.is_null() {
                     let _ = CloseHandle(self.token_handle);
                     self.token_handle = ptr::null_mut();
@@ -630,7 +736,8 @@ fn spawn_as_user(
 
     impl Drop for WinUserChild {
         fn drop(&mut self) {
-            self.cleanup_handles();
+            let action = self.lifecycle.on_drop();
+            self.apply_cleanup(action);
         }
     }
 
@@ -650,7 +757,8 @@ fn spawn_as_user(
             // SAFETY: `self.process_handle` 为有效进程句柄。
             let ok = unsafe { GetExitCodeProcess(self.process_handle, &mut exit_code) };
             if ok == 0 {
-                self.cleanup_handles();
+                let action = self.lifecycle.mark_exited_or_terminated();
+                self.apply_cleanup(action);
                 return Ok(Some(ExitOutcome {
                     code: None,
                     success: false,
@@ -659,7 +767,8 @@ fn spawn_as_user(
             if exit_code == STILL_ACTIVE {
                 return Ok(None);
             }
-            self.cleanup_handles();
+            let action = self.lifecycle.mark_exited_or_terminated();
+            self.apply_cleanup(action);
             Ok(Some(ExitOutcome {
                 code: i32::try_from(exit_code).ok(),
                 success: exit_code == 0,
@@ -668,8 +777,20 @@ fn spawn_as_user(
 
         fn terminate(&mut self) -> Result<(), CoreError> {
             let _ = terminate_host_process_tree(self.pid);
-            self.cleanup_handles();
+            if !self.process_handle.is_null() {
+                // SAFETY: `self.process_handle` 为有效进程句柄，有限等待后立即回收。
+                unsafe {
+                    let _ = WaitForSingleObject(self.process_handle, 5_000);
+                }
+            }
+            let action = self.lifecycle.mark_exited_or_terminated();
+            self.apply_cleanup(action);
             Ok(())
+        }
+
+        fn detach(&mut self) {
+            let action = self.lifecycle.mark_detached();
+            self.apply_cleanup(action);
         }
     }
 
@@ -871,7 +992,7 @@ fn spawn_as_user(
         process_handle: pi.h_process,
         token_handle: token,
         profile_handle,
-        cleaned: false,
+        lifecycle: WinUserHandleState::default(),
     }))
 }
 
@@ -1046,6 +1167,8 @@ pub struct ReconcileReport {
     pub removed: Vec<String>,
 }
 
+const DEFAULT_DETACHED_LOG_CHECK_INTERVAL_MS: u64 = 10_000;
+
 pub struct Supervisor<C, S, P, R> {
     scope: RuntimeScope,
     clock: C,
@@ -1054,6 +1177,9 @@ pub struct Supervisor<C, S, P, R> {
     readiness: R,
     identity_probe: Arc<dyn ProcessIdentityProbe>,
     state_file: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
+    log_check_interval_ms: u64,
+    next_log_check_at_ms: u64,
     entries: BTreeMap<String, ManagedEntry>,
     order: Vec<String>,
 }
@@ -1074,6 +1200,9 @@ where
             readiness,
             identity_probe: Arc::new(HostProcessIdentityProbe),
             state_file: None,
+            log_dir: None,
+            log_check_interval_ms: DEFAULT_DETACHED_LOG_CHECK_INTERVAL_MS,
+            next_log_check_at_ms: 0,
             entries: BTreeMap::new(),
             order: Vec::new(),
         }
@@ -1081,6 +1210,16 @@ where
 
     pub fn with_state_file(mut self, path: PathBuf) -> Self {
         self.state_file = Some(path);
+        self
+    }
+
+    pub fn with_log_dir(mut self, log_dir: PathBuf) -> Self {
+        self.log_dir = Some(log_dir);
+        self
+    }
+
+    pub fn with_log_check_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.log_check_interval_ms = interval_ms.max(1);
         self
     }
 
@@ -1321,7 +1460,27 @@ where
             self.persist_daemon_state()?;
         }
 
+        self.check_detached_daemon_logs(now);
+
         Ok(())
+    }
+
+    fn check_detached_daemon_logs(&mut self, now_ms: u64) {
+        let Some(log_dir) = &self.log_dir else {
+            return;
+        };
+        if now_ms < self.next_log_check_at_ms {
+            return;
+        }
+        self.next_log_check_at_ms = now_ms.saturating_add(self.log_check_interval_ms.max(1));
+        for entry in self.entries.values() {
+            if entry.task.kind == TaskKind::Daemon
+                && matches!(entry.state, TaskState::Running | TaskState::AlreadyRunning)
+            {
+                let log_path = log_dir.join(format!("{}.log", entry.task.name));
+                let _ = enforce_detached_log_cap(&log_path, &entry.task.log_config);
+            }
+        }
     }
 
     pub fn restart_task(&mut self, name: &str) -> Result<(), CoreError> {
@@ -1392,8 +1551,10 @@ where
     pub fn detach_daemons(&mut self) -> Result<(), CoreError> {
         self.persist_daemon_state()?;
         for entry in self.entries.values_mut() {
-            if entry.task.kind == TaskKind::Daemon {
-                entry.child = None;
+            if entry.task.kind == TaskKind::Daemon
+                && let Some(mut child) = entry.child.take()
+            {
+                child.detach();
             }
         }
         Ok(())
@@ -1564,6 +1725,7 @@ mod tests {
         pid: u32,
         exit_outcome: Option<ExitOutcome>,
         terminated: Arc<AtomicU32>,
+        detached: Arc<AtomicU32>,
     }
 
     impl ManagedChild for FakeChild {
@@ -1577,6 +1739,9 @@ mod tests {
             self.terminated.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+        fn detach(&mut self) {
+            self.detached.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     struct FakeSpawner {
@@ -1584,6 +1749,7 @@ mod tests {
         outcomes: Mutex<BTreeMap<String, Option<ExitOutcome>>>,
         spawn_counts: Arc<Mutex<BTreeMap<String, u32>>>,
         terminated: Arc<AtomicU32>,
+        detached: Arc<AtomicU32>,
     }
 
     impl FakeSpawner {
@@ -1593,6 +1759,7 @@ mod tests {
                 outcomes: Mutex::new(BTreeMap::new()),
                 spawn_counts: Arc::new(Mutex::new(BTreeMap::new())),
                 terminated: Arc::new(AtomicU32::new(0)),
+                detached: Arc::new(AtomicU32::new(0)),
             }
         }
 
@@ -1624,6 +1791,7 @@ mod tests {
                 pid,
                 exit_outcome: outcome,
                 terminated: Arc::clone(&self.terminated),
+                detached: Arc::clone(&self.detached),
             }))
         }
     }
@@ -2270,5 +2438,200 @@ mod tests {
         assert_eq!(snap_v3.pid, Some(original_pid));
         assert_eq!(snap_v3.health_status, HealthStatus::Disabled);
         assert_eq!(snap_v3.cooldown_until_ms, None);
+    }
+
+    #[test]
+    fn detach_daemons_invokes_child_detach_without_terminating() {
+        let (clock, _) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let detached = Arc::clone(&spawner.detached);
+        let terminated = Arc::clone(&spawner.terminated);
+
+        let daemon = ManagedTask::new("svc", "bin-svc", TaskKind::Daemon);
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+        sup.tick().expect("tick");
+        assert_eq!(detached.load(Ordering::SeqCst), 0);
+
+        sup.detach_daemons().expect("detach daemons");
+        assert_eq!(detached.load(Ordering::SeqCst), 1);
+        assert_eq!(terminated.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn win_user_handle_state_skips_unload_on_detach_and_unloads_on_terminate_or_drop() {
+        let mut detached_state = WinUserHandleState::default();
+        assert_eq!(
+            detached_state.mark_detached(),
+            WinUserCleanupAction::CloseHandlesOnly
+        );
+        assert_eq!(detached_state.on_drop(), WinUserCleanupAction::Noop);
+        assert_eq!(
+            detached_state.mark_exited_or_terminated(),
+            WinUserCleanupAction::Noop
+        );
+
+        let mut terminated_state = WinUserHandleState::default();
+        assert_eq!(
+            terminated_state.mark_exited_or_terminated(),
+            WinUserCleanupAction::UnloadProfileAndCloseHandles
+        );
+        assert_eq!(terminated_state.on_drop(), WinUserCleanupAction::Noop);
+
+        let mut dropped_state = WinUserHandleState::default();
+        assert_eq!(
+            dropped_state.on_drop(),
+            WinUserCleanupAction::UnloadProfileAndCloseHandles
+        );
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_pgrp_handles_spaces_and_parens_in_comm() {
+        let stat =
+            "12345 (my (daemon) proc) S 100 12345 100 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 999";
+        assert_eq!(parse_linux_proc_stat_pgrp(stat), Some(12345));
+        assert_eq!(parse_linux_proc_stat_pgrp("malformed"), None);
+    }
+
+    #[test]
+    fn adopted_child_terminate_respects_start_id_to_prevent_pid_reuse_kill() {
+        #[derive(Clone)]
+        struct Probe {
+            alive: Arc<Mutex<BTreeMap<u32, u64>>>,
+            terminated: Arc<Mutex<Vec<u32>>>,
+        }
+        impl ProcessIdentityProbe for Probe {
+            fn inspect(&self, pid: u32) -> Option<ProcessIdentity> {
+                self.alive
+                    .lock()
+                    .expect("lock")
+                    .get(&pid)
+                    .copied()
+                    .map(|start_id| ProcessIdentity { pid, start_id })
+            }
+            fn terminate_tree(&self, pid: u32) -> Result<(), CoreError> {
+                self.terminated.lock().expect("lock").push(pid);
+                Ok(())
+            }
+        }
+
+        let probe = Arc::new(Probe {
+            alive: Arc::new(Mutex::new(BTreeMap::from([(42, 777)]))),
+            terminated: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut stale = AdoptedChild {
+            identity: ProcessIdentity {
+                pid: 42,
+                start_id: 111,
+            },
+            probe: Arc::clone(&probe) as Arc<dyn ProcessIdentityProbe>,
+        };
+        stale.terminate().expect("stale terminate");
+        assert!(probe.terminated.lock().expect("lock").is_empty());
+
+        let mut matched = AdoptedChild {
+            identity: ProcessIdentity {
+                pid: 42,
+                start_id: 777,
+            },
+            probe: Arc::clone(&probe) as Arc<dyn ProcessIdentityProbe>,
+        };
+        matched.terminate().expect("matched terminate");
+        assert_eq!(*probe.terminated.lock().expect("lock"), vec![42]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_child_terminate_kills_process_group_including_grandchild() {
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let mut task = ManagedTask::new("tree-daemon", "sh", TaskKind::Daemon);
+        task.args = vec![
+            String::from("-c"),
+            format!("sleep 60 & echo $! > \"{}\"; wait", pid_file.display()),
+        ];
+
+        let spawner = SystemProcessSpawner::with_log_dir(tmp.path().join("logs"));
+        let mut child = spawner.spawn(&task).expect("spawn tree daemon");
+
+        let mut grandchild_pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<u32>()
+            {
+                grandchild_pid = Some(parsed);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let grandchild_pid = grandchild_pid.expect("grandchild pid should be recorded");
+        assert!(
+            inspect_host_process(grandchild_pid).is_some(),
+            "grandchild should be alive before terminate"
+        );
+
+        child.terminate().expect("terminate tree");
+
+        let mut grandchild_gone = false;
+        for _ in 0..100 {
+            if inspect_host_process(grandchild_pid).is_none() {
+                grandchild_gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            grandchild_gone,
+            "grandchild process {grandchild_pid} should be terminated with parent tree"
+        );
+    }
+
+    #[test]
+    fn supervisor_tick_periodically_enforces_detached_daemon_log_cap() {
+        use crate::log_rotator::rotated_path;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let log_dir = tmp.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("mkdir logs");
+
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let mut daemon = ManagedTask::new("noisy-daemon", "bin-noisy", TaskKind::Daemon);
+        daemon.log_config.max_bytes = 64;
+        daemon.log_config.max_files = 2;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        )
+        .with_log_dir(log_dir.clone())
+        .with_log_check_interval_ms(5_000);
+
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+        sup.tick().expect("tick 1");
+
+        let log_path = log_dir.join("noisy-daemon.log");
+        fs::write(&log_path, "x".repeat(120)).expect("write oversized log");
+
+        now.store(3_000, Ordering::SeqCst);
+        sup.tick().expect("tick before interval");
+        assert_eq!(fs::metadata(&log_path).expect("meta").len(), 120);
+
+        now.store(6_000, Ordering::SeqCst);
+        sup.tick().expect("tick at interval");
+        assert_eq!(fs::metadata(&log_path).expect("meta").len(), 0);
+        assert!(rotated_path(&log_path, 1).exists());
     }
 }

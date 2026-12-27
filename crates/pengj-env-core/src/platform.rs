@@ -188,7 +188,7 @@ pub fn build_bootstrap_plan(platform: PlatformKind, binary_path: &Path) -> Boots
                     name: String::from("systemd-system-service"),
                     target_path: Some(PathBuf::from("/etc/systemd/system/pengj-env.service")),
                     content_or_command: format!(
-                        "[Unit]\nDescription=pengj-env system service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={bin} service\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n"
+                        "[Unit]\nDescription=pengj-env system service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={bin} service\nRestart=on-failure\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
                     ),
                 },
                 BootstrapArtifact {
@@ -197,7 +197,7 @@ pub fn build_bootstrap_plan(platform: PlatformKind, binary_path: &Path) -> Boots
                         "~/.config/systemd/user/pengj-env-agent.service",
                     )),
                     content_or_command: format!(
-                        "[Unit]\nDescription=pengj-env user session agent\n\n[Service]\nType=simple\nExecStart={bin} agent\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+                        "[Unit]\nDescription=pengj-env user session agent\n\n[Service]\nType=simple\nExecStart={bin} agent\nRestart=on-failure\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
                     ),
                 },
             ],

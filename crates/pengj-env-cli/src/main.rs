@@ -38,9 +38,7 @@ use pengj_env_core::repo_sync::{
     DEFAULT_PUSH_COMMIT_MESSAGE, DEFAULT_REPO_BRANCH, RepoStatusReport, RepoSyncReport, bind_repo,
     pull_repo, push_repo, query_repo_status,
 };
-use pengj_env_core::runtime::{
-    AgentRuntime, clear_preserve_marker, consume_preserve_marker, write_preserve_marker,
-};
+use pengj_env_core::runtime::{AgentRuntime, clear_preserve_marker, write_preserve_marker};
 use pengj_env_core::shims::{
     DiscoveryReport, ShimActionKind, ShimSyncReport, SystemShimBackend, apply_shim_sync,
     discover_apps,
@@ -52,6 +50,46 @@ use pengj_env_core::updater::{
 use pengj_env_core::{PlatformKind, current_platform};
 
 const AGENT_STEP_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(unix)]
+mod unix_signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    extern "C" fn on_termination_signal(_sig: i32) {
+        STOP_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install_signal_handlers() {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        // SAFETY: `on_termination_signal` 仅执行 async-signal-safe 的原子写操作。
+        unsafe {
+            let _ = signal(SIGINT, on_termination_signal);
+            let _ = signal(SIGTERM, on_termination_signal);
+        }
+    }
+
+    pub fn stop_requested() -> bool {
+        STOP_REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(not(unix))]
+mod unix_signals {
+    pub fn install_signal_handlers() {}
+
+    pub fn stop_requested() -> bool {
+        false
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
@@ -122,6 +160,7 @@ enum Command {
         dry_run: bool,
         mode: BootstrapMode,
         root: Option<PathBuf>,
+        stop_tasks: bool,
         json: bool,
     },
     Service {
@@ -1059,11 +1098,21 @@ fn parse_bootstrap_subcommand(args: &[&str]) -> Result<Command, String> {
             })
         }
         "stop" => {
-            let flags = parse_bootstrap_flags(rest)?;
+            let mut stop_tasks = false;
+            let mut filtered = Vec::with_capacity(rest.len());
+            for &arg in rest {
+                if arg == "--stop-tasks" {
+                    stop_tasks = true;
+                } else {
+                    filtered.push(arg);
+                }
+            }
+            let flags = parse_bootstrap_flags(&filtered)?;
             Ok(Command::BootstrapStop {
                 dry_run: flags.dry_run,
                 mode: flags.mode,
                 root: flags.root,
+                stop_tasks,
                 json: flags.json,
             })
         }
@@ -1649,6 +1698,8 @@ fn usage() -> &'static str {
                                                      Install or preview OS service/agent bootstrap\n\
        uninstall [--dry-run] [--system] [--root <dir>] [--json]\n\
                                                      Remove or preview OS service/agent bootstrap\n\
+       bootstrap status|start|stop [--mode user|system|both] [--stop-tasks] [--dry-run] [--root <dir>] [--json]\n\
+                                                     Manage installed OS service/agent (stop preserves daemons by default)\n\
        service [--config <dir>] [--system-dir <dir>] [--state-dir <dir>] [--ipc <endpoint>]\n\
                                                      Run system-scoped background service with broker\n\
        agent [--config <dir>] [--state-dir <dir>] [--ipc <endpoint>]\n\
@@ -1782,29 +1833,86 @@ fn run_service_loop(
     let bound = server.bound_endpoint().to_string();
 
     while !stop.load(Ordering::SeqCst) {
+        if unix_signals::stop_requested() {
+            stop.store(true, Ordering::SeqCst);
+            break;
+        }
         if let Err(err) = handle.step() {
             eprintln!("warning: service step failed: {err}");
         }
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || unix_signals::stop_requested() {
+            stop.store(true, Ordering::SeqCst);
             break;
         }
         thread::sleep(AGENT_STEP_INTERVAL);
     }
 
-    if os_shutdown.load(Ordering::SeqCst) {
-        clear_preserve_marker(&st_dir);
-        let _ = handle.shutdown_daemons();
-    } else {
-        let preserve_ipc = handle.take_preserve_on_shutdown();
-        let preserve_marker = consume_preserve_marker(&st_dir);
-        if preserve_ipc || preserve_marker {
-            let _ = handle.detach_daemons();
-        } else {
-            let _ = handle.shutdown_daemons();
-        }
-    }
+    let _ = handle.finalize_shutdown(os_shutdown.load(Ordering::SeqCst));
     server.join();
     Ok(format!("service stopped gracefully (ipc={bound})"))
+}
+
+fn run_bootstrap_stop_with_ipc<F>(
+    platform: PlatformKind,
+    opts: &BootstrapOptions,
+    stop_tasks: bool,
+    executor: &dyn CommandExecutor,
+    mut send_ipc: F,
+) -> Result<BootstrapExecutionReport, String>
+where
+    F: FnMut(&str, &IpcRequest) -> Result<IpcResponse, pengj_env_core::CoreError>,
+{
+    if opts.dry_run {
+        return execute_stop(platform, opts, executor).map_err(|e| e.to_string());
+    }
+
+    let mut user_ipc_stopped = false;
+    let mut system_ipc_stopped = false;
+
+    if stop_tasks {
+        if opts.mode.includes_user() {
+            user_ipc_stopped = matches!(
+                send_ipc(&default_ipc_endpoint("agent"), &IpcRequest::Shutdown),
+                Ok(IpcResponse::Ack { .. })
+            );
+        }
+        if opts.mode.includes_system() {
+            system_ipc_stopped = matches!(
+                send_ipc(&default_ipc_endpoint("service"), &IpcRequest::Shutdown),
+                Ok(IpcResponse::Ack { .. })
+            );
+        }
+    } else if opts.mode.includes_user() && platform == PlatformKind::Windows {
+        user_ipc_stopped = matches!(
+            send_ipc(
+                &default_ipc_endpoint("agent"),
+                &IpcRequest::ShutdownPreserve
+            ),
+            Ok(IpcResponse::Ack { .. })
+        );
+    }
+
+    let mut plan_opts = opts.clone();
+    plan_opts.dry_run = true;
+    let mut report = execute_stop(platform, &plan_opts, executor).map_err(|e| e.to_string())?;
+    report.dry_run = false;
+
+    for cmd in &report.commands {
+        let is_user_cmd = (cmd.program == "schtasks.exe")
+            || (cmd.program == "systemctl" && cmd.args.iter().any(|a| a == "--user"));
+        let ipc_already_stopped = if is_user_cmd {
+            user_ipc_stopped
+        } else {
+            system_ipc_stopped
+        };
+        if let Err(err) = executor.run(cmd)
+            && !ipc_already_stopped
+        {
+            return Err(err.to_string());
+        }
+    }
+
+    Ok(report)
 }
 
 fn execute(command: Command) -> Result<String, String> {
@@ -2062,6 +2170,7 @@ fn execute(command: Command) -> Result<String, String> {
             dry_run,
             mode,
             root,
+            stop_tasks,
             json,
         } => {
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("pengj-env"));
@@ -2075,8 +2184,13 @@ fn execute(command: Command) -> Result<String, String> {
                 target_user: None,
             };
             let executor = SystemCommandExecutor;
-            let report =
-                execute_stop(caps.platform, &opts, &executor).map_err(|e| e.to_string())?;
+            let report = run_bootstrap_stop_with_ipc(
+                caps.platform,
+                &opts,
+                stop_tasks,
+                &executor,
+                send_ipc_request,
+            )?;
             format_bootstrap_report("bootstrap stop", &report, json)
         }
         Command::Service {
@@ -2108,6 +2222,7 @@ fn execute(command: Command) -> Result<String, String> {
                     "service stopped gracefully via SCM (ipc={endpoint})"
                 )),
                 windows_scm::ScmLaunchOutcome::NotStartedByScm => {
+                    unix_signals::install_signal_handlers();
                     let stop = Arc::new(AtomicBool::new(false));
                     let os_shutdown = Arc::new(AtomicBool::new(false));
                     run_service_loop(cfg_dir, system_dir, st_dir, endpoint, stop, os_shutdown)
@@ -2119,6 +2234,7 @@ fn execute(command: Command) -> Result<String, String> {
             state_dir,
             ipc,
         } => {
+            unix_signals::install_signal_handlers();
             let cfg_dir = config_dir.unwrap_or(paths.config_dir);
             let st_dir = state_dir.unwrap_or(paths.state_dir);
             let endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
@@ -2139,22 +2255,21 @@ fn execute(command: Command) -> Result<String, String> {
             let bound = server.bound_endpoint().to_string();
 
             while !stop.load(Ordering::SeqCst) {
+                if unix_signals::stop_requested() {
+                    stop.store(true, Ordering::SeqCst);
+                    break;
+                }
                 if let Err(err) = handle.step() {
                     eprintln!("warning: agent step failed: {err}");
                 }
-                if stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) || unix_signals::stop_requested() {
+                    stop.store(true, Ordering::SeqCst);
                     break;
                 }
                 thread::sleep(AGENT_STEP_INTERVAL);
             }
 
-            let preserve_ipc = handle.take_preserve_on_shutdown();
-            let preserve_marker = consume_preserve_marker(&st_dir);
-            if preserve_ipc || preserve_marker {
-                let _ = handle.detach_daemons();
-            } else {
-                let _ = handle.shutdown_daemons();
-            }
+            let _ = handle.finalize_shutdown(false);
             server.join();
             Ok(format!("agent stopped gracefully (ipc={bound})"))
         }
@@ -3224,6 +3339,17 @@ mod tests {
                 dry_run: true,
                 mode: BootstrapMode::Both,
                 root: None,
+                stop_tasks: false,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_command(&["bootstrap", "stop", "--mode", "both", "--stop-tasks"]),
+            Ok(Command::BootstrapStop {
+                dry_run: false,
+                mode: BootstrapMode::Both,
+                root: None,
+                stop_tasks: true,
                 json: false,
             })
         );
@@ -3375,6 +3501,7 @@ after = ["example-daemon"]
             dry_run: true,
             mode: BootstrapMode::User,
             root: Some(bootstrap_root.clone()),
+            stop_tasks: false,
             json: false,
         })
         .expect("bootstrap stop dry-run succeeds");
@@ -4380,5 +4507,102 @@ output_dir = "{}"
         assert!(parse_command(&["cred"]).is_err());
         assert!(parse_command(&["cred", "set"]).is_err());
         assert!(parse_command(&["cred", "remove"]).is_err());
+    }
+
+    #[test]
+    fn bootstrap_stop_preserves_by_default_and_shuts_down_with_stop_tasks() {
+        use pengj_env_core::bootstrap::CommandOutput;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingExecutor {
+            commands: Mutex<Vec<CommandInvocation>>,
+        }
+        impl CommandExecutor for RecordingExecutor {
+            fn run(
+                &self,
+                cmd: &CommandInvocation,
+            ) -> Result<CommandOutput, pengj_env_core::CoreError> {
+                self.commands.lock().expect("lock").push(cmd.clone());
+                Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let opts = BootstrapOptions {
+            binary_path: PathBuf::from("pengj-env"),
+            mode: BootstrapMode::Both,
+            dry_run: false,
+            root_override: None,
+            config_dir: None,
+            state_dir: None,
+            target_user: None,
+        };
+
+        let win_exec = RecordingExecutor::default();
+        let mut win_default_reqs = Vec::new();
+        run_bootstrap_stop_with_ipc(PlatformKind::Windows, &opts, false, &win_exec, |ep, req| {
+            win_default_reqs.push((ep.to_string(), req.clone()));
+            Ok(IpcResponse::Ack {
+                message: String::from("ok"),
+            })
+        })
+        .expect("windows default bootstrap stop");
+        assert_eq!(win_default_reqs.len(), 1);
+        assert_eq!(win_default_reqs[0].1, IpcRequest::ShutdownPreserve);
+
+        let linux_exec = RecordingExecutor::default();
+        let mut linux_stop_tasks_reqs = Vec::new();
+        run_bootstrap_stop_with_ipc(PlatformKind::Linux, &opts, true, &linux_exec, |ep, req| {
+            linux_stop_tasks_reqs.push((ep.to_string(), req.clone()));
+            Ok(IpcResponse::Ack {
+                message: String::from("ok"),
+            })
+        })
+        .expect("linux bootstrap stop --stop-tasks");
+        assert_eq!(linux_stop_tasks_reqs.len(), 2);
+        assert!(
+            linux_stop_tasks_reqs
+                .iter()
+                .all(|(_, req)| *req == IpcRequest::Shutdown)
+        );
+    }
+
+    #[test]
+    fn service_loop_detaches_on_normal_stop_and_terminates_on_os_shutdown() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let cfg_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::write(cfg_dir.join("config.toml"), "tasks = []\n").expect("write config");
+
+        let stop_normal = Arc::new(AtomicBool::new(true));
+        let os_shutdown_false = Arc::new(AtomicBool::new(false));
+        run_service_loop(
+            cfg_dir.clone(),
+            None,
+            state_dir.clone(),
+            String::from("tcp://127.0.0.1:0"),
+            stop_normal,
+            os_shutdown_false,
+        )
+        .expect("normal service stop");
+        assert!(state_dir.join("daemons-system.json").exists());
+
+        let stop_os = Arc::new(AtomicBool::new(true));
+        let os_shutdown_true = Arc::new(AtomicBool::new(true));
+        run_service_loop(
+            cfg_dir,
+            None,
+            state_dir.clone(),
+            String::from("tcp://127.0.0.1:0"),
+            stop_os,
+            os_shutdown_true,
+        )
+        .expect("os shutdown service stop");
+        assert!(!state_dir.join("daemons-system.json").exists());
     }
 }
