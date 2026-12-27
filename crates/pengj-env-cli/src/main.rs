@@ -4,15 +4,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod windows_scm;
 
 use pengj_env_core::bootstrap::{
     BootstrapExecutionReport, BootstrapMode, BootstrapOptions, BootstrapStatusReport,
-    CommandExecutor, CommandInvocation, SystemCommandExecutor, WINDOWS_AGENT_TASK_NAME,
-    WINDOWS_SERVICE_NAME, execute_install, execute_start, execute_stop, execute_uninstall,
-    query_bootstrap_status,
+    CommandExecutor, SystemCommandExecutor, execute_install, execute_start, execute_stop,
+    execute_uninstall, query_bootstrap_status,
 };
 use pengj_env_core::broker::{
     CallerIdentity, ElevationBroker, SystemElevatedLauncher, current_principal_id,
@@ -38,10 +37,14 @@ use pengj_env_core::repo_sync::{
     DEFAULT_PUSH_COMMIT_MESSAGE, DEFAULT_REPO_BRANCH, RepoStatusReport, RepoSyncReport, bind_repo,
     pull_repo, push_repo, query_repo_status,
 };
-use pengj_env_core::runtime::{AgentRuntime, clear_preserve_marker, write_preserve_marker};
+use pengj_env_core::runtime::AgentRuntime;
 use pengj_env_core::shims::{
     DiscoveryReport, ShimActionKind, ShimSyncReport, SystemShimBackend, apply_shim_sync,
     discover_apps,
+};
+use pengj_env_core::supervisor::{HealthStatus, TaskSnapshot};
+use pengj_env_core::update_finalize::{
+    UpdateFinalizeOptions, UpdateFinalizeReport, finalize_zero_downtime_update,
 };
 use pengj_env_core::updater::{
     DEFAULT_GITHUB_REPO, SelfUpdateOptions, SelfUpdateReport, SystemArchiveExtractor,
@@ -186,6 +189,12 @@ enum Command {
         dry_run: bool,
         restart: bool,
         ipc: Option<String>,
+    },
+    SelfFinalize {
+        install_dir: Option<PathBuf>,
+        restart: bool,
+        ipc: Option<String>,
+        json: bool,
     },
     EnvPlan {
         config_dir: Option<PathBuf>,
@@ -1135,59 +1144,109 @@ fn parse_check_update_flags(args: &[&str]) -> Result<Command, String> {
 
 fn parse_self_subcommand(args: &[&str]) -> Result<Command, String> {
     let Some(&sub) = args.first() else {
-        return Err(String::from("self requires a subcommand: update"));
+        return Err(String::from(
+            "self requires a subcommand: update or finalize",
+        ));
     };
-    if sub != "update" {
-        return Err(format!("unknown self subcommand: {sub} (expected: update)"));
-    }
-    let mut version = None;
-    let mut force = false;
-    let mut dry_run = false;
-    let mut restart = true;
-    let mut ipc = None;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i] {
-            "--version" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| String::from("--version requires a version or tag"))?;
-                version = Some((*val).to_string());
-                i += 2;
+    match sub {
+        "update" => {
+            let mut version = None;
+            let mut force = false;
+            let mut dry_run = false;
+            let mut restart = true;
+            let mut ipc = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i] {
+                    "--version" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--version requires a version or tag"))?;
+                        version = Some((*val).to_string());
+                        i += 2;
+                    }
+                    "--force" => {
+                        force = true;
+                        i += 1;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--restart" => {
+                        restart = true;
+                        i += 1;
+                    }
+                    "--no-restart" => {
+                        restart = false;
+                        i += 1;
+                    }
+                    "--ipc" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                        ipc = Some((*val).to_string());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown flag for self update: {other}")),
+                }
             }
-            "--force" => {
-                force = true;
-                i += 1;
-            }
-            "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
-            "--restart" => {
-                restart = true;
-                i += 1;
-            }
-            "--no-restart" => {
-                restart = false;
-                i += 1;
-            }
-            "--ipc" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
-                ipc = Some((*val).to_string());
-                i += 2;
-            }
-            other => return Err(format!("unknown flag for self update: {other}")),
+            Ok(Command::SelfUpdate {
+                version,
+                force,
+                dry_run,
+                restart,
+                ipc,
+            })
         }
+        "finalize" => {
+            let mut install_dir = None;
+            let mut restart = true;
+            let mut ipc = None;
+            let mut json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i] {
+                    "--install-dir" => {
+                        let val = args.get(i + 1).ok_or_else(|| {
+                            String::from("--install-dir requires a directory path")
+                        })?;
+                        install_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--restart" => {
+                        restart = true;
+                        i += 1;
+                    }
+                    "--no-restart" => {
+                        restart = false;
+                        i += 1;
+                    }
+                    "--ipc" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| String::from("--ipc requires an endpoint"))?;
+                        ipc = Some((*val).to_string());
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for self finalize: {other}")),
+                }
+            }
+            Ok(Command::SelfFinalize {
+                install_dir,
+                restart,
+                ipc,
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown self subcommand: {other} (expected: update or finalize)"
+        )),
     }
-    Ok(Command::SelfUpdate {
-        version,
-        force,
-        dry_run,
-        restart,
-        ipc,
-    })
 }
 
 fn parse_env_scope_value(raw: &str) -> Result<EnvScope, String> {
@@ -1708,6 +1767,8 @@ fn usage() -> &'static str {
        check-update [--json]                         Check GitHub Releases for a newer version\n\
        self update [--version <tag>] [--force] [--dry-run] [--no-restart] [--restart]\n\
                                                      Upgrade binaries, sync mirror dir, and auto-restart\n\
+       self finalize [--install-dir <dir>] [--ipc <endpoint>] [--no-restart] [--json]\n\
+                                                     Run shared zero-downtime post-update mirror sync & handoff\n\
        env plan [--config <dir>] [--scope user|system|all] [--json]\n\
                                                      Preview declarative [env] changes and PATH cleanup\n\
        env sync [--config <dir>] [--scope user|system|all] [--dry-run] [--json]\n\
@@ -1942,24 +2003,14 @@ fn execute(command: Command) -> Result<String, String> {
                         });
                         return serde_json::to_string_pretty(&payload).map_err(|e| e.to_string());
                     }
-                    let mut lines = vec![format!(
-                        "mode=live platform={:?} backend={} ipc={} tasks={}",
+                    let now_ms = current_epoch_ms();
+                    return Ok(format_live_status_text(
                         caps.platform,
                         backend.name(),
-                        endpoint,
-                        tasks.len()
-                    )];
-                    for task in &tasks {
-                        let pid = task
-                            .pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| String::from("-"));
-                        lines.push(format!(
-                            "- {} state={:?} kind={:?} pid={} restarts={}",
-                            task.name, task.state, task.kind, pid, task.restart_count
-                        ));
-                    }
-                    return Ok(lines.join("\n"));
+                        &endpoint,
+                        &tasks,
+                        now_ms,
+                    ));
                 }
                 Ok(IpcResponse::Error { code, message }) => {
                     return Err(format!("{code}: {message}"));
@@ -2323,37 +2374,32 @@ fn execute(command: Command) -> Result<String, String> {
                 },
             )
             .map_err(|e| e.to_string())?;
-            let agent_endpoint = ipc.unwrap_or_else(|| default_ipc_endpoint("agent"));
-            let service_endpoint = default_ipc_endpoint("service");
-            let platform = if cfg!(target_os = "windows") {
-                PlatformKind::Windows
-            } else if cfg!(target_os = "linux") {
-                PlatformKind::Linux
-            } else {
-                PlatformKind::Other
-            };
-            let mirror_outcome = if platform == PlatformKind::Windows
-                && !report.skipped_up_to_date
-                && !report.dry_run
-            {
-                let local_app_data = env::var("LOCALAPPDATA").ok();
-                match resolve_windows_mirror_bin_dir(&report.install_dir, local_app_data.as_deref())
-                {
-                    Some(mirror_dir) => sync_windows_mirror_dir(&report.install_dir, &mirror_dir),
-                    None => MirrorSyncOutcome::NotApplicable,
-                }
-            } else {
-                MirrorSyncOutcome::NotApplicable
-            };
+            let mut finalize_opts =
+                UpdateFinalizeOptions::for_current_host(report.install_dir.clone(), restart, ipc);
+            finalize_opts.sync_mirror = !report.skipped_up_to_date && !report.dry_run;
             Ok(finalize_self_update_output_with_deps(
                 &report,
-                restart,
-                &agent_endpoint,
-                &service_endpoint,
-                platform,
+                &finalize_opts,
                 &SystemCommandExecutor,
-                &mirror_outcome,
             ))
+        }
+        Command::SelfFinalize {
+            install_dir,
+            restart,
+            ipc,
+            json,
+        } => {
+            let resolved_dir = match install_dir {
+                Some(dir) => dir,
+                None => env::current_exe()
+                    .map_err(|e| format!("failed to locate current executable: {e}"))?
+                    .parent()
+                    .ok_or_else(|| String::from("cannot determine installation directory"))?
+                    .to_path_buf(),
+            };
+            let opts = UpdateFinalizeOptions::for_current_host(resolved_dir, restart, ipc);
+            let report = finalize_zero_downtime_update(&opts, &SystemCommandExecutor);
+            format_update_finalize_report(&report, json)
         }
         Command::EnvPlan {
             config_dir,
@@ -2733,220 +2779,92 @@ fn launch_gui_binary(pass_args: &[String]) -> Result<String, String> {
     }
 }
 
-const WINDOWS_SYSTEM_BIN_DIR: &str = r"C:\ProgramData\pengj-env\bin";
-const WINDOWS_UAC_RESTART_SERVICE_SCRIPT: &str = "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile -NonInteractive -Command Restart-Service -Name pengj-env -Force'";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MirrorSyncOutcome {
-    NotApplicable,
-    SkippedMissing {
-        mirror_dir: PathBuf,
-    },
-    Synced {
-        mirror_dir: PathBuf,
-        files: Vec<String>,
-    },
-    Failed {
-        mirror_dir: PathBuf,
-        reason: String,
-    },
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ServiceRestartOutcome {
-    RestartedDirect,
-    RestartedElevated,
-    Failed {
-        reason: String,
-        elevation_attempted: bool,
-    },
-    ManualRequired,
-}
-
-fn resolve_windows_mirror_bin_dir(
-    primary_install_dir: &Path,
-    local_app_data: Option<&str>,
-) -> Option<PathBuf> {
-    let normalize = |raw: &str| {
-        raw.trim()
-            .trim_end_matches(['\\', '/'])
-            .to_ascii_lowercase()
-    };
-    let primary_raw = primary_install_dir.to_string_lossy();
-    let primary_norm = normalize(&primary_raw);
-    let system_norm = normalize(WINDOWS_SYSTEM_BIN_DIR);
-
-    let user_dir = local_app_data
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|base| format!(r"{}\pengj-env\bin", base.trim_end_matches(['\\', '/'])));
-
-    if primary_norm == system_norm {
-        return user_dir.map(PathBuf::from);
-    }
-    if let Some(user_path) = user_dir
-        && primary_norm == normalize(&user_path)
-    {
-        return Some(PathBuf::from(WINDOWS_SYSTEM_BIN_DIR));
-    }
-    None
-}
-
-fn sync_binary_with_old_backup(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("binary");
-    let tmp_path = parent.join(format!("{file_name}.sync.tmp"));
-    let old_path = parent.join(format!("{file_name}.old"));
-
-    std::fs::copy(src, &tmp_path)?;
-
-    let had_existing = dest.exists();
-    if had_existing {
-        let _ = std::fs::remove_file(&old_path);
-        if let Err(err) = std::fs::rename(dest, &old_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, dest) {
-        let _ = std::fs::remove_file(&tmp_path);
-        if had_existing && !dest.exists() {
-            let _ = std::fs::rename(&old_path, dest);
-        }
-        return Err(err);
-    }
-
-    let _ = std::fs::remove_file(&old_path);
-    Ok(())
-}
-
-fn sync_windows_mirror_dir(primary_dir: &Path, mirror_dir: &Path) -> MirrorSyncOutcome {
-    let mirror_cli = mirror_dir.join("pengj-env.exe");
-    if !mirror_dir.is_dir() || !mirror_cli.is_file() {
-        return MirrorSyncOutcome::SkippedMissing {
-            mirror_dir: mirror_dir.to_path_buf(),
-        };
-    }
-
-    let mut synced = Vec::new();
-    for file_name in ["pengj-env.exe", "pengj-env-gui.exe"] {
-        let src = primary_dir.join(file_name);
-        if !src.is_file() {
-            continue;
-        }
-        let dest = mirror_dir.join(file_name);
-        if let Err(err) = sync_binary_with_old_backup(&src, &dest) {
-            return MirrorSyncOutcome::Failed {
-                mirror_dir: mirror_dir.to_path_buf(),
-                reason: format!("failed to overwrite {file_name}: {err}"),
-            };
-        }
-        synced.push(String::from(file_name));
-    }
-
-    if synced.is_empty() {
-        return MirrorSyncOutcome::Failed {
-            mirror_dir: mirror_dir.to_path_buf(),
-            reason: String::from("no updated binaries found in primary install directory"),
-        };
-    }
-
-    MirrorSyncOutcome::Synced {
-        mirror_dir: mirror_dir.to_path_buf(),
-        files: synced,
+const fn health_status_label(status: HealthStatus) -> &'static str {
+    match status {
+        HealthStatus::Disabled => "disabled",
+        HealthStatus::Starting => "starting",
+        HealthStatus::Healthy => "healthy",
+        HealthStatus::Unhealthy => "unhealthy",
     }
 }
 
-fn is_access_denied_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    [
-        "access is denied",
-        "access denied",
-        "permission denied",
-        "requires elevation",
-        "requires admin",
-        "administrator",
-        "not authorized",
-        "error 5",
-        "code=5",
-        "exit code 5",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn start_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
-    executor
-        .run(&CommandInvocation::new(
-            "schtasks.exe",
-            ["/Run", "/TN", WINDOWS_AGENT_TASK_NAME],
-        ))
-        .map(|_| ())
-        .map_err(|err| err.to_string())
-}
-
-fn wait_for_ipc_offline(endpoint: &str, max_wait: Duration) {
-    let deadline = std::time::Instant::now() + max_wait;
-    while std::time::Instant::now() < deadline {
-        if send_ipc_request(endpoint, &IpcRequest::Status).is_err() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn restart_windows_agent_via_schtasks(executor: &dyn CommandExecutor) -> Result<(), String> {
-    let _ = executor.run(&CommandInvocation::new(
-        "schtasks.exe",
-        ["/End", "/TN", WINDOWS_AGENT_TASK_NAME],
-    ));
-    start_windows_agent_via_schtasks(executor)
-}
-
-fn restart_windows_service(executor: &dyn CommandExecutor) -> ServiceRestartOutcome {
-    let direct_script = format!("Restart-Service -Name {WINDOWS_SERVICE_NAME} -Force");
-    let direct_cmd = CommandInvocation::new(
-        "powershell.exe",
-        [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            direct_script.as_str(),
-        ],
+fn format_task_status_line(task: &TaskSnapshot, now_ms: u64) -> String {
+    let pid = task
+        .pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| String::from("-"));
+    let mut line = format!(
+        "- {} state={:?} kind={:?} pid={} restarts={} health={}",
+        task.name,
+        task.state,
+        task.kind,
+        pid,
+        task.restart_count,
+        health_status_label(task.health_status),
     );
-    match executor.run(&direct_cmd) {
-        Ok(_) => ServiceRestartOutcome::RestartedDirect,
-        Err(err) => {
-            let reason = err.to_string();
-            if is_access_denied_error(&reason) {
-                let uac_cmd = CommandInvocation::new(
-                    "powershell.exe",
-                    [
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        WINDOWS_UAC_RESTART_SERVICE_SCRIPT,
-                    ],
-                );
-                match executor.run(&uac_cmd) {
-                    Ok(_) => ServiceRestartOutcome::RestartedElevated,
-                    Err(uac_err) => ServiceRestartOutcome::Failed {
-                        reason: uac_err.to_string(),
-                        elevation_attempted: true,
-                    },
-                }
-            } else {
-                ServiceRestartOutcome::Failed {
-                    reason,
-                    elevation_attempted: false,
-                }
-            }
+    if task.consecutive_health_failures > 0 {
+        line.push_str(&format!(
+            " health_failures={}",
+            task.consecutive_health_failures
+        ));
+    }
+    if task.adopted {
+        line.push_str(" adopted=true");
+    }
+    if let Some(until_ms) = task.cooldown_until_ms {
+        let remaining_ms = until_ms.saturating_sub(now_ms);
+        let remaining_secs = remaining_ms.div_ceil(1_000);
+        line.push_str(&format!(" cooldown={remaining_secs}s"));
+    }
+    if let Some(reason) = task.last_failure_reason.as_deref() {
+        let sanitized: String = reason
+            .chars()
+            .map(|c| match c {
+                '\n' | '\r' => ' ',
+                '"' => '\'',
+                other => other,
+            })
+            .collect();
+        let trimmed = sanitized.trim();
+        if !trimmed.is_empty() {
+            line.push_str(&format!(" last_failure=\"{trimmed}\""));
         }
     }
+    line
+}
+
+fn format_live_status_text(
+    platform: PlatformKind,
+    backend_name: &str,
+    endpoint: &str,
+    tasks: &[TaskSnapshot],
+    now_ms: u64,
+) -> String {
+    let mut lines = vec![format!(
+        "mode=live platform={platform:?} backend={backend_name} ipc={endpoint} tasks={}",
+        tasks.len()
+    )];
+    for task in tasks {
+        lines.push(format_task_status_line(task, now_ms));
+    }
+    lines.join("\n")
+}
+
+fn format_update_finalize_report(
+    report: &UpdateFinalizeReport,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
+    }
+    Ok(report.format_lines().join("\n"))
 }
 
 #[cfg(test)]
@@ -2956,32 +2874,24 @@ fn finalize_self_update_output(
     agent_endpoint: &str,
     service_endpoint: &str,
 ) -> String {
-    let platform = if cfg!(target_os = "windows") {
-        PlatformKind::Windows
-    } else if cfg!(target_os = "linux") {
-        PlatformKind::Linux
-    } else {
-        PlatformKind::Other
-    };
-    finalize_self_update_output_with_deps(
-        report,
+    let opts = UpdateFinalizeOptions {
+        install_dir: report.install_dir.clone(),
         restart,
-        agent_endpoint,
-        service_endpoint,
-        platform,
-        &SystemCommandExecutor,
-        &MirrorSyncOutcome::NotApplicable,
-    )
+        sync_mirror: false,
+        agent_endpoint: agent_endpoint.to_string(),
+        service_endpoint: service_endpoint.to_string(),
+        platform: current_platform(),
+        local_app_data: None,
+        system_state_dir: None,
+        ipc_offline_wait_ms: 200,
+    };
+    finalize_self_update_output_with_deps(report, &opts, &SystemCommandExecutor)
 }
 
 fn finalize_self_update_output_with_deps(
     report: &SelfUpdateReport,
-    restart: bool,
-    agent_endpoint: &str,
-    service_endpoint: &str,
-    platform: PlatformKind,
+    finalize_opts: &UpdateFinalizeOptions,
     executor: &dyn CommandExecutor,
-    mirror_outcome: &MirrorSyncOutcome,
 ) -> String {
     if report.skipped_up_to_date {
         return format!(
@@ -3009,132 +2919,8 @@ fn finalize_self_update_output_with_deps(
         report.sha256.as_deref().unwrap_or("<none>")
     )];
 
-    match mirror_outcome {
-        MirrorSyncOutcome::NotApplicable => {}
-        MirrorSyncOutcome::SkippedMissing { mirror_dir } => lines.push(format!(
-            "mirror sync: skipped ({} does not exist or has no pengj-env.exe)",
-            mirror_dir.display()
-        )),
-        MirrorSyncOutcome::Synced { mirror_dir, files } => lines.push(format!(
-            "mirror sync: updated {} (files={})",
-            mirror_dir.display(),
-            files.join(", ")
-        )),
-        MirrorSyncOutcome::Failed { mirror_dir, reason } => lines.push(format!(
-            "warning: mirror sync failed for {} ({reason}); primary update was kept",
-            mirror_dir.display()
-        )),
-    }
-
-    let agent_online = send_ipc_request(agent_endpoint, &IpcRequest::Status).is_ok();
-    let service_online = send_ipc_request(service_endpoint, &IpcRequest::Status).is_ok();
-
-    if agent_online {
-        if restart {
-            let preserve_res = send_ipc_request(agent_endpoint, &IpcRequest::ShutdownPreserve);
-            let final_res = match preserve_res {
-                Ok(IpcResponse::Ack { .. }) => preserve_res,
-                _ => send_ipc_request(agent_endpoint, &IpcRequest::Shutdown),
-            };
-            let ipc_err = match final_res {
-                Ok(IpcResponse::Ack { .. }) => {
-                    if platform == PlatformKind::Windows {
-                        wait_for_ipc_offline(agent_endpoint, Duration::from_secs(2));
-                        match start_windows_agent_via_schtasks(executor) {
-                            Ok(()) => lines.push(format!(
-                                "agent restart: restarted running agent (sent graceful shutdown via IPC and started scheduled task {WINDOWS_AGENT_TASK_NAME} via schtasks.exe)"
-                            )),
-                            Err(start_err) => lines.push(format!(
-                                "agent restart: restarted running agent (sent graceful shutdown via IPC; warning: failed to start scheduled task {WINDOWS_AGENT_TASK_NAME} via schtasks.exe: {start_err})"
-                            )),
-                        }
-                    } else {
-                        lines.push(String::from(
-                            "agent restart: restarted running agent (sent graceful shutdown via IPC; supervisor/login session will launch the new binary)",
-                        ));
-                    }
-                    None
-                }
-                Ok(IpcResponse::Error { code, message }) => Some(format!("{code}: {message}")),
-                Ok(_) => Some(String::from("unexpected IPC response")),
-                Err(err) => Some(err.to_string()),
-            };
-            if let Some(reason) = ipc_err {
-                if platform == PlatformKind::Windows {
-                    match restart_windows_agent_via_schtasks(executor) {
-                        Ok(()) => lines.push(format!(
-                            "agent restart: IPC failed ({reason}), restarted scheduled task {WINDOWS_AGENT_TASK_NAME} via schtasks.exe"
-                        )),
-                        Err(fallback_err) => lines.push(format!(
-                            "warning: agent restart failed via IPC ({reason}) and schtasks.exe fallback ({fallback_err}); primary update was kept"
-                        )),
-                    }
-                } else {
-                    lines.push(format!(
-                        "warning: failed to restart running agent ({reason})"
-                    ));
-                }
-            }
-        } else {
-            lines.push(String::from(
-                "agent restart: skipped (--no-restart); running user agent still uses the previous binary",
-            ));
-        }
-    } else {
-        lines.push(String::from("agent restart: not running"));
-    }
-
-    if service_online {
-        if restart {
-            let outcome = if platform == PlatformKind::Windows {
-                let marker_dir = (platform == current_platform())
-                    .then(|| resolve_system_paths(platform).state_dir);
-                if let Some(ref sys_state_dir) = marker_dir {
-                    let _ = write_preserve_marker(sys_state_dir, 120_000);
-                }
-                let res = restart_windows_service(executor);
-                if matches!(res, ServiceRestartOutcome::Failed { .. })
-                    && let Some(ref sys_state_dir) = marker_dir
-                {
-                    clear_preserve_marker(sys_state_dir);
-                }
-                res
-            } else {
-                ServiceRestartOutcome::ManualRequired
-            };
-            match outcome {
-                ServiceRestartOutcome::RestartedDirect => lines.push(format!(
-                    "service restart: restarted system service {WINDOWS_SERVICE_NAME}"
-                )),
-                ServiceRestartOutcome::RestartedElevated => lines.push(format!(
-                    "service restart: restarted system service {WINDOWS_SERVICE_NAME} via UAC elevation"
-                )),
-                ServiceRestartOutcome::Failed {
-                    reason,
-                    elevation_attempted,
-                } => {
-                    let prefix = if elevation_attempted {
-                        "UAC elevation was cancelled or failed"
-                    } else {
-                        "restart failed"
-                    };
-                    lines.push(format!(
-                        "warning: service restart failed ({prefix}: {reason}); binary update was kept, please restart service {WINDOWS_SERVICE_NAME} manually as administrator"
-                    ));
-                }
-                ServiceRestartOutcome::ManualRequired => lines.push(String::from(
-                    "note: running system service detected; restart the system service with elevated privileges to activate the new version",
-                )),
-            }
-        } else {
-            lines.push(String::from(
-                "service restart: skipped (--no-restart); running system service still uses the previous binary",
-            ));
-        }
-    } else {
-        lines.push(String::from("service restart: not running"));
-    }
-
+    let finalize_report = finalize_zero_downtime_update(finalize_opts, executor);
+    lines.extend(finalize_report.format_lines());
     lines.join("\n")
 }
 
@@ -3852,7 +3638,7 @@ privilege = "elevated"
     }
 
     struct FakeCommandExecutor {
-        calls: std::sync::Mutex<Vec<CommandInvocation>>,
+        calls: std::sync::Mutex<Vec<pengj_env_core::bootstrap::CommandInvocation>>,
         responses: std::sync::Mutex<std::collections::VecDeque<Result<(), String>>>,
     }
 
@@ -3869,7 +3655,7 @@ privilege = "elevated"
             }
         }
 
-        fn recorded(&self) -> Vec<CommandInvocation> {
+        fn recorded(&self) -> Vec<pengj_env_core::bootstrap::CommandInvocation> {
             self.calls.lock().expect("lock calls").clone()
         }
     }
@@ -3877,7 +3663,7 @@ privilege = "elevated"
     impl CommandExecutor for FakeCommandExecutor {
         fn run(
             &self,
-            cmd: &CommandInvocation,
+            cmd: &pengj_env_core::bootstrap::CommandInvocation,
         ) -> Result<pengj_env_core::bootstrap::CommandOutput, pengj_env_core::CoreError> {
             self.calls.lock().expect("lock calls").push(cmd.clone());
             let next = self
@@ -3898,112 +3684,54 @@ privilege = "elevated"
     }
 
     #[test]
-    fn windows_mirror_dir_resolution_and_sync_prevent_drift() {
-        assert_eq!(
-            resolve_windows_mirror_bin_dir(
-                Path::new(r"C:\ProgramData\pengj-env\bin"),
-                Some(r"C:\Users\demo\AppData\Local"),
-            ),
-            Some(PathBuf::from(r"C:\Users\demo\AppData\Local\pengj-env\bin"))
-        );
-        assert_eq!(
-            resolve_windows_mirror_bin_dir(
-                Path::new(r"c:\users\demo\appdata\local\pengj-env\bin\"),
-                Some(r"C:\Users\demo\AppData\Local"),
-            ),
-            Some(PathBuf::from(r"C:\ProgramData\pengj-env\bin"))
-        );
-        assert_eq!(
-            resolve_windows_mirror_bin_dir(
-                Path::new(r"D:\custom\bin"),
-                Some(r"C:\Users\demo\AppData\Local"),
-            ),
-            None
-        );
-
+    fn self_finalize_executes_text_and_json_with_live_ipc() {
         let tmp = TempDir::new().expect("temp dir");
-        let primary = tmp.path().join("primary");
-        let mirror = tmp.path().join("mirror");
-        fs::create_dir_all(&primary).expect("create primary");
-        fs::write(primary.join("pengj-env.exe"), b"new-cli").expect("write new cli");
-        fs::write(primary.join("pengj-env-gui.exe"), b"new-gui").expect("write new gui");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_handler = Arc::clone(&stop);
+        let server = spawn_ipc_server(
+            "tcp://127.0.0.1:0",
+            Arc::new(move |req| match req {
+                IpcRequest::Status => IpcResponse::Ack {
+                    message: String::from("online"),
+                },
+                IpcRequest::ShutdownPreserve => {
+                    stop_for_handler.store(true, Ordering::SeqCst);
+                    IpcResponse::Ack {
+                        message: String::from("preserving"),
+                    }
+                }
+                _ => IpcResponse::Error {
+                    code: String::from("forbidden"),
+                    message: String::from("unexpected"),
+                },
+            }),
+            Arc::clone(&stop),
+        )
+        .expect("spawn fake agent ipc");
 
-        assert_eq!(
-            sync_windows_mirror_dir(&primary, &mirror),
-            MirrorSyncOutcome::SkippedMissing {
-                mirror_dir: mirror.clone()
-            }
-        );
+        let no_restart_json = execute(Command::SelfFinalize {
+            install_dir: Some(tmp.path().to_path_buf()),
+            restart: false,
+            ipc: Some(server.bound_endpoint().to_string()),
+            json: true,
+        })
+        .expect("self finalize --no-restart --json succeeds");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&no_restart_json).expect("valid finalize json");
+        assert_eq!(parsed["agent"]["status"], "skipped_no_restart");
+        assert!(!stop.load(Ordering::SeqCst));
 
-        fs::create_dir_all(&mirror).expect("create mirror");
-        assert_eq!(
-            sync_windows_mirror_dir(&primary, &mirror),
-            MirrorSyncOutcome::SkippedMissing {
-                mirror_dir: mirror.clone()
-            }
-        );
+        let restart_text = execute(Command::SelfFinalize {
+            install_dir: Some(tmp.path().to_path_buf()),
+            restart: true,
+            ipc: Some(server.bound_endpoint().to_string()),
+            json: false,
+        })
+        .expect("self finalize text succeeds");
+        assert!(restart_text.contains("sent preserve-shutdown via IPC"));
+        assert!(stop.load(Ordering::SeqCst));
 
-        fs::write(mirror.join("pengj-env.exe"), b"old-cli").expect("write old cli");
-        fs::write(mirror.join("pengj-env-gui.exe"), b"old-gui").expect("write old gui");
-        assert_eq!(
-            sync_windows_mirror_dir(&primary, &mirror),
-            MirrorSyncOutcome::Synced {
-                mirror_dir: mirror.clone(),
-                files: vec![
-                    String::from("pengj-env.exe"),
-                    String::from("pengj-env-gui.exe"),
-                ],
-            }
-        );
-        assert_eq!(
-            fs::read(mirror.join("pengj-env.exe")).expect("read synced cli"),
-            b"new-cli"
-        );
-        assert_eq!(
-            fs::read(mirror.join("pengj-env-gui.exe")).expect("read synced gui"),
-            b"new-gui"
-        );
-    }
-
-    #[test]
-    fn windows_service_restart_handles_direct_and_uac_fallback() {
-        let direct_exec = FakeCommandExecutor::new(vec![Ok(())]);
-        assert_eq!(
-            restart_windows_service(&direct_exec),
-            ServiceRestartOutcome::RestartedDirect
-        );
-        assert_eq!(direct_exec.recorded().len(), 1);
-
-        let uac_ok_exec = FakeCommandExecutor::new(vec![Err("Access is denied"), Ok(())]);
-        assert_eq!(
-            restart_windows_service(&uac_ok_exec),
-            ServiceRestartOutcome::RestartedElevated
-        );
-        let calls = uac_ok_exec.recorded();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[1].args.iter().any(|a| a.contains("-Verb RunAs")));
-
-        let uac_cancel_exec = FakeCommandExecutor::new(vec![
-            Err("permission denied"),
-            Err("The operation was canceled by the user"),
-        ]);
-        assert_eq!(
-            restart_windows_service(&uac_cancel_exec),
-            ServiceRestartOutcome::Failed {
-                reason: String::from("process error: The operation was canceled by the user"),
-                elevation_attempted: true,
-            }
-        );
-
-        let other_err_exec = FakeCommandExecutor::new(vec![Err("service does not exist")]);
-        assert_eq!(
-            restart_windows_service(&other_err_exec),
-            ServiceRestartOutcome::Failed {
-                reason: String::from("process error: service does not exist"),
-                elevation_attempted: false,
-            }
-        );
-        assert_eq!(other_err_exec.recorded().len(), 1);
+        server.join();
     }
 
     #[test]
@@ -4035,6 +3763,8 @@ privilege = "elevated"
 
     #[test]
     fn self_update_windows_agent_ipc_shutdown_triggers_schtasks_run() {
+        use pengj_env_core::bootstrap::WINDOWS_AGENT_TASK_NAME;
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_handler = Arc::clone(&stop);
         let agent_server = spawn_ipc_server(
@@ -4043,14 +3773,15 @@ privilege = "elevated"
                 IpcRequest::Status => IpcResponse::Ack {
                     message: String::from("online"),
                 },
-                IpcRequest::ShutdownPreserve | IpcRequest::Shutdown => {
+                IpcRequest::ShutdownPreserve => {
                     stop_for_handler.store(true, Ordering::SeqCst);
                     IpcResponse::Ack {
                         message: String::from("shutting down"),
                     }
                 }
-                _ => IpcResponse::Ack {
-                    message: String::from("ok"),
+                _ => IpcResponse::Error {
+                    code: String::from("forbidden"),
+                    message: String::from("unexpected request"),
                 },
             }),
             Arc::clone(&stop),
@@ -4069,16 +3800,19 @@ privilege = "elevated"
             dry_run: false,
         };
         let exec = FakeCommandExecutor::new(vec![Ok(())]);
+        let finalize_opts = UpdateFinalizeOptions {
+            install_dir: report.install_dir.clone(),
+            restart: true,
+            sync_mirror: false,
+            agent_endpoint: agent_server.bound_endpoint().to_string(),
+            service_endpoint: String::from("tcp://127.0.0.1:1"),
+            platform: PlatformKind::Windows,
+            local_app_data: None,
+            system_state_dir: None,
+            ipc_offline_wait_ms: 200,
+        };
 
-        let out = finalize_self_update_output_with_deps(
-            &report,
-            true,
-            agent_server.bound_endpoint(),
-            "tcp://127.0.0.1:1",
-            PlatformKind::Windows,
-            &exec,
-            &MirrorSyncOutcome::NotApplicable,
-        );
+        let out = finalize_self_update_output_with_deps(&report, &finalize_opts, &exec);
 
         assert!(out.contains("started scheduled task"));
         assert!(out.contains("schtasks.exe"));
@@ -4091,14 +3825,22 @@ privilege = "elevated"
     }
 
     #[test]
-    fn self_update_receipt_covers_windows_agent_fallback_service_uac_and_mirror_sync() {
+    fn self_update_aborts_agent_restart_on_preserve_failure_and_still_handles_service_uac() {
         let stop = Arc::new(AtomicBool::new(false));
+        let received_shutdown = Arc::new(AtomicBool::new(false));
+        let received_shutdown_for_handler = Arc::clone(&received_shutdown);
         let agent_server = spawn_ipc_server(
             "tcp://127.0.0.1:0",
-            Arc::new(|req| match req {
+            Arc::new(move |req| match req {
                 IpcRequest::Status => IpcResponse::Ack {
                     message: String::from("online"),
                 },
+                IpcRequest::Shutdown => {
+                    received_shutdown_for_handler.store(true, Ordering::SeqCst);
+                    IpcResponse::Ack {
+                        message: String::from("should never be called"),
+                    }
+                }
                 _ => IpcResponse::Error {
                     code: String::from("busy"),
                     message: String::from("cannot shutdown"),
@@ -4122,7 +3864,7 @@ privilege = "elevated"
             target_version: String::from("0.3.0"),
             asset_name: String::from("pengj-env-windows-x86_64.zip"),
             sha256: Some(String::from("cafebabe")),
-            install_dir: PathBuf::from(r"C:\ProgramData\pengj-env\bin"),
+            install_dir: PathBuf::from(r"D:\custom\bin"),
             replaced_files: vec![
                 String::from("pengj-env.exe"),
                 String::from("pengj-env-gui.exe"),
@@ -4130,44 +3872,166 @@ privilege = "elevated"
             skipped_up_to_date: false,
             dry_run: false,
         };
-        let mirror = MirrorSyncOutcome::Synced {
-            mirror_dir: PathBuf::from(r"C:\Users\demo\AppData\Local\pengj-env\bin"),
-            files: vec![
-                String::from("pengj-env.exe"),
-                String::from("pengj-env-gui.exe"),
-            ],
+        let exec = FakeCommandExecutor::new(vec![Err("Access is denied"), Ok(())]);
+        let finalize_opts = UpdateFinalizeOptions {
+            install_dir: report.install_dir.clone(),
+            restart: true,
+            sync_mirror: false,
+            agent_endpoint: agent_server.bound_endpoint().to_string(),
+            service_endpoint: service_server.bound_endpoint().to_string(),
+            platform: PlatformKind::Windows,
+            local_app_data: None,
+            system_state_dir: None,
+            ipc_offline_wait_ms: 0,
         };
-        let exec = FakeCommandExecutor::new(vec![
-            Err("not running"),
-            Ok(()),
-            Err("Access is denied"),
-            Ok(()),
-        ]);
 
-        let out = finalize_self_update_output_with_deps(
-            &report,
-            true,
-            agent_server.bound_endpoint(),
-            service_server.bound_endpoint(),
-            PlatformKind::Windows,
-            &exec,
-            &mirror,
-        );
+        let out = finalize_self_update_output_with_deps(&report, &finalize_opts, &exec);
 
-        assert!(out.contains("mirror sync: updated"));
-        assert!(out.contains("schtasks.exe"));
+        assert!(!received_shutdown.load(Ordering::SeqCst));
+        assert!(out.contains("aborted restart to protect running daemons"));
         assert!(out.contains("via UAC elevation"));
 
         let calls = exec.recorded();
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls[0].program, "schtasks.exe");
-        assert_eq!(calls[1].program, "schtasks.exe");
-        assert_eq!(calls[2].program, "powershell.exe");
-        assert_eq!(calls[3].program, "powershell.exe");
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.program != "schtasks.exe"));
+        assert_eq!(calls[0].program, "powershell.exe");
+        assert_eq!(calls[1].program, "powershell.exe");
 
         stop.store(true, Ordering::SeqCst);
         agent_server.join();
         service_server.join();
+    }
+
+    #[test]
+    fn parses_self_finalize_and_bootstrap_stop_flags() {
+        assert_eq!(
+            parse_command(&[
+                "self",
+                "finalize",
+                "--install-dir",
+                "/opt/pengj-env/bin",
+                "--ipc",
+                "tcp://127.0.0.1:47910",
+                "--no-restart",
+                "--json",
+            ]),
+            Ok(Command::SelfFinalize {
+                install_dir: Some(PathBuf::from("/opt/pengj-env/bin")),
+                restart: false,
+                ipc: Some(String::from("tcp://127.0.0.1:47910")),
+                json: true,
+            })
+        );
+        assert!(parse_command(&["self", "finalize", "--install-dir"]).is_err());
+        assert!(parse_command(&["self", "finalize", "--unknown"]).is_err());
+
+        assert_eq!(
+            parse_command(&["bootstrap", "stop"]),
+            Ok(Command::BootstrapStop {
+                dry_run: false,
+                mode: BootstrapMode::User,
+                root: None,
+                stop_tasks: false,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_command(&["bootstrap", "stop", "--mode", "both", "--stop-tasks"]),
+            Ok(Command::BootstrapStop {
+                dry_run: false,
+                mode: BootstrapMode::Both,
+                root: None,
+                stop_tasks: true,
+                json: false,
+            })
+        );
+    }
+
+    #[test]
+    fn status_renders_health_adopted_failure_reason_and_cooldown_in_text_and_json() {
+        use pengj_env_core::supervisor::TaskState;
+        use pengj_env_core::{ManagedTask, RuntimeScope, TaskKind};
+
+        let fp = ManagedTask::new("api", "/bin/api", TaskKind::Daemon).fingerprint();
+        let healthy_adopted = TaskSnapshot {
+            name: String::from("api"),
+            kind: TaskKind::Daemon,
+            scope: RuntimeScope::User,
+            state: TaskState::Running,
+            pid: Some(4242),
+            consecutive_failures: 0,
+            restart_count: 1,
+            next_restart_at_ms: None,
+            fingerprint: fp.clone(),
+            last_exit_code: None,
+            adopted: true,
+            health_status: HealthStatus::Healthy,
+            consecutive_health_failures: 0,
+            last_failure_reason: None,
+            cooldown_until_ms: None,
+        };
+        let circuit_open = TaskSnapshot {
+            name: String::from("worker"),
+            kind: TaskKind::Daemon,
+            scope: RuntimeScope::User,
+            state: TaskState::CircuitOpen,
+            pid: None,
+            consecutive_failures: 5,
+            restart_count: 5,
+            next_restart_at_ms: None,
+            fingerprint: fp,
+            last_exit_code: Some(1),
+            adopted: false,
+            health_status: HealthStatus::Unhealthy,
+            consecutive_health_failures: 3,
+            last_failure_reason: Some(String::from("health probe timeout\non port 8080")),
+            cooldown_until_ms: Some(145_500),
+        };
+
+        let text = format_live_status_text(
+            PlatformKind::Linux,
+            "linux",
+            "tcp://127.0.0.1:47910",
+            &[healthy_adopted.clone(), circuit_open.clone()],
+            100_000,
+        );
+        assert!(text.contains(
+            "- api state=Running kind=Daemon pid=4242 restarts=1 health=healthy adopted=true"
+        ));
+        assert!(text.contains(
+            "- worker state=CircuitOpen kind=Daemon pid=- restarts=5 health=unhealthy health_failures=3 cooldown=46s last_failure=\"health probe timeout on port 8080\""
+        ));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let tasks_for_ipc = vec![healthy_adopted, circuit_open];
+        let server = spawn_ipc_server(
+            "tcp://127.0.0.1:0",
+            Arc::new(move |_| IpcResponse::Status {
+                tasks: tasks_for_ipc.clone(),
+            }),
+            Arc::clone(&stop),
+        )
+        .expect("spawn status ipc server");
+
+        let json_out = execute(Command::Status {
+            config_dir: None,
+            ipc: Some(server.bound_endpoint().to_string()),
+            json: true,
+        })
+        .expect("status --json succeeds");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed["tasks"][0]["adopted"], true);
+        assert_eq!(parsed["tasks"][0]["health_status"], "healthy");
+        assert_eq!(parsed["tasks"][1]["health_status"], "unhealthy");
+        assert_eq!(parsed["tasks"][1]["consecutive_health_failures"], 3);
+        assert_eq!(parsed["tasks"][1]["cooldown_until_ms"], 145_500);
+        assert_eq!(
+            parsed["tasks"][1]["last_failure_reason"],
+            "health probe timeout\non port 8080"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join();
     }
 
     #[test]
@@ -4511,7 +4375,7 @@ output_dir = "{}"
 
     #[test]
     fn bootstrap_stop_preserves_by_default_and_shuts_down_with_stop_tasks() {
-        use pengj_env_core::bootstrap::CommandOutput;
+        use pengj_env_core::bootstrap::{CommandInvocation, CommandOutput};
         use std::sync::Mutex;
 
         #[derive(Default)]
