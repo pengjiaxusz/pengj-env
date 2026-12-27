@@ -36,6 +36,10 @@ jobs:
       project_slug: pengj-env
       rust_toolchain: ""
       submodules: true
+      windows_nextest: true
+      windows_commands: |
+        cargo check --workspace --all-targets --all-features
+        cargo nextest run --no-tests=fail -p pengj-env-core -p pengj-env-cli
       jobs: ${{ inputs.jobs || '' }}
       test_filter: ${{ inputs.test_filter || '' }}
       partition_timeouts: ${{ inputs.partition_timeouts || '' }}
