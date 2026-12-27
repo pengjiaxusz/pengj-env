@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,8 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
+pub use crate::health_probe::{HealthChecker, HealthProbeOutcome, HostHealthChecker};
 use crate::log_rotator::{RotatingLogWriter, enforce_detached_log_cap, open_detached_log_file};
-use crate::{CoreError, ManagedTask, ReadinessProbe, RuntimeScope, TaskFingerprint, TaskKind};
+use crate::process_match::is_host_process_running;
+use crate::{
+    CoreError, HealthCheckConfig, ManagedTask, ReadinessProbe, RuntimeScope, TaskFingerprint,
+    TaskKind,
+};
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
@@ -65,109 +73,8 @@ pub struct HostProcessProbe;
 
 impl ProcessProbe for HostProcessProbe {
     fn is_running(&self, task: &ManagedTask) -> bool {
-        let Some(target_name) = Path::new(&task.command)
-            .file_name()
-            .and_then(|name| name.to_str())
-        else {
-            return false;
-        };
-        if target_name.is_empty() {
-            return false;
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            is_process_running_linux(target_name)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            is_process_running_windows(target_name)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            let _ = target_name;
-            false
-        }
+        is_host_process_running(task)
     }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn parse_tasklist_csv_match(stdout: &str, image_name: &str) -> bool {
-    stdout.lines().any(|line| {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix('"') else {
-            return false;
-        };
-        let Some(end) = rest.find('"') else {
-            return false;
-        };
-        rest[..end].eq_ignore_ascii_case(image_name)
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn is_process_running_windows(target_name: &str) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let image_name = if target_name
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
-    {
-        target_name.to_owned()
-    } else {
-        format!("{target_name}.exe")
-    };
-
-    let Ok(output) = Command::new("tasklist.exe")
-        .args([
-            "/FI",
-            &format!("IMAGENAME eq {image_name}"),
-            "/FO",
-            "CSV",
-            "/NH",
-        ])
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_tasklist_csv_match(&stdout, &image_name)
-}
-
-#[cfg(target_os = "linux")]
-fn is_process_running_linux(target_name: &str) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    let target_bytes = target_name.as_bytes();
-    let truncated_target = if target_bytes.len() > 15 {
-        &target_bytes[..15]
-    } else {
-        target_bytes
-    };
-
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_str) = file_name.to_str() else {
-            continue;
-        };
-        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Ok(raw_comm) = fs::read_to_string(entry.path().join("comm")) {
-            let comm = raw_comm.trim().as_bytes();
-            if comm == target_bytes || comm == truncated_target {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 pub trait ReadinessChecker: Send + Sync {
@@ -299,7 +206,7 @@ fn parse_linux_proc_stat_pgrp(stat: &str) -> Option<u32> {
 }
 
 #[cfg(target_os = "windows")]
-fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
+pub(crate) fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = Command::new("taskkill.exe")
@@ -313,7 +220,7 @@ fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
 }
 
 #[cfg(unix)]
-fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
+pub(crate) fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
     const SIGKILL: i32 = 9;
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
@@ -351,7 +258,7 @@ fn terminate_host_process_tree(pid: u32) -> Result<(), CoreError> {
 }
 
 #[cfg(not(any(target_os = "windows", unix)))]
-fn terminate_host_process_tree(_pid: u32) -> Result<(), CoreError> {
+pub(crate) fn terminate_host_process_tree(_pid: u32) -> Result<(), CoreError> {
     Ok(())
 }
 
@@ -1000,8 +907,8 @@ fn spawn_as_user(
 fn spawn_as_user(
     task: &ManagedTask,
     account: &str,
-    _state_dir: Option<&Path>,
-    _log_dir: Option<&Path>,
+    _state_dir: Option<&std::path::Path>,
+    _log_dir: Option<&std::path::Path>,
 ) -> Result<Box<dyn ManagedChild>, CoreError> {
     Err(CoreError::Process(format!(
         "task `{}` specifies run_as=`{account}`, which is currently supported on Windows only",
@@ -1103,6 +1010,12 @@ struct ManagedEntry {
     consecutive_health_failures: u32,
     last_failure_reason: Option<String>,
     cooldown_until_ms: Option<u64>,
+    health_started_at_ms: Option<u64>,
+    next_health_check_at_ms: Option<u64>,
+    in_flight_health: Option<Receiver<HealthProbeOutcome>>,
+    half_open_probe: bool,
+    delay_ready_at_ms: Option<u64>,
+    skip_delay_once: bool,
 }
 
 impl ManagedEntry {
@@ -1135,6 +1048,12 @@ impl ManagedEntry {
             consecutive_health_failures: 0,
             last_failure_reason: None,
             cooldown_until_ms: None,
+            health_started_at_ms: None,
+            next_health_check_at_ms: None,
+            in_flight_health: None,
+            half_open_probe: false,
+            delay_ready_at_ms: None,
+            skip_delay_once: false,
         }
     }
 
@@ -1176,6 +1095,7 @@ pub struct Supervisor<C, S, P, R> {
     probe: P,
     readiness: R,
     identity_probe: Arc<dyn ProcessIdentityProbe>,
+    health_checker: Arc<dyn HealthChecker>,
     state_file: Option<PathBuf>,
     log_dir: Option<PathBuf>,
     log_check_interval_ms: u64,
@@ -1199,6 +1119,7 @@ where
             probe,
             readiness,
             identity_probe: Arc::new(HostProcessIdentityProbe),
+            health_checker: Arc::new(HostHealthChecker),
             state_file: None,
             log_dir: None,
             log_check_interval_ms: DEFAULT_DETACHED_LOG_CHECK_INTERVAL_MS,
@@ -1225,6 +1146,11 @@ where
 
     pub fn with_identity_probe(mut self, probe: Arc<dyn ProcessIdentityProbe>) -> Self {
         self.identity_probe = probe;
+        self
+    }
+
+    pub fn with_health_checker(mut self, checker: Arc<dyn HealthChecker>) -> Self {
+        self.health_checker = checker;
         self
     }
 
@@ -1272,7 +1198,17 @@ where
                 entry.state = TaskState::Running;
                 entry.adopted = true;
                 entry.started_at_ms = Some(rec.started_at_ms);
+                entry.health_started_at_ms = Some(rec.started_at_ms);
+                entry.next_health_check_at_ms = None;
+                entry.in_flight_health = None;
+                entry.half_open_probe = false;
+                entry.delay_ready_at_ms = None;
                 entry.next_restart_at_ms = None;
+                entry.health_status = if entry.task.health.is_some() {
+                    HealthStatus::Starting
+                } else {
+                    HealthStatus::Disabled
+                };
                 adopted.push(name);
             } else {
                 let _ = self.identity_probe.terminate_tree(rec.pid);
@@ -1318,18 +1254,37 @@ where
                 }
                 Some(entry) if entry.exec_fingerprint == new_exec_fp => {
                     let health_changed = entry.task.health != task.health;
+                    let now = self.clock.now_ms();
                     entry.task = task.clone();
                     entry.fingerprint = new_fp;
                     if health_changed {
                         entry.consecutive_health_failures = 0;
-                        entry.health_status = if task.health.is_some() {
-                            HealthStatus::Starting
+                        entry.in_flight_health = None;
+                        entry.next_health_check_at_ms = None;
+                        if task.health.is_some() {
+                            entry.health_status = HealthStatus::Starting;
+                            entry.health_started_at_ms = Some(now);
                         } else {
-                            HealthStatus::Disabled
-                        };
+                            entry.health_status = HealthStatus::Disabled;
+                            entry.health_started_at_ms = None;
+                        }
                     }
-                    if task.restart_policy.cooldown_ms.is_none() {
-                        entry.cooldown_until_ms = None;
+                    match task.restart_policy.cooldown_ms.filter(|ms| *ms > 0) {
+                        None => {
+                            entry.cooldown_until_ms = None;
+                            if entry.state == TaskState::CircuitOpen {
+                                entry.next_restart_at_ms = None;
+                            }
+                        }
+                        Some(cooldown_ms) => {
+                            if entry.state == TaskState::CircuitOpen
+                                && entry.cooldown_until_ms.is_none()
+                            {
+                                let retry_at = now.saturating_add(cooldown_ms);
+                                entry.cooldown_until_ms = Some(retry_at);
+                                entry.next_restart_at_ms = Some(retry_at);
+                            }
+                        }
                     }
                     report.updated.push(task.name.clone());
                 }
@@ -1376,6 +1331,7 @@ where
             if external_daemon_stopped {
                 entry.state = TaskState::Pending;
                 entry.next_restart_at_ms = None;
+                entry.delay_ready_at_ms = None;
                 continue;
             }
             if entry.state != TaskState::Running {
@@ -1388,11 +1344,21 @@ where
             if let Some(outcome) = exit {
                 entry.child = None;
                 entry.adopted = false;
+                entry.in_flight_health = None;
+                entry.next_health_check_at_ms = None;
+                entry.health_started_at_ms = None;
                 entry.last_exit_code = outcome.code;
-                handle_exit(entry, outcome, now);
+                handle_exit(entry, outcome, Some(format_exit_reason(outcome)), now);
                 if entry.task.kind == TaskKind::Daemon {
                     daemon_state_changed = true;
                 }
+                continue;
+            }
+
+            apply_stable_window_recovery(entry, now);
+
+            if poll_entry_health(entry, &self.health_checker, now)? {
+                daemon_state_changed = true;
             }
         }
 
@@ -1406,16 +1372,9 @@ where
                 continue;
             };
 
-            let should_launch = match entry.state {
-                TaskState::Pending => true,
-                TaskState::Backoff => entry
-                    .next_restart_at_ms
-                    .is_some_and(|deadline| now >= deadline),
-                _ => false,
-            };
-            if !should_launch {
+            let Some(launch_mode) = evaluate_launch_mode(entry, now) else {
                 continue;
-            }
+            };
 
             let already_running = match entry.task.kind {
                 TaskKind::GuiApp => entry.task.if_not_running && self.probe.is_running(&entry.task),
@@ -1428,30 +1387,53 @@ where
             if already_running {
                 entry.state = TaskState::AlreadyRunning;
                 entry.next_restart_at_ms = None;
+                entry.cooldown_until_ms = None;
+                entry.delay_ready_at_ms = None;
+                entry.skip_delay_once = false;
+                entry.half_open_probe = false;
                 continue;
             }
 
             match self.spawner.spawn(&entry.task) {
                 Ok(child) => {
-                    if entry.state == TaskState::Backoff {
+                    if matches!(
+                        launch_mode,
+                        LaunchMode::BackoffRetry | LaunchMode::HalfOpenProbe
+                    ) {
                         entry.restart_count = entry.restart_count.saturating_add(1);
                     }
+                    entry.half_open_probe = launch_mode == LaunchMode::HalfOpenProbe;
                     entry.child = Some(child);
                     entry.adopted = false;
                     entry.started_at_ms = Some(now);
                     entry.next_restart_at_ms = None;
                     entry.cooldown_until_ms = None;
+                    entry.delay_ready_at_ms = None;
+                    entry.skip_delay_once = false;
+                    entry.in_flight_health = None;
+                    entry.next_health_check_at_ms = None;
+                    entry.consecutive_health_failures = 0;
+                    if entry.task.health.is_some() {
+                        entry.health_status = HealthStatus::Starting;
+                        entry.health_started_at_ms = Some(now);
+                    } else {
+                        entry.health_status = HealthStatus::Disabled;
+                        entry.health_started_at_ms = None;
+                    }
                     entry.state = TaskState::Running;
                     if entry.task.kind == TaskKind::Daemon {
                         daemon_state_changed = true;
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    entry.delay_ready_at_ms = None;
+                    entry.skip_delay_once = false;
+                    entry.half_open_probe = launch_mode == LaunchMode::HalfOpenProbe;
                     let outcome = ExitOutcome {
                         code: None,
                         success: false,
                     };
-                    handle_exit(entry, outcome, now);
+                    handle_exit(entry, outcome, Some(err.to_string()), now);
                 }
             }
         }
@@ -1497,6 +1479,18 @@ where
             entry.consecutive_health_failures = 0;
             entry.next_restart_at_ms = None;
             entry.cooldown_until_ms = None;
+            entry.last_failure_reason = None;
+            entry.in_flight_health = None;
+            entry.next_health_check_at_ms = None;
+            entry.health_started_at_ms = None;
+            entry.half_open_probe = false;
+            entry.delay_ready_at_ms = None;
+            entry.skip_delay_once = true;
+            entry.health_status = if entry.task.health.is_some() {
+                HealthStatus::Starting
+            } else {
+                HealthStatus::Disabled
+            };
             entry.state = TaskState::Pending;
             entry.task.kind == TaskKind::Daemon
         };
@@ -1518,6 +1512,12 @@ where
             entry.adopted = false;
             entry.next_restart_at_ms = None;
             entry.cooldown_until_ms = None;
+            entry.in_flight_health = None;
+            entry.next_health_check_at_ms = None;
+            entry.health_started_at_ms = None;
+            entry.half_open_probe = false;
+            entry.delay_ready_at_ms = None;
+            entry.skip_delay_once = false;
             entry.state = TaskState::Stopped;
             entry.task.kind == TaskKind::Daemon
         };
@@ -1537,6 +1537,12 @@ where
                 entry.adopted = false;
                 entry.next_restart_at_ms = None;
                 entry.cooldown_until_ms = None;
+                entry.in_flight_health = None;
+                entry.next_health_check_at_ms = None;
+                entry.health_started_at_ms = None;
+                entry.half_open_probe = false;
+                entry.delay_ready_at_ms = None;
+                entry.skip_delay_once = false;
                 entry.state = TaskState::Stopped;
             }
         }
@@ -1649,6 +1655,189 @@ fn is_external_daemon_alive<P: ProcessProbe, R: ReadinessChecker>(
     probe.is_running(task)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Initial,
+    BackoffRetry,
+    HalfOpenProbe,
+}
+
+fn evaluate_launch_mode(entry: &mut ManagedEntry, now_ms: u64) -> Option<LaunchMode> {
+    match entry.state {
+        TaskState::Pending => {
+            if !entry.skip_delay_once && entry.task.delay_ms > 0 {
+                let ready_at = *entry
+                    .delay_ready_at_ms
+                    .get_or_insert_with(|| now_ms.saturating_add(entry.task.delay_ms));
+                if now_ms < ready_at {
+                    return None;
+                }
+            }
+            Some(LaunchMode::Initial)
+        }
+        TaskState::Backoff => entry
+            .next_restart_at_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+            .then_some(LaunchMode::BackoffRetry),
+        TaskState::CircuitOpen => entry
+            .cooldown_until_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+            .then_some(LaunchMode::HalfOpenProbe),
+        _ => None,
+    }
+}
+
+fn apply_stable_window_recovery(entry: &mut ManagedEntry, now_ms: u64) {
+    if entry.consecutive_failures == 0 && !entry.half_open_probe {
+        return;
+    }
+    let Some(start) = entry.started_at_ms else {
+        return;
+    };
+    if now_ms.saturating_sub(start) >= entry.task.restart_policy.stable_window_ms {
+        entry.consecutive_failures = 0;
+        entry.half_open_probe = false;
+        entry.cooldown_until_ms = None;
+        if entry.health_status != HealthStatus::Unhealthy {
+            entry.last_failure_reason = None;
+        }
+    }
+}
+
+fn poll_entry_health(
+    entry: &mut ManagedEntry,
+    checker: &Arc<dyn HealthChecker>,
+    now_ms: u64,
+) -> Result<bool, CoreError> {
+    let Some(health) = entry.task.health.clone() else {
+        entry.health_status = HealthStatus::Disabled;
+        entry.in_flight_health = None;
+        return Ok(false);
+    };
+
+    if let Some(rx) = entry.in_flight_health.as_ref() {
+        match rx.try_recv() {
+            Ok(outcome) => {
+                entry.in_flight_health = None;
+                return apply_health_outcome(entry, &health, outcome, now_ms);
+            }
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Disconnected) => {
+                entry.in_flight_health = None;
+                let outcome = HealthProbeOutcome::Unhealthy {
+                    reason: String::from("health check worker disconnected"),
+                };
+                return apply_health_outcome(entry, &health, outcome, now_ms);
+            }
+        }
+    }
+
+    let baseline = entry
+        .health_started_at_ms
+        .or(entry.started_at_ms)
+        .unwrap_or(now_ms);
+    let grace_until = baseline.saturating_add(health.initial_delay_ms);
+    if now_ms < grace_until {
+        return Ok(false);
+    }
+    if entry
+        .next_health_check_at_ms
+        .is_some_and(|due| now_ms < due)
+    {
+        return Ok(false);
+    }
+
+    if checker.prefers_background() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let checker_clone = Arc::clone(checker);
+        let task_clone = entry.task.clone();
+        let health_clone = health.clone();
+        let thread_name = format!("health-{}", entry.task.name);
+        match thread::Builder::new().name(thread_name).spawn(move || {
+            let outcome = checker_clone.check(&task_clone, &health_clone);
+            let _ = tx.send(outcome);
+        }) {
+            Ok(_) => {
+                entry.in_flight_health = Some(rx);
+                Ok(false)
+            }
+            Err(err) => {
+                let outcome = HealthProbeOutcome::Unhealthy {
+                    reason: format!("failed to spawn health check thread: {err}"),
+                };
+                apply_health_outcome(entry, &health, outcome, now_ms)
+            }
+        }
+    } else {
+        let outcome = checker.check(&entry.task, &health);
+        apply_health_outcome(entry, &health, outcome, now_ms)
+    }
+}
+
+fn apply_health_outcome(
+    entry: &mut ManagedEntry,
+    health: &HealthCheckConfig,
+    outcome: HealthProbeOutcome,
+    now_ms: u64,
+) -> Result<bool, CoreError> {
+    entry.next_health_check_at_ms = Some(now_ms.saturating_add(health.interval_ms.max(1)));
+    match outcome {
+        HealthProbeOutcome::Healthy => {
+            entry.health_status = HealthStatus::Healthy;
+            entry.consecutive_health_failures = 0;
+            entry.consecutive_failures = 0;
+            entry.half_open_probe = false;
+            entry.cooldown_until_ms = None;
+            entry.last_failure_reason = None;
+            Ok(false)
+        }
+        HealthProbeOutcome::Unhealthy { reason } => {
+            entry.consecutive_health_failures = entry.consecutive_health_failures.saturating_add(1);
+            entry.health_status = HealthStatus::Unhealthy;
+            entry.last_failure_reason = Some(reason);
+
+            if entry.consecutive_health_failures >= health.failure_threshold.max(1) {
+                if let Some(child) = entry.child.as_mut() {
+                    child.terminate()?;
+                }
+                entry.child = None;
+                entry.adopted = false;
+                entry.in_flight_health = None;
+                entry.next_health_check_at_ms = None;
+                entry.health_started_at_ms = None;
+                handle_health_failure(entry, now_ms);
+                return Ok(entry.task.kind == TaskKind::Daemon);
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn handle_health_failure(entry: &mut ManagedEntry, now_ms: u64) {
+    match entry.task.kind {
+        TaskKind::Daemon | TaskKind::GuiApp => {
+            if entry.task.restart_policy.auto_restart {
+                schedule_backoff(entry, now_ms);
+            } else {
+                entry.half_open_probe = false;
+                entry.next_restart_at_ms = None;
+                entry.cooldown_until_ms = None;
+                entry.state = TaskState::Failed;
+            }
+        }
+        TaskKind::OneshotScript => {
+            if entry.task.retry_on_failure {
+                schedule_backoff(entry, now_ms);
+            } else {
+                entry.half_open_probe = false;
+                entry.next_restart_at_ms = None;
+                entry.cooldown_until_ms = None;
+                entry.state = TaskState::Failed;
+            }
+        }
+    }
+}
+
 fn schedule_backoff(entry: &mut ManagedEntry, now_ms: u64) {
     let lived_ms = entry
         .started_at_ms
@@ -1656,16 +1845,30 @@ fn schedule_backoff(entry: &mut ManagedEntry, now_ms: u64) {
         .unwrap_or(0);
     let policy = &entry.task.restart_policy;
 
-    if lived_ms >= policy.stable_window_ms {
+    if !entry.half_open_probe && lived_ms >= policy.stable_window_ms {
         entry.consecutive_failures = 0;
     }
 
-    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-    if policy.max_consecutive_failures > 0
-        && entry.consecutive_failures >= policy.max_consecutive_failures
-    {
+    let reached_circuit = if entry.half_open_probe {
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        true
+    } else {
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        policy.max_consecutive_failures > 0
+            && entry.consecutive_failures >= policy.max_consecutive_failures
+    };
+
+    if reached_circuit {
         entry.state = TaskState::CircuitOpen;
-        entry.next_restart_at_ms = None;
+        entry.half_open_probe = false;
+        if let Some(cooldown_ms) = policy.cooldown_ms.filter(|ms| *ms > 0) {
+            let retry_at = now_ms.saturating_add(cooldown_ms);
+            entry.cooldown_until_ms = Some(retry_at);
+            entry.next_restart_at_ms = Some(retry_at);
+        } else {
+            entry.cooldown_until_ms = None;
+            entry.next_restart_at_ms = None;
+        }
         return;
     }
 
@@ -1674,28 +1877,73 @@ fn schedule_backoff(entry: &mut ManagedEntry, now_ms: u64) {
         .initial_backoff_ms
         .saturating_mul(1u64 << shift)
         .min(policy.max_backoff_ms);
+    entry.cooldown_until_ms = None;
     entry.next_restart_at_ms = Some(now_ms.saturating_add(backoff));
     entry.state = TaskState::Backoff;
 }
 
-fn handle_exit(entry: &mut ManagedEntry, outcome: ExitOutcome, now_ms: u64) {
+fn format_exit_reason(outcome: ExitOutcome) -> String {
+    match outcome.code {
+        Some(code) => format!("process exited with code {code}"),
+        None => String::from("process terminated unexpectedly"),
+    }
+}
+
+fn handle_exit(
+    entry: &mut ManagedEntry,
+    outcome: ExitOutcome,
+    failure_reason: Option<String>,
+    now_ms: u64,
+) {
     match entry.task.kind {
         TaskKind::GuiApp => {
-            entry.state = TaskState::Stopped;
+            if entry.task.restart_policy.auto_restart {
+                entry.last_failure_reason = failure_reason;
+                schedule_backoff(entry, now_ms);
+            } else {
+                entry.half_open_probe = false;
+                entry.next_restart_at_ms = None;
+                entry.cooldown_until_ms = None;
+                if !outcome.success {
+                    entry.last_failure_reason = failure_reason;
+                }
+                entry.state = TaskState::Stopped;
+            }
         }
         TaskKind::OneshotScript => {
             if outcome.success {
                 entry.consecutive_failures = 0;
+                entry.half_open_probe = false;
                 entry.next_restart_at_ms = None;
+                entry.cooldown_until_ms = None;
+                entry.last_failure_reason = None;
                 entry.state = TaskState::Succeeded;
-            } else if entry.task.retry_on_failure {
-                schedule_backoff(entry, now_ms);
             } else {
-                entry.state = TaskState::Failed;
+                entry.last_failure_reason = failure_reason;
+                if entry.task.retry_on_failure {
+                    schedule_backoff(entry, now_ms);
+                } else {
+                    entry.half_open_probe = false;
+                    entry.next_restart_at_ms = None;
+                    entry.cooldown_until_ms = None;
+                    entry.state = TaskState::Failed;
+                }
             }
         }
         TaskKind::Daemon => {
-            schedule_backoff(entry, now_ms);
+            entry.last_failure_reason = failure_reason;
+            if entry.task.restart_policy.auto_restart {
+                schedule_backoff(entry, now_ms);
+            } else {
+                entry.half_open_probe = false;
+                entry.next_restart_at_ms = None;
+                entry.cooldown_until_ms = None;
+                entry.state = if outcome.success {
+                    TaskState::Stopped
+                } else {
+                    TaskState::Failed
+                };
+            }
         }
     }
 }
@@ -1704,6 +1952,7 @@ fn handle_exit(entry: &mut ManagedEntry, outcome: ExitOutcome, now_ms: u64) {
 mod tests {
     use super::*;
     use crate::config::RuntimeSettings;
+    use crate::process_match::parse_tasklist_csv_match;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2633,5 +2882,530 @@ mod tests {
         sup.tick().expect("tick at interval");
         assert_eq!(fs::metadata(&log_path).expect("meta").len(), 0);
         assert!(rotated_path(&log_path, 1).exists());
+    }
+
+    struct FakeHealthChecker {
+        outcome: Arc<Mutex<HealthProbeOutcome>>,
+        calls: Arc<AtomicU32>,
+        background: bool,
+    }
+
+    impl FakeHealthChecker {
+        fn new(initial: HealthProbeOutcome) -> Self {
+            Self {
+                outcome: Arc::new(Mutex::new(initial)),
+                calls: Arc::new(AtomicU32::new(0)),
+                background: false,
+            }
+        }
+
+        fn set(&self, next: HealthProbeOutcome) {
+            *self.outcome.lock().expect("lock") = next;
+        }
+    }
+
+    impl HealthChecker for FakeHealthChecker {
+        fn check(&self, _task: &ManagedTask, _config: &HealthCheckConfig) -> HealthProbeOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.outcome.lock().expect("lock").clone()
+        }
+
+        fn prefers_background(&self) -> bool {
+            self.background
+        }
+    }
+
+    #[test]
+    fn health_probe_respects_grace_period_threshold_recovery_and_triggers_restart() {
+        use crate::HealthProbe;
+
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let terminated = Arc::clone(&spawner.terminated);
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+        let checker = Arc::new(FakeHealthChecker::new(HealthProbeOutcome::Unhealthy {
+            reason: String::from("port refused"),
+        }));
+        let probe_calls = Arc::clone(&checker.calls);
+
+        let mut daemon = ManagedTask::new("api", "api-bin", TaskKind::Daemon);
+        daemon.health = Some(HealthCheckConfig {
+            probe: HealthProbe::Tcp {
+                addr: String::from("127.0.0.1:8080"),
+            },
+            interval_ms: 2_000,
+            timeout_ms: 500,
+            initial_delay_ms: 5_000,
+            failure_threshold: 3,
+        });
+        daemon.restart_policy.initial_backoff_ms = 1_000;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        )
+        .with_health_checker(Arc::clone(&checker) as Arc<dyn HealthChecker>);
+
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+        sup.tick().expect("launch");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(sup.snapshots()[0].health_status, HealthStatus::Starting);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+        now.store(5_999, Ordering::SeqCst);
+        sup.tick().expect("still in grace period");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sup.snapshots()[0].health_status, HealthStatus::Starting);
+        assert_eq!(terminated.load(Ordering::SeqCst), 0);
+
+        now.store(6_000, Ordering::SeqCst);
+        sup.tick().expect("failure 1");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.state, TaskState::Running);
+        assert_eq!(snap.health_status, HealthStatus::Unhealthy);
+        assert_eq!(snap.consecutive_health_failures, 1);
+        assert_eq!(snap.last_failure_reason.as_deref(), Some("port refused"));
+        assert_eq!(terminated.load(Ordering::SeqCst), 0);
+
+        now.store(7_000, Ordering::SeqCst);
+        sup.tick().expect("before next interval");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        now.store(8_000, Ordering::SeqCst);
+        sup.tick().expect("failure 2");
+        assert_eq!(sup.snapshots()[0].consecutive_health_failures, 2);
+        assert_eq!(terminated.load(Ordering::SeqCst), 0);
+
+        checker.set(HealthProbeOutcome::Healthy);
+        now.store(10_000, Ordering::SeqCst);
+        sup.tick().expect("recovered");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.health_status, HealthStatus::Healthy);
+        assert_eq!(snap.consecutive_health_failures, 0);
+        assert_eq!(snap.last_failure_reason, None);
+
+        checker.set(HealthProbeOutcome::Unhealthy {
+            reason: String::from("hung"),
+        });
+        now.store(12_000, Ordering::SeqCst);
+        sup.tick().expect("fail 1 after recovery");
+        now.store(14_000, Ordering::SeqCst);
+        sup.tick().expect("fail 2 after recovery");
+        assert_eq!(terminated.load(Ordering::SeqCst), 0);
+
+        now.store(16_000, Ordering::SeqCst);
+        sup.tick().expect("fail 3 hits threshold");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(terminated.load(Ordering::SeqCst), 1);
+        assert_eq!(snap.state, TaskState::Backoff);
+        assert_eq!(snap.consecutive_failures, 1);
+        assert_eq!(snap.consecutive_health_failures, 3);
+        assert_eq!(snap.last_failure_reason.as_deref(), Some("hung"));
+        assert_eq!(snap.next_restart_at_ms, Some(17_000));
+
+        checker.set(HealthProbeOutcome::Healthy);
+        now.store(17_000, Ordering::SeqCst);
+        sup.tick().expect("respawn after backoff");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.state, TaskState::Running);
+        assert_eq!(snap.restart_count, 1);
+        assert_eq!(snap.health_status, HealthStatus::Starting);
+        assert_eq!(snap.consecutive_health_failures, 0);
+        assert_eq!(
+            spawn_counts.lock().expect("lock").get("api").copied(),
+            Some(2)
+        );
+
+        now.store(22_000, Ordering::SeqCst);
+        sup.tick().expect("healthy after respawn grace period");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.health_status, HealthStatus::Healthy);
+        assert_eq!(snap.consecutive_failures, 0);
+        assert_eq!(snap.last_failure_reason, None);
+    }
+
+    #[test]
+    fn ready_tcp_without_explicit_health_config_never_kills_running_daemon() {
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let terminated = Arc::clone(&spawner.terminated);
+        let checker = Arc::new(FakeHealthChecker::new(HealthProbeOutcome::Unhealthy {
+            reason: String::from("should never be invoked"),
+        }));
+        let probe_calls = Arc::clone(&checker.calls);
+
+        let mut daemon = ManagedTask::new("legacy-svc", "legacy-bin", TaskKind::Daemon);
+        daemon.readiness = Some(ReadinessProbe::Tcp {
+            addr: String::from("127.0.0.1:9000"),
+            timeout_ms: 500,
+        });
+        daemon.health = None;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(false),
+        )
+        .with_health_checker(checker);
+
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+        sup.tick().expect("launch");
+        now.store(120_000, Ordering::SeqCst);
+        sup.tick().expect("long after startup");
+
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.state, TaskState::Running);
+        assert_eq!(snap.health_status, HealthStatus::Disabled);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(terminated.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn background_health_checker_does_not_block_tick_and_applies_result_on_completion() {
+        use crate::HealthProbe;
+
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let mut raw_checker = FakeHealthChecker::new(HealthProbeOutcome::Healthy);
+        raw_checker.background = true;
+        let checker = Arc::new(raw_checker);
+        let probe_calls = Arc::clone(&checker.calls);
+
+        let mut daemon = ManagedTask::new("bg-svc", "bg-bin", TaskKind::Daemon);
+        daemon.health = Some(HealthCheckConfig {
+            probe: HealthProbe::Tcp {
+                addr: String::from("127.0.0.1:8080"),
+            },
+            interval_ms: 5_000,
+            timeout_ms: 500,
+            initial_delay_ms: 0,
+            failure_threshold: 2,
+        });
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        )
+        .with_health_checker(checker);
+
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+        sup.tick().expect("launch");
+
+        now.store(2_000, Ordering::SeqCst);
+        sup.tick().expect("dispatch background probe");
+
+        let mut became_healthy = false;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(10));
+            sup.tick().expect("poll background probe");
+            if sup.snapshots()[0].health_status == HealthStatus::Healthy {
+                became_healthy = true;
+                break;
+            }
+        }
+        assert!(became_healthy, "background probe result should be applied");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn circuit_open_with_cooldown_performs_half_open_probe_and_recovers() {
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+        spawner.set_exit(
+            "flaky-svc",
+            Some(ExitOutcome {
+                code: Some(1),
+                success: false,
+            }),
+        );
+
+        let mut daemon = ManagedTask::new("flaky-svc", "flaky-bin", TaskKind::Daemon);
+        daemon.restart_policy.max_consecutive_failures = 2;
+        daemon.restart_policy.initial_backoff_ms = 1_000;
+        daemon.restart_policy.stable_window_ms = 10_000;
+        daemon.restart_policy.cooldown_ms = Some(30_000);
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+
+        sup.tick().expect("launch 1");
+        sup.tick().expect("exit 1");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Backoff);
+        assert_eq!(sup.snapshots()[0].cooldown_until_ms, None);
+
+        now.store(2_000, Ordering::SeqCst);
+        sup.tick().expect("launch 2");
+        sup.tick().expect("exit 2 opens circuit");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.state, TaskState::CircuitOpen);
+        assert_eq!(snap.cooldown_until_ms, Some(32_000));
+        assert_eq!(snap.next_restart_at_ms, Some(32_000));
+
+        now.store(31_999, Ordering::SeqCst);
+        sup.tick().expect("before cooldown deadline");
+        assert_eq!(sup.snapshots()[0].state, TaskState::CircuitOpen);
+        assert_eq!(
+            spawn_counts.lock().expect("lock").get("flaky-svc").copied(),
+            Some(2)
+        );
+
+        now.store(32_000, Ordering::SeqCst);
+        sup.tick().expect("half-open launch 1");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(sup.snapshots()[0].cooldown_until_ms, None);
+        assert_eq!(sup.snapshots()[0].restart_count, 2);
+
+        sup.tick().expect("half-open failure reopens immediately");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.state, TaskState::CircuitOpen);
+        assert_eq!(snap.cooldown_until_ms, Some(62_000));
+
+        sup.spawner.set_exit("flaky-svc", None);
+        now.store(62_000, Ordering::SeqCst);
+        sup.tick().expect("half-open launch 2 succeeds");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+
+        now.store(72_000, Ordering::SeqCst);
+        sup.tick().expect("stable window resets failures");
+        let snap = &sup.snapshots()[0];
+        assert_eq!(snap.state, TaskState::Running);
+        assert_eq!(snap.consecutive_failures, 0);
+        assert_eq!(snap.cooldown_until_ms, None);
+        assert_eq!(snap.last_failure_reason, None);
+    }
+
+    #[test]
+    fn circuit_open_without_cooldown_stays_open_indefinitely() {
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        spawner.set_exit(
+            "no-cooldown",
+            Some(ExitOutcome {
+                code: Some(1),
+                success: false,
+            }),
+        );
+
+        let mut daemon = ManagedTask::new("no-cooldown", "bin", TaskKind::Daemon);
+        daemon.restart_policy.max_consecutive_failures = 1;
+        daemon.restart_policy.cooldown_ms = None;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![daemon])).expect("reconcile");
+        sup.tick().expect("launch");
+        sup.tick().expect("open circuit");
+        assert_eq!(sup.snapshots()[0].state, TaskState::CircuitOpen);
+        assert_eq!(sup.snapshots()[0].cooldown_until_ms, None);
+
+        now.store(10_000_000, Ordering::SeqCst);
+        sup.tick().expect("still circuit open");
+        assert_eq!(sup.snapshots()[0].state, TaskState::CircuitOpen);
+    }
+
+    #[test]
+    fn auto_restart_controls_gui_app_opt_in_and_daemon_opt_out() {
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+        spawner.set_exit(
+            "gui-default",
+            Some(ExitOutcome {
+                code: Some(1),
+                success: false,
+            }),
+        );
+        spawner.set_exit(
+            "gui-autorestart",
+            Some(ExitOutcome {
+                code: Some(2),
+                success: false,
+            }),
+        );
+        spawner.set_exit(
+            "daemon-no-restart",
+            Some(ExitOutcome {
+                code: Some(3),
+                success: false,
+            }),
+        );
+
+        let mut gui_default = ManagedTask::new("gui-default", "gui-a", TaskKind::GuiApp);
+        gui_default.if_not_running = false;
+
+        let mut gui_auto = ManagedTask::new("gui-autorestart", "gui-b", TaskKind::GuiApp);
+        gui_auto.if_not_running = false;
+        gui_auto.restart_policy.auto_restart = true;
+        gui_auto.restart_policy.initial_backoff_ms = 1_000;
+
+        let mut daemon_off = ManagedTask::new("daemon-no-restart", "svc-c", TaskKind::Daemon);
+        daemon_off.restart_policy.auto_restart = false;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![gui_default, gui_auto, daemon_off]))
+            .expect("reconcile");
+        sup.tick().expect("launch all");
+        sup.tick().expect("observe exits");
+
+        let snaps = sup.snapshots();
+        assert_eq!(snaps[0].state, TaskState::Stopped);
+        assert_eq!(snaps[1].state, TaskState::Backoff);
+        assert_eq!(
+            snaps[1].last_failure_reason.as_deref(),
+            Some("process exited with code 2")
+        );
+        assert_eq!(snaps[2].state, TaskState::Failed);
+        assert_eq!(
+            snaps[2].last_failure_reason.as_deref(),
+            Some("process exited with code 3")
+        );
+
+        now.store(2_000, Ordering::SeqCst);
+        sup.tick().expect("restart gui-autorestart only");
+        let counts = spawn_counts.lock().expect("lock");
+        assert_eq!(counts.get("gui-default").copied(), Some(1));
+        assert_eq!(counts.get("gui-autorestart").copied(), Some(2));
+        assert_eq!(counts.get("daemon-no-restart").copied(), Some(1));
+    }
+
+    #[test]
+    fn delay_ms_schedules_startup_after_dependencies_and_manual_restart_skips_delay() {
+        let (clock, now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+        spawner.set_exit(
+            "prep",
+            Some(ExitOutcome {
+                code: Some(0),
+                success: true,
+            }),
+        );
+
+        let prep = ManagedTask::new("prep", "prep-bin", TaskKind::OneshotScript);
+        let mut delayed = ManagedTask::new("delayed-svc", "svc-bin", TaskKind::Daemon);
+        delayed.after = vec![String::from("prep")];
+        delayed.delay_ms = 5_000;
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            NoopProcessProbe,
+            StaticReadiness(true),
+        );
+        sup.reconcile(&cfg_with(vec![prep, delayed]))
+            .expect("reconcile");
+
+        sup.tick().expect("launch prep");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Running);
+        assert_eq!(sup.snapshots()[1].state, TaskState::Pending);
+
+        now.store(3_000, Ordering::SeqCst);
+        sup.tick()
+            .expect("prep succeeds and delay countdown starts");
+        assert_eq!(sup.snapshots()[0].state, TaskState::Succeeded);
+        assert_eq!(sup.snapshots()[1].state, TaskState::Pending);
+
+        now.store(7_999, Ordering::SeqCst);
+        sup.tick().expect("just before delay elapses");
+        assert_eq!(sup.snapshots()[1].state, TaskState::Pending);
+
+        now.store(8_000, Ordering::SeqCst);
+        sup.tick().expect("delay elapsed -> launch");
+        assert_eq!(sup.snapshots()[1].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts
+                .lock()
+                .expect("lock")
+                .get("delayed-svc")
+                .copied(),
+            Some(1)
+        );
+
+        sup.restart_task("delayed-svc").expect("manual restart");
+        sup.tick().expect("manual restart launches immediately");
+        assert_eq!(sup.snapshots()[1].state, TaskState::Running);
+        assert_eq!(
+            spawn_counts
+                .lock()
+                .expect("lock")
+                .get("delayed-svc")
+                .copied(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn if_not_running_passes_match_cmdline_to_process_probe() {
+        struct CmdlineAwareProbe {
+            running_cmdlines: Vec<String>,
+        }
+        impl ProcessProbe for CmdlineAwareProbe {
+            fn is_running(&self, task: &ManagedTask) -> bool {
+                self.running_cmdlines.iter().any(|cmd| {
+                    crate::process_match::cmdline_matches_patterns(cmd, &task.match_cmdline, false)
+                })
+            }
+        }
+
+        let (clock, _now) = FakeClock::new(1_000);
+        let spawner = FakeSpawner::new();
+        let spawn_counts = Arc::clone(&spawner.spawn_counts);
+
+        let mut running_svc = ManagedTask::new("svc-a", "pwsh", TaskKind::Daemon);
+        running_svc.if_not_running = true;
+        running_svc.match_cmdline = vec![String::from("svc-a.ps1")];
+
+        let mut missing_svc = ManagedTask::new("svc-b", "pwsh", TaskKind::Daemon);
+        missing_svc.if_not_running = true;
+        missing_svc.match_cmdline = vec![String::from("svc-b.ps1")];
+
+        let probe = CmdlineAwareProbe {
+            running_cmdlines: vec![String::from("pwsh -File /opt/svc-a.ps1 --serve")],
+        };
+
+        let mut sup = Supervisor::new(
+            RuntimeScope::User,
+            clock,
+            spawner,
+            probe,
+            StaticReadiness(false),
+        );
+        sup.reconcile(&cfg_with(vec![running_svc, missing_svc]))
+            .expect("reconcile");
+        sup.tick().expect("tick");
+
+        let snaps = sup.snapshots();
+        assert_eq!(snaps[0].state, TaskState::AlreadyRunning);
+        assert_eq!(snaps[1].state, TaskState::Running);
+        let counts = spawn_counts.lock().expect("lock");
+        assert_eq!(counts.get("svc-a").copied(), None);
+        assert_eq!(counts.get("svc-b").copied(), Some(1));
     }
 }
