@@ -12,6 +12,7 @@ pub mod repo_sync;
 pub mod runtime;
 pub mod shims;
 pub mod supervisor;
+pub mod update_finalize;
 pub mod updater;
 
 use std::collections::BTreeMap;
