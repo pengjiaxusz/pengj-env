@@ -309,8 +309,6 @@ fn is_access_denied_error(msg: &str) -> bool {
         "error 5",
         "code=5",
         "exit code 5",
-        // PowerShell `Restart-Service` emits locale-independent ASCII error IDs
-        // even when localized Windows console output is non-English or OEM-encoded.
         "couldnotstopservice",
         "couldnotstartservice",
         "servicecommandexception",
