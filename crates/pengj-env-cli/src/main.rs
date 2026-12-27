@@ -45,6 +45,7 @@ use pengj_env_core::shims::{
 use pengj_env_core::supervisor::{HealthStatus, TaskSnapshot};
 use pengj_env_core::update_finalize::{
     UpdateFinalizeOptions, UpdateFinalizeReport, finalize_zero_downtime_update,
+    resolve_windows_writable_install_dir,
 };
 use pengj_env_core::updater::{
     DEFAULT_GITHUB_REPO, SelfUpdateOptions, SelfUpdateReport, SystemArchiveExtractor,
@@ -2355,10 +2356,18 @@ fn execute(command: Command) -> Result<String, String> {
         } => {
             let exe = env::current_exe()
                 .map_err(|e| format!("failed to locate current executable: {e}"))?;
-            let install_dir = exe
+            let raw_install_dir = exe
                 .parent()
                 .ok_or_else(|| String::from("cannot determine installation directory"))?
                 .to_path_buf();
+            let install_dir = if current_platform() == PlatformKind::Windows {
+                resolve_windows_writable_install_dir(
+                    &raw_install_dir,
+                    env::var("LOCALAPPDATA").ok().as_deref(),
+                )
+            } else {
+                raw_install_dir
+            };
             let target = current_release_target().map_err(|e| e.to_string())?;
             let report = execute_self_update(
                 &SystemReleaseTransport,

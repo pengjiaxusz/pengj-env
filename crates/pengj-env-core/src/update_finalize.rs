@@ -31,6 +31,10 @@ pub enum MirrorSyncOutcome {
         mirror_dir: PathBuf,
         files: Vec<String>,
     },
+    SyncedElevated {
+        mirror_dir: PathBuf,
+        files: Vec<String>,
+    },
     Failed {
         mirror_dir: PathBuf,
         reason: String,
@@ -125,6 +129,11 @@ impl UpdateFinalizeReport {
             )),
             MirrorSyncOutcome::Synced { mirror_dir, files } => lines.push(format!(
                 "mirror sync: updated {} (files={})",
+                mirror_dir.display(),
+                files.join(", ")
+            )),
+            MirrorSyncOutcome::SyncedElevated { mirror_dir, files } => lines.push(format!(
+                "mirror sync: updated {} via UAC elevation (files={})",
                 mirror_dir.display(),
                 files.join(", ")
             )),
@@ -296,6 +305,178 @@ pub fn sync_windows_mirror_dir(primary_dir: &Path, mirror_dir: &Path) -> MirrorS
     }
 }
 
+fn escape_ps_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_powershell_command(script: &str) -> String {
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&utf16le)
+}
+
+fn build_uac_mirror_sync_script(primary_dir: &Path, mirror_dir: &Path, files: &[String]) -> String {
+    let mut pairs = Vec::with_capacity(files.len());
+    for file_name in files {
+        let src = escape_ps_single_quoted(&primary_dir.join(file_name).to_string_lossy());
+        let dest = escape_ps_single_quoted(&mirror_dir.join(file_name).to_string_lossy());
+        pairs.push(format!("@('{src}', '{dest}')"));
+    }
+    let inner = format!(
+        "$ErrorActionPreference = 'Stop'; $pairs = @({}); foreach ($p in $pairs) {{ $src = $p[0]; $dest = $p[1]; $tmp = \"$dest.sync.tmp\"; $old = \"$dest.old\"; Copy-Item -LiteralPath $src -Destination $tmp -Force; if (Test-Path -LiteralPath $dest) {{ if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}; Move-Item -LiteralPath $dest -Destination $old -Force }}; Move-Item -LiteralPath $tmp -Destination $dest -Force; if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }} }}",
+        pairs.join(", ")
+    );
+    let encoded = encode_powershell_command(&inner);
+    format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; exit $p.ExitCode"
+    )
+}
+
+fn collect_mirror_candidate_files(primary_dir: &Path) -> Vec<String> {
+    ["pengj-env.exe", "pengj-env-gui.exe"]
+        .into_iter()
+        .filter(|file_name| primary_dir.join(file_name).is_file())
+        .map(String::from)
+        .collect()
+}
+
+pub fn sync_windows_mirror_dir_with_executor(
+    primary_dir: &Path,
+    mirror_dir: &Path,
+    executor: &dyn CommandExecutor,
+) -> MirrorSyncOutcome {
+    sync_windows_mirror_dir_with_runner(primary_dir, mirror_dir, sync_windows_mirror_dir, executor)
+}
+
+fn sync_windows_mirror_dir_with_runner<F>(
+    primary_dir: &Path,
+    mirror_dir: &Path,
+    direct_sync: F,
+    executor: &dyn CommandExecutor,
+) -> MirrorSyncOutcome
+where
+    F: FnOnce(&Path, &Path) -> MirrorSyncOutcome,
+{
+    match direct_sync(primary_dir, mirror_dir) {
+        MirrorSyncOutcome::Failed {
+            mirror_dir: failed_dir,
+            reason,
+        } if is_access_denied_error(&reason) => {
+            let files = collect_mirror_candidate_files(primary_dir);
+            if files.is_empty() {
+                return MirrorSyncOutcome::Failed {
+                    mirror_dir: failed_dir,
+                    reason,
+                };
+            }
+            let script = build_uac_mirror_sync_script(primary_dir, &failed_dir, &files);
+            let cmd = CommandInvocation::new(
+                "powershell.exe",
+                ["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
+            );
+            match executor.run(&cmd) {
+                Ok(_) => MirrorSyncOutcome::SyncedElevated {
+                    mirror_dir: failed_dir,
+                    files,
+                },
+                Err(uac_err) => MirrorSyncOutcome::Failed {
+                    mirror_dir: failed_dir,
+                    reason: format!("UAC elevation failed: {uac_err}"),
+                },
+            }
+        }
+        other => other,
+    }
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".pengj-env-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn resolve_windows_writable_install_dir(
+    current_install_dir: &Path,
+    local_app_data: Option<&str>,
+) -> PathBuf {
+    resolve_windows_writable_install_dir_with_probe(
+        current_install_dir,
+        local_app_data,
+        is_dir_writable,
+        |dir| dir.join("pengj-env.exe").is_file(),
+    )
+}
+
+fn resolve_windows_writable_install_dir_with_probe<W, E>(
+    current_install_dir: &Path,
+    local_app_data: Option<&str>,
+    is_writable: W,
+    has_cli_binary: E,
+) -> PathBuf
+where
+    W: Fn(&Path) -> bool,
+    E: Fn(&Path) -> bool,
+{
+    let current_norm = current_install_dir
+        .to_string_lossy()
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    let system_norm = WINDOWS_SYSTEM_BIN_DIR
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+
+    if current_norm != system_norm || is_writable(current_install_dir) {
+        return current_install_dir.to_path_buf();
+    }
+
+    if let Some(user_dir) = resolve_windows_mirror_bin_dir(current_install_dir, local_app_data)
+        && has_cli_binary(&user_dir)
+        && is_writable(&user_dir)
+    {
+        return user_dir;
+    }
+
+    current_install_dir.to_path_buf()
+}
+
 fn is_access_denied_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     if [
@@ -423,7 +604,9 @@ where
             &options.install_dir,
             options.local_app_data.as_deref(),
         ) {
-            Some(mirror_dir) => sync_windows_mirror_dir(&options.install_dir, &mirror_dir),
+            Some(mirror_dir) => {
+                sync_windows_mirror_dir_with_executor(&options.install_dir, &mirror_dir, executor)
+            }
             None => MirrorSyncOutcome::NotApplicable,
         }
     } else {
@@ -508,8 +691,9 @@ mod tests {
 
     use super::{
         AgentRestartOutcome, MirrorSyncOutcome, ServiceRestartOutcome, UpdateFinalizeOptions,
-        finalize_zero_downtime_update_with_ipc, resolve_windows_mirror_bin_dir,
-        restart_windows_service, sync_windows_mirror_dir,
+        encode_powershell_command, finalize_zero_downtime_update_with_ipc,
+        resolve_windows_mirror_bin_dir, resolve_windows_writable_install_dir_with_probe,
+        restart_windows_service, sync_windows_mirror_dir, sync_windows_mirror_dir_with_runner,
     };
     use crate::bootstrap::{
         CommandExecutor, CommandInvocation, CommandOutput, WINDOWS_AGENT_TASK_NAME,
@@ -800,5 +984,92 @@ mod tests {
         assert_eq!(calls[0].args, vec!["/Run", "/TN", WINDOWS_AGENT_TASK_NAME]);
         assert_eq!(calls[1].program, "powershell.exe");
         assert_eq!(calls[2].program, "powershell.exe");
+    }
+
+    #[test]
+    fn windows_mirror_sync_falls_back_to_uac_on_access_denied() {
+        let tmp = TempDir::new().expect("temp dir");
+        let primary = tmp.path().join("primary");
+        let mirror = tmp.path().join("mirror");
+        fs::create_dir_all(&primary).expect("create primary");
+        fs::write(primary.join("pengj-env.exe"), b"new-cli").expect("write cli");
+        fs::write(primary.join("pengj-env-gui.exe"), b"new-gui").expect("write gui");
+
+        let ok_exec = FakeExecutor::new(vec![Ok(())]);
+        let outcome = sync_windows_mirror_dir_with_runner(
+            &primary,
+            &mirror,
+            |_, m| MirrorSyncOutcome::Failed {
+                mirror_dir: m.to_path_buf(),
+                reason: String::from("failed to overwrite pengj-env.exe: 拒绝访问。 (os error 5)"),
+            },
+            &ok_exec,
+        );
+        assert_eq!(
+            outcome,
+            MirrorSyncOutcome::SyncedElevated {
+                mirror_dir: mirror.clone(),
+                files: vec![
+                    String::from("pengj-env.exe"),
+                    String::from("pengj-env-gui.exe"),
+                ],
+            }
+        );
+        let calls = ok_exec.recorded();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "powershell.exe");
+        assert!(calls[0].args.iter().any(|a| a.contains("-Verb RunAs")));
+        assert!(calls[0].args.iter().any(|a| a.contains("-EncodedCommand")));
+
+        let fail_exec = FakeExecutor::new(vec![Err("The operation was canceled by the user")]);
+        let failed = sync_windows_mirror_dir_with_runner(
+            &primary,
+            &mirror,
+            |_, m| MirrorSyncOutcome::Failed {
+                mirror_dir: m.to_path_buf(),
+                reason: String::from("Access is denied (os error 5)"),
+            },
+            &fail_exec,
+        );
+        assert_eq!(
+            failed,
+            MirrorSyncOutcome::Failed {
+                mirror_dir: mirror,
+                reason: String::from(
+                    "UAC elevation failed: process error: The operation was canceled by the user"
+                ),
+            }
+        );
+        assert_eq!(encode_powershell_command("abc"), "YQBiAGMA");
+    }
+
+    #[test]
+    fn windows_writable_install_dir_redirects_readonly_system_dir_to_user_mirror() {
+        let system_dir = Path::new(r"C:\ProgramData\pengj-env\bin");
+        let user_dir = PathBuf::from(r"C:\Users\demo\AppData\Local\pengj-env\bin");
+
+        let redirected = resolve_windows_writable_install_dir_with_probe(
+            system_dir,
+            Some(r"C:\Users\demo\AppData\Local"),
+            |p| p == user_dir,
+            |p| p == user_dir,
+        );
+        assert_eq!(redirected, user_dir);
+
+        let kept_when_admin = resolve_windows_writable_install_dir_with_probe(
+            system_dir,
+            Some(r"C:\Users\demo\AppData\Local"),
+            |_| true,
+            |_| true,
+        );
+        assert_eq!(kept_when_admin, system_dir);
+
+        let kept_when_no_user_binary = resolve_windows_writable_install_dir_with_probe(
+            system_dir,
+            Some(r"C:\Users\demo\AppData\Local"),
+            |p| p == user_dir,
+            |_| false,
+        );
+        assert_eq!(kept_when_no_user_binary, system_dir);
     }
 }
