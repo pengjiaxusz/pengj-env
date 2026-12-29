@@ -624,7 +624,7 @@ fn execute_windows_install(
                     "/SC",
                     "ONLOGON",
                     "/RL",
-                    "LIMITED",
+                    "HIGHEST",
                     "/F",
                 ],
             ));
@@ -829,7 +829,7 @@ fn build_windows_register_task_script(
     format!(
         "$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '{agent_args}'; \
          $t = New-ScheduledTaskTrigger -AtLogOn -User \"{escaped_user}\"; \
-         $p = New-ScheduledTaskPrincipal -UserId \"{escaped_user}\" -LogonType Interactive -RunLevel Limited; \
+         $p = New-ScheduledTaskPrincipal -UserId \"{escaped_user}\" -LogonType Interactive -RunLevel Highest; \
          $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); \
          Register-ScheduledTask -TaskPath '\\pengj-env\\' -TaskName 'Agent' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null"
     )
@@ -998,7 +998,7 @@ mod tests {
                     "/SC",
                     "ONLOGON",
                     "/RL",
-                    "LIMITED",
+                    "HIGHEST",
                     "/F",
                 ],
             ),
@@ -1237,7 +1237,7 @@ mod tests {
         assert!(script.contains(r#"-Execute 'conhost.exe' -Argument '--headless "C:\ProgramData\pengj-env\bin\pengj-env.exe" agent'"#));
         assert!(script.contains(r#"-AtLogOn -User "Development""#));
         assert!(
-            script.contains(r#"-UserId "Development" -LogonType Interactive -RunLevel Limited"#)
+            script.contains(r#"-UserId "Development" -LogonType Interactive -RunLevel Highest"#)
         );
         assert!(script.contains("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)"));
     }
