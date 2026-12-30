@@ -3165,6 +3165,7 @@ name = "unbound-theme"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "unbound-anim",
  "unbound-i18n",
  "unbound-math",
@@ -3232,6 +3233,9 @@ source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=a8299a016e82
 name = "unbound-updater-ui"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "unbound-app",
  "unbound-i18n",
  "unbound-i18n-codegen",
  "unbound-settings",
