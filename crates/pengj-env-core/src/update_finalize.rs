@@ -472,9 +472,63 @@ where
     }
 }
 
+#[cfg(target_os = "windows")]
+fn can_delete_or_rename_file(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+fn can_delete_or_rename_file(_path: &Path) -> bool {
+    true
+}
+
 fn is_dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".pengj-env-write-probe-{}", std::process::id()));
-    match fs::OpenOptions::new()
+    let can_create = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
@@ -485,7 +539,19 @@ fn is_dir_writable(dir: &Path) -> bool {
             true
         }
         Err(_) => false,
+    };
+    if !can_create {
+        return false;
     }
+
+    for file_name in ["pengj-env.exe", "pengj-env-gui.exe"] {
+        let candidate = dir.join(file_name);
+        if candidate.is_file() && !can_delete_or_rename_file(&candidate) {
+            return false;
+        }
+    }
+
+    true
 }
 
 pub fn resolve_windows_writable_install_dir(
@@ -1208,5 +1274,24 @@ mod tests {
             |_| false,
         );
         assert_eq!(kept_when_no_user_binary, system_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_delete_probe_distinguishes_replaceable_and_protected_binaries() {
+        use super::{can_delete_or_rename_file, is_dir_writable};
+
+        let current_exe = std::env::current_exe().expect("current exe");
+        assert!(can_delete_or_rename_file(&current_exe));
+
+        let protected_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        if protected_exe.is_file() {
+            assert!(!can_delete_or_rename_file(protected_exe));
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        fs::write(tmp.path().join("pengj-env.exe"), b"cli").expect("write cli");
+        fs::write(tmp.path().join("pengj-env-gui.exe"), b"gui").expect("write gui");
+        assert!(is_dir_writable(tmp.path()));
     }
 }
